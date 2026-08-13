@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use super::{DnsHandles, DnsService};
+use super::{DnsHandles, DnsService, DnsEventLog};
 use crate::dns::error::{Error, Result};
 use crate::dns::persist::OverrideStore;
-use crate::stats::api::{EventKind, SharedState};
+use crate::stats::api::EventKind;
 
 /// Persisted overrides for the DNS listener (its own settings file).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -60,7 +60,7 @@ struct Inner {
 /// [`DnsService`], which keeps resolving for in-process callers even while
 /// the listener is off.
 pub struct DnsRuntime {
-    state: Arc<SharedState>,
+    state: Arc<dyn DnsEventLog>,
     store: OverrideStore<DnsServerOverrides>,
     service: Arc<DnsService>,
     inner: Mutex<Inner>,
@@ -68,7 +68,7 @@ pub struct DnsRuntime {
 
 impl DnsRuntime {
     pub fn new(
-        state: Arc<SharedState>,
+        state: Arc<dyn DnsEventLog>,
         store_path: PathBuf,
         service: Arc<DnsService>,
         cfg_listen: &str,
@@ -186,7 +186,7 @@ impl DnsRuntime {
             self.state
                 .log_event(EventKind::Error, format!("saving dns server settings: {e}"));
         }
-        transition_note(&self.state, was, enabled.then_some(listen));
+        transition_note(self.state.as_ref(), was, enabled.then_some(listen));
         Ok(())
     }
 }
@@ -199,7 +199,7 @@ fn status_of(inner: &Inner) -> DnsServerStatus {
     }
 }
 
-fn transition_note(state: &SharedState, was: Option<SocketAddr>, now: Option<SocketAddr>) {
+fn transition_note(state: &dyn DnsEventLog, was: Option<SocketAddr>, now: Option<SocketAddr>) {
     let msg = match (was, now) {
         (None, Some(a)) => format!("dns enabled on {a}"),
         (Some(_), None) => "dns disabled".to_string(),
@@ -217,7 +217,7 @@ mod tests {
     use crate::adblock::api::AdblockConfig;
     use crate::dns::DnsConfig;
     use crate::stats::api::LoggingConfig;
-    use crate::stats::api::StaticInfo;
+    use crate::stats::api::{SharedState, StaticInfo};
     use std::path::Path;
 
     fn temp_dir(tag: &str) -> PathBuf {

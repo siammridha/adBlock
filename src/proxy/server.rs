@@ -82,6 +82,88 @@ impl Upstream for HttpClient {
     }
 }
 
+/// The slice of Stats the proxy needs: counters, event log, and opening a
+/// record for a request (which hands back a live handle to attach captured
+/// artifacts to as they arrive). Kept as a trait so Proxy states exactly what
+/// it needs from Stats instead of depending on the whole of it.
+pub trait ProxyEventLog: Send + Sync {
+    fn count(&self, metric: Metric, domain: &str);
+    fn count_block(&self, metric: Metric, domain: &str);
+    fn log_actions(&self) -> bool;
+    fn log_event(&self, kind: EventKind, message: String);
+    fn record_forwarded(&self, facts: RequestFacts<'_>, status: u16, ech: bool) -> Box<dyn ExchangeHandle>;
+    fn record_blocked(&self, facts: RequestFacts<'_>, blocked_by: &str) -> Box<dyn ExchangeHandle>;
+    fn record_failed(&self, facts: RequestFacts<'_>, error: &str) -> Box<dyn ExchangeHandle>;
+    fn record_tunnel(&self, facts: RequestFacts<'_>, attribution: &str) -> Box<dyn ExchangeHandle>;
+}
+
+/// The live handle a `ProxyEventLog::record_*` call hands back: where the proxy
+/// attaches captured artifacts (headers, bodies, scriptlet names) as a
+/// request's response streams through.
+pub trait ExchangeHandle: Send + Sync {
+    fn response_body_cap(&self) -> usize;
+    fn capture_request_body(&self, prefix: &[u8], total: usize, content_encoding: &str);
+    fn capture_response_body(&self, prefix: &[u8], total: usize, content_encoding: &str);
+    fn attach(&self, slot: CaptureSlot, text: Box<dyn FnOnce() -> String + Send>);
+    fn closed(&self, ms: u64);
+}
+
+impl ProxyEventLog for Arc<SharedState> {
+    fn count(&self, metric: Metric, domain: &str) {
+        SharedState::count(self, metric, domain);
+    }
+
+    fn count_block(&self, metric: Metric, domain: &str) {
+        SharedState::count_block(self, metric, domain);
+    }
+
+    fn log_actions(&self) -> bool {
+        SharedState::log_actions(self)
+    }
+
+    fn log_event(&self, kind: EventKind, message: String) {
+        SharedState::log_event(self, kind, message);
+    }
+
+    fn record_forwarded(&self, facts: RequestFacts<'_>, status: u16, ech: bool) -> Box<dyn ExchangeHandle> {
+        Box::new(SharedState::record_forwarded(self, facts, status, ech))
+    }
+
+    fn record_blocked(&self, facts: RequestFacts<'_>, blocked_by: &str) -> Box<dyn ExchangeHandle> {
+        Box::new(SharedState::record_blocked(self, facts, blocked_by))
+    }
+
+    fn record_failed(&self, facts: RequestFacts<'_>, error: &str) -> Box<dyn ExchangeHandle> {
+        Box::new(SharedState::record_failed(self, facts, error))
+    }
+
+    fn record_tunnel(&self, facts: RequestFacts<'_>, attribution: &str) -> Box<dyn ExchangeHandle> {
+        Box::new(SharedState::record_tunnel(self, facts, attribution))
+    }
+}
+
+impl ExchangeHandle for Exchange {
+    fn response_body_cap(&self) -> usize {
+        Exchange::response_body_cap(self)
+    }
+
+    fn capture_request_body(&self, prefix: &[u8], total: usize, content_encoding: &str) {
+        Exchange::capture_request_body(self, prefix, total, content_encoding);
+    }
+
+    fn capture_response_body(&self, prefix: &[u8], total: usize, content_encoding: &str) {
+        Exchange::capture_response_body(self, prefix, total, content_encoding);
+    }
+
+    fn attach(&self, slot: CaptureSlot, text: Box<dyn FnOnce() -> String + Send>) {
+        Exchange::attach(self, slot, text);
+    }
+
+    fn closed(&self, ms: u64) {
+        Exchange::closed(self, ms);
+    }
+}
+
 // Concrete error type for the hyper services below. Using `BoxError` directly
 // trips rustc's "implementation of `From` is not general enough" higher-ranked
 // lifetime bug in `serve_connection`; the newtype sidesteps it.
@@ -115,7 +197,7 @@ struct Inner {
     adblock: Arc<AdBlocker>,
     exclusions: Arc<ExclusionStore>,
     ca: Arc<CertAuthority>,
-    state: Arc<SharedState>,
+    state: Box<dyn ProxyEventLog>,
     client: Arc<dyn Upstream>,
     blackhole: BlackholeProbe,
 }
@@ -130,14 +212,14 @@ impl Proxy {
         egress: Arc<crate::proxy::egress::EgressPolicy>,
     ) -> Self {
         let resolver = Arc::new(EgressResolver(egress));
-        Self::with_seams(adblock, exclusions, ca, state, client, resolver)
+        Self::with_seams(adblock, exclusions, ca, Box::new(state), client, resolver)
     }
 
     pub(crate) fn with_seams(
         adblock: Arc<AdBlocker>,
         exclusions: Arc<ExclusionStore>,
         ca: Arc<CertAuthority>,
-        state: Arc<SharedState>,
+        state: Box<dyn ProxyEventLog>,
         client: Arc<dyn Upstream>,
         resolver: Arc<dyn Resolver>,
     ) -> Self {
@@ -243,7 +325,8 @@ impl Proxy {
         if !req_body.is_empty() {
             exchange.capture_request_body(req_body, req_body.len(), enc);
         }
-        exchange.attach(CaptureSlot::ReqHeaders, || req_hdrs.to_string());
+        let req_hdrs = req_hdrs.to_string();
+        exchange.attach(CaptureSlot::ReqHeaders, Box::new(move || req_hdrs));
     }
 
     async fn handle_connect(
@@ -477,7 +560,7 @@ impl Proxy {
                 if !req_bytes.is_empty() {
                     exchange.capture_request_body(&req_bytes, req_bytes.len(), &req_enc);
                 }
-                exchange.attach(CaptureSlot::ReqHeaders, || req_hdrs);
+                exchange.attach(CaptureSlot::ReqHeaders, Box::new(|| req_hdrs));
                 return Err(e);
             }
         };
@@ -489,15 +572,14 @@ impl Proxy {
         if !req_bytes.is_empty() {
             exchange.capture_request_body(&req_bytes, req_bytes.len(), &req_enc);
         }
-        exchange.attach(CaptureSlot::ReqHeaders, || req_hdrs);
-        exchange.attach(CaptureSlot::RespHeaders, || {
-            format!(
-                "{:?} {}\n{}",
-                upstream.version(),
-                upstream.status(),
-                capture::headers_text(upstream.headers())
-            )
-        });
+        exchange.attach(CaptureSlot::ReqHeaders, Box::new(|| req_hdrs));
+        let resp_version = upstream.version();
+        let resp_status = upstream.status();
+        let resp_headers = upstream.headers().clone();
+        exchange.attach(
+            CaptureSlot::RespHeaders,
+            Box::new(move || format!("{resp_version:?} {resp_status}\n{}", capture::headers_text(&resp_headers))),
+        );
         self.filter_response(upstream, &plan.url, &decision, exchange).await
     }
 
@@ -509,7 +591,7 @@ impl Proxy {
         resp: Response<ResBody>,
         url: &str,
         decision: &crate::adblock::api::BlockDecision,
-        exchange: Exchange,
+        exchange: Box<dyn ExchangeHandle>,
     ) -> std::result::Result<Response<ResBody>, BoxError> {
         let adblock = &self.inner.adblock;
         let buffer = adblock.reads_body(decision, resp.status().as_u16(), resp.headers());
@@ -529,12 +611,12 @@ impl Proxy {
         if !edit.scriptlets.is_empty() {
             let names = edit.scriptlets.join(", ");
             tracing::info!(%url, scriptlets = %names, "scriptlets injected");
-            exchange.attach(CaptureSlot::Scriptlets, || names.clone());
+            exchange.attach(CaptureSlot::Scriptlets, Box::new(move || names));
         }
         if !edit.injected.is_empty() {
             let names = edit.injected.join(", ");
             tracing::info!(%url, injected = %names, "blur injected");
-            exchange.attach(CaptureSlot::Injected, || names.clone());
+            exchange.attach(CaptureSlot::Injected, Box::new(move || names));
         }
         let out = edit.body.map_or(collected, Bytes::from);
         Ok(Response::from_parts(parts, full_body(out)))
@@ -762,7 +844,7 @@ mod tests {
         let exclusions = Arc::new(ExclusionStore::load(
             std::path::PathBuf::from("/nonexistent-for-tests/excluded-domains.conf"),
         ));
-        let proxy = Proxy::with_seams(adblock, exclusions, ca, state.clone(), client, resolver);
+        let proxy = Proxy::with_seams(adblock, exclusions, ca, Box::new(state.clone()), client, resolver);
         (proxy, state)
     }
 

@@ -1252,4 +1252,92 @@ mod tests {
         let second = s.record_forwarded(doc("https://c.example/"), 200, false).seq;
         assert!(second > first, "seq never reuses numbers across reconnects");
     }
+
+    fn persisting_state(dir: &std::path::Path) -> Arc<SharedState> {
+        let info = StaticInfo {
+            listen: String::new(),
+            started: Instant::now(),
+        };
+        let logging =
+            LoggingConfig { level: "info".into(), log_actions: true, log_requests: true, ..Default::default() };
+        Arc::new(SharedState::new(info, &logging).with_data_dir(dir))
+    }
+
+    #[test]
+    fn compressed_capture_stores_placeholder_plus_decodable_raw() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"console.log('hello world, compressed')").unwrap();
+        let gz = enc.finish().unwrap();
+
+        // A persisting state so the raw prefix (kept off the live stream) lands
+        // in the detail sidecar, where the decode endpoint reads it.
+        let dir = std::env::temp_dir().join("proxy-stats-capture-compressed-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = persisting_state(&dir);
+
+        let ex = s.record_forwarded(doc("https://a.example/app.js"), 200, false);
+        ex.capture_response_body(&gz, gz.len(), "gzip");
+        drop(ex); // flush the detail line
+        s.flush_logs();
+
+        let seq = s.request_page(None, 10)[0].seq;
+        let detail = s.request_detail(seq);
+        assert!(detail.resp_body.starts_with("[compressed body — gzip,"), "body: {}", detail.resp_body);
+        let BodyDecode::Text(text) = s.decode_captured_body(seq, "resp") else {
+            panic!("expected a decodable body");
+        };
+        assert_eq!(text, "console.log('hello world, compressed')");
+    }
+
+    #[test]
+    fn identity_binary_capture_keeps_decodable_raw_bytes() {
+        // An uncompressed (identity) binary body — e.g. a PNG — shows a
+        // placeholder inline but must keep its raw bytes so the decode endpoint
+        // can return them in full for a download / hex view.
+        let png: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x01, 0xff];
+
+        let dir = std::env::temp_dir().join("proxy-stats-capture-identity-binary-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = persisting_state(&dir);
+
+        let ex = s.record_forwarded(doc("https://a.example/logo.png"), 200, false);
+        ex.capture_response_body(png, png.len(), "");
+        drop(ex);
+        s.flush_logs();
+
+        let seq = s.request_page(None, 10)[0].seq;
+        let detail = s.request_detail(seq);
+        assert!(detail.resp_body.starts_with("[binary body —"), "body: {}", detail.resp_body);
+        let BodyDecode::Binary(bytes) = s.decode_captured_body(seq, "resp") else {
+            panic!("expected binary bytes back, not text/placeholder");
+        };
+        assert_eq!(bytes, png, "the full binary body must decode back");
+    }
+
+    #[test]
+    fn identity_text_body_keeps_no_raw_prefix() {
+        // Regression guard: a plain text identity body still shows inline with no
+        // raw sidecar (text bodies are unchanged by the binary work).
+        let dir = std::env::temp_dir().join("proxy-stats-capture-identity-text-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = persisting_state(&dir);
+
+        let ex = s.record_forwarded(doc("https://a.example/"), 200, false);
+        ex.capture_response_body(b"<html>plain</html>", 18, "");
+        drop(ex);
+        s.flush_logs();
+
+        let seq = s.request_page(None, 10)[0].seq;
+        let detail = s.request_detail(seq);
+        assert_eq!(detail.resp_body, "<html>plain</html>");
+        assert!(
+            matches!(s.decode_captured_body(seq, "resp"), BodyDecode::NoData),
+            "a text identity body keeps no raw prefix to decode"
+        );
+    }
 }

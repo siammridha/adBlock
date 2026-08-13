@@ -121,7 +121,7 @@ async fn main() -> Result<()> {
     // run each writes its own settings file from built-in defaults; an existing
     // file is used as-is. Each module names its own files (via its config).
     let proxy_runtime = ProxyRuntime::new(
-        state.clone(),
+        Box::new(state.clone()),
         proxy_base.server.server_settings_path(),
         Some(std::sync::Arc::new(proxy)),
         &proxy_base.server.listen,

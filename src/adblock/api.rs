@@ -10,7 +10,7 @@ pub use super::error::{Error, Result};
 pub use super::fetch::HttpClient;
 pub use super::maintenance::{
     event_list_change, event_scriptlets, spawn_blocklist_updater, BlocklistFetcher, Downloader,
-    RefreshError,
+    AdblockEventLog, RefreshError,
 };
 pub use super::settings::DecisionSettings;
 pub use super::updater::{ScriptletUpdater, UBO_TARBALL_PAGE};

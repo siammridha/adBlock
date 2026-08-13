@@ -222,7 +222,7 @@ impl Admin {
             }
 
             BlocklistCommand::AddUrl { url: given } => {
-                match self.fetcher.install_from_url(&self.state, &given, "added").await {
+                match self.fetcher.install_from_url(self.state.as_ref(), &given, "added").await {
                     Ok(_) => json_ok(blocklists_json(&self.curation)),
                     Err(e @ RefreshError::Fetch { .. }) => {
                         json_status(StatusCode::BAD_GATEWAY, json!({"error": e.to_string()}))
@@ -256,7 +256,7 @@ fn list_change_response(
 ) -> AdminResponse {
     match result {
         Ok(Ok(entry)) => {
-            event_list_change(state, &entry, "added");
+            event_list_change(state.as_ref(), &entry, "added");
             json_ok(blocklists_json(curation))
         }
         Ok(Err(e)) => json_status(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),

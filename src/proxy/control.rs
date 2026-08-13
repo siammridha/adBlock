@@ -13,8 +13,9 @@ use tokio::task::JoinHandle;
 
 use crate::proxy::error::Result;
 use crate::proxy::persist::OverrideStore;
+use crate::proxy::server::ProxyEventLog;
 use crate::proxy::Proxy;
-use crate::stats::api::{EventKind, SharedState};
+use crate::stats::api::EventKind;
 
 type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
@@ -77,14 +78,14 @@ struct Inner {
 /// The proxy listener's runtime: owns the enabled/listen settings, their
 /// persistence, and the running accept task.
 pub struct ProxyRuntime {
-    state: Arc<SharedState>,
+    state: Box<dyn ProxyEventLog>,
     store: OverrideStore<ProxyServerOverrides>,
     inner: Mutex<Inner>,
 }
 
 impl ProxyRuntime {
     pub fn new(
-        state: Arc<SharedState>,
+        state: Box<dyn ProxyEventLog>,
         store_path: PathBuf,
         control: Option<Arc<dyn ProxyControl>>,
         cfg_listen: &str,
@@ -190,7 +191,7 @@ impl ProxyRuntime {
             self.state
                 .log_event(EventKind::Error, format!("saving proxy server settings: {e}"));
         }
-        transition_note(&self.state, "proxy", was, enabled.then_some(listen));
+        transition_note(self.state.as_ref(), "proxy", was, enabled.then_some(listen));
         Ok(())
     }
 }
@@ -205,7 +206,7 @@ fn status_of(inner: &Inner) -> ProxyServerStatus {
 }
 
 pub(crate) fn transition_note(
-    state: &SharedState,
+    state: &dyn ProxyEventLog,
     kind: &str,
     was: Option<SocketAddr>,
     now: Option<SocketAddr>,
@@ -225,7 +226,7 @@ mod tests {
     use super::*;
     use crate::stats::api::LoggingConfig;
     use crate::proxy::error::Error;
-    use crate::stats::api::StaticInfo;
+    use crate::stats::api::{SharedState, StaticInfo};
     use std::path::Path;
 
     struct TcpBinder;
@@ -267,7 +268,7 @@ mod tests {
 
     fn runtime_in(dir: &Path, cfg_enabled: bool) -> Arc<ProxyRuntime> {
         ProxyRuntime::new(
-            state(),
+            Box::new(state()),
             dir.join("proxy-server.json"),
             Some(Arc::new(TcpBinder)),
             "127.0.0.1:0",

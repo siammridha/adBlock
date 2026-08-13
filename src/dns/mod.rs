@@ -43,6 +43,44 @@ pub use upstream::UpstreamStat;
 
 const REWRITE_TTL: u32 = 30;
 
+/// The slice of Stats that the DNS service and its listener runtime need.
+/// Kept as a trait so DNS states exactly what it needs from Stats instead of
+/// depending on the whole of it.
+pub trait DnsEventLog: Send + Sync {
+    fn count(&self, metric: Metric, domain: &str);
+    fn count_block(&self, metric: Metric, domain: &str);
+    fn count_dns_error(&self);
+    fn log_actions(&self) -> bool;
+    fn log_event(&self, kind: EventKind, message: String);
+    fn record_dns(&self, record: DnsRecord);
+}
+
+impl DnsEventLog for SharedState {
+    fn count(&self, metric: Metric, domain: &str) {
+        SharedState::count(self, metric, domain);
+    }
+
+    fn count_block(&self, metric: Metric, domain: &str) {
+        SharedState::count_block(self, metric, domain);
+    }
+
+    fn count_dns_error(&self) {
+        SharedState::count_dns_error(self);
+    }
+
+    fn log_actions(&self) -> bool {
+        SharedState::log_actions(self)
+    }
+
+    fn log_event(&self, kind: EventKind, message: String) {
+        SharedState::log_event(self, kind, message);
+    }
+
+    fn record_dns(&self, record: DnsRecord) {
+        SharedState::record_dns(self, record);
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct DnsStatus {
     pub listen: String,
@@ -77,7 +115,7 @@ impl DnsHandles {
 
 pub struct DnsService {
     adblock: Arc<AdBlocker>,
-    state: Arc<SharedState>,
+    state: Arc<dyn DnsEventLog>,
     cache: DnsCache,
     live: RwLock<Arc<LiveDns>>,
     rewrites: RewriteStore,
@@ -99,7 +137,7 @@ impl DnsService {
         cfg: &DnsConfig,
         data_dir: &Path,
         adblock: Arc<AdBlocker>,
-        state: Arc<SharedState>,
+        state: Arc<dyn DnsEventLog>,
     ) -> Result<Arc<Self>> {
         let listen: SocketAddr = cfg
             .listen
@@ -600,6 +638,16 @@ mod tests {
     use std::path::PathBuf;
     use std::str::FromStr;
 
+    fn real_state() -> Arc<SharedState> {
+        Arc::new(SharedState::new(
+            StaticInfo {
+                listen: String::new(),
+                started: Instant::now(),
+            },
+            &LoggingConfig { level: "info".into(), log_actions: true, log_requests: true, ..Default::default() },
+        ))
+    }
+
     fn build_service(
         rules: &[&str],
         mode: BlockingMode,
@@ -612,10 +660,15 @@ mod tests {
             upstream_timeout_ms: 500,
             ..DnsConfig::default()
         };
-        build_service_cfg(rules, cfg, data_dir)
+        build_service_cfg(rules, cfg, data_dir, real_state())
     }
 
-    fn build_service_cfg(rules: &[&str], cfg: DnsConfig, data_dir: PathBuf) -> Arc<DnsService> {
+    fn build_service_cfg(
+        rules: &[&str],
+        cfg: DnsConfig,
+        data_dir: PathBuf,
+        state: Arc<SharedState>,
+    ) -> Arc<DnsService> {
         let adblock_cfg = AdblockConfig {
             enabled: true,
             custom_rules: rules.iter().map(|s| s.to_string()).collect(),
@@ -625,13 +678,6 @@ mod tests {
             scriptlet_resources: PathBuf::new(),
         };
         let (adblock, _) = with_store(&adblock_cfg, Arc::new(MemoryListStore::new())).unwrap();
-        let state = Arc::new(SharedState::new(
-            StaticInfo {
-                listen: String::new(),
-                started: Instant::now(),
-            },
-            &LoggingConfig { level: "info".into(), log_actions: true, log_requests: true, ..Default::default() },
-        ));
         DnsService::new(&cfg, &data_dir, adblock, state).unwrap()
     }
 
@@ -685,8 +731,17 @@ mod tests {
 
     #[tokio::test]
     async fn aaaa_queries_stay_out_of_the_query_log_unless_enabled() {
-        let svc = service_in("log-ipv6", vec!["udp://127.0.0.1:1".into()]);
-        let mut ui = svc.state.observe();
+        let dir = std::env::temp_dir().join("proxy-dns-svc-log-ipv6");
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = DnsConfig {
+            blocking_mode: BlockingMode::NullIp,
+            upstreams: vec!["udp://127.0.0.1:1".into()],
+            upstream_timeout_ms: 500,
+            ..DnsConfig::default()
+        };
+        let state = real_state();
+        let svc = build_service_cfg(&[], cfg, dir, state.clone());
+        let mut ui = state.observe();
 
         svc.handle(&query_msg("fine.example.com.", RecordType::AAAA)).await;
         assert!(ui.dns().is_empty(), "AAAA must not be logged by default");
@@ -810,12 +865,20 @@ mod tests {
     #[tokio::test]
     async fn resolver_serves_in_process_clients() {
         let up = fake_upstream(std::net::Ipv4Addr::new(9, 9, 9, 9)).await;
-        let svc = service_with(
+        let cfg = DnsConfig {
+            blocking_mode: BlockingMode::NullIp,
+            upstreams: vec![format!("udp://{up}")],
+            upstream_timeout_ms: 500,
+            ..DnsConfig::default()
+        };
+        let state = real_state();
+        let svc = build_service_cfg(
             &["||ads.example.com^"],
-            BlockingMode::NullIp,
-            vec![format!("udp://{up}")],
+            cfg,
+            PathBuf::from("/nonexistent-for-tests"),
+            state.clone(),
         );
-        let m = &svc.state.metrics;
+        let m = &state.metrics;
 
         let addrs = svc.resolve("fine.example.com", true).await.unwrap();
         assert_eq!(addrs, vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(9, 9, 9, 9))]);
@@ -869,7 +932,7 @@ mod tests {
             strip_ech: true,
             ..DnsConfig::default()
         };
-        let svc = build_service_cfg(&[], cfg, PathBuf::from("/nonexistent-for-tests"));
+        let svc = build_service_cfg(&[], cfg, PathBuf::from("/nonexistent-for-tests"), real_state());
 
         let resp = svc.handle(&query_msg("site.example.", RecordType::HTTPS)).await;
         assert_eq!(summarize_answers(&resp), "HTTPS");
@@ -892,7 +955,7 @@ mod tests {
         // A writable settings dir: applying the setting persists it.
         let dir = std::env::temp_dir().join("proxy-dns-strip-ech");
         let _ = std::fs::remove_dir_all(&dir);
-        let svc = build_service_cfg(&[], cfg, dir);
+        let svc = build_service_cfg(&[], cfg, dir, real_state());
 
         let resp = svc.handle(&query_msg("site.example.", RecordType::HTTPS)).await;
         assert_eq!(summarize_answers(&resp), "HTTPS +ech", "off by default");

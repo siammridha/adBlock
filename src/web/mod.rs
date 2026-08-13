@@ -366,7 +366,7 @@ mod tests {
             dns_svc.clone(),
         );
         let proxy_runtime = ProxyRuntime::new(
-            state.clone(),
+            Box::new(state.clone()),
             dns_dir.join("proxy-server.json"),
             None,
             "127.0.0.1:8080",
