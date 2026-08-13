@@ -25,10 +25,6 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    if std::env::var_os("RUST_BACKTRACE").is_none() {
-        std::env::set_var("RUST_BACKTRACE", "1");
-    }
-
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // The root owns the on-disk data root and hands it to each module. Each
@@ -44,14 +40,14 @@ async fn main() -> Result<()> {
     // Stats is loaded before init_logging, which uses its level.
     let logging_cfg = LoggingConfig::load(&data_dir)?;
 
-    // `admin_listen` is wiring, not a Proxy concern: the root validates it, and
-    // owns its one override. No module settings file holds it, so PROXY_ADMIN_LISTEN
+    // `web_server_listen` is wiring, not a Proxy concern: the root validates it, and
+    // owns its one override. No module settings file holds it, so WEB_SERVER_LISTEN
     // is how a container binds the dashboard somewhere other than loopback.
-    let admin_listen = std::env::var("PROXY_ADMIN_LISTEN")
-        .unwrap_or_else(|_| proxy_base.server.admin_listen.clone());
-    if !admin_listen.is_empty() {
-        admin_listen.parse::<std::net::SocketAddr>().map_err(|e| {
-            adBlock::Error::Config(format!("invalid admin_listen '{admin_listen}': {e}"))
+    let web_server_listen = std::env::var("WEB_SERVER_LISTEN")
+        .unwrap_or_else(|_| proxy_base.server.web_server_listen.clone());
+    if !web_server_listen.is_empty() {
+        web_server_listen.parse::<std::net::SocketAddr>().map_err(|e| {
+            adBlock::Error::Config(format!("invalid web_server_listen '{web_server_listen}': {e}"))
         })?;
     }
 
@@ -75,9 +71,7 @@ async fn main() -> Result<()> {
     let exclusions = Arc::new(ExclusionStore::load(proxy_base.server.exclusions_path()));
 
     let info = StaticInfo {
-        version: env!("CARGO_PKG_VERSION").to_string(),
         listen: proxy_base.server.listen.clone(),
-        admin_listen: admin_listen.clone(),
         started: Instant::now(),
     };
     let state =
@@ -141,8 +135,8 @@ async fn main() -> Result<()> {
         dns_cfg.enabled,
     )?;
 
-    if !admin_listen.is_empty() {
-        let addr = web::parse_addr(&admin_listen)?;
+    if !web_server_listen.is_empty() {
+        let addr = web::parse_addr(&web_server_listen)?;
         let admin = web::Admin::new(
             state.clone(),
             adblock.clone(),
@@ -155,6 +149,7 @@ async fn main() -> Result<()> {
             egress.clone(),
             certs.clone(),
             Arc::new(Tester::load(&data_dir)),
+            web_server_listen.clone(),
         );
         tokio::spawn(async move {
             if let Err(e) = admin.serve(addr).await {

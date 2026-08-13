@@ -74,7 +74,7 @@ pub(crate) fn blur_runtime(on: &super::settings::DecisionSettings) -> String {
 /// verdict; a picture the model could not read never gains the class, so it
 /// stays covered.
 ///
-/// Covers CSS backgrounds too: the ones the runtime has marked `data-ab-hold`,
+/// Covers CSS backgrounds too: the ones the runtime has marked `data-ab-img`,
 /// and — until the runtime's first sweep has been over the page — anything with
 /// an inline `background-image: url(`. The runtime deletes that last selector
 /// from this stylesheet once its own marks are in place.
@@ -97,11 +97,11 @@ pub(crate) fn blur_preload_css(on: &super::settings::DecisionSettings) -> String
     }
     if on.blur_images {
         // A CSS background has no tag to match. The runtime marks the ones it
-        // finds with `data-ab-hold`, but only once it has run, so until then any
+        // finds with `data-ab-img`, but only once it has run, so until then any
         // element carrying an inline background url is covered on sight. The
         // runtime drops that second selector out of this stylesheet as soon as
         // its first sweep has looked at every element — see BLANKET there.
-        selectors.push("[data-ab-hold]:not(.abx-blur-processed)");
+        selectors.push("[data-ab-img]:not(.abx-blur-processed)");
         selectors.push(r#"[style*="background-image: url("]"#);
     }
     if selectors.is_empty() {
@@ -418,7 +418,7 @@ mod tests {
         assert!(js.contains("var HOVER_IMAGES = true;"));
         assert!(js.contains("var HOVER_VIDEOS = false;"));
         assert!(js.contains("var MARKS = true;"));
-        assert!(js.contains("data-ab-blur"), "the marks stylesheet goes in with them");
+        assert!(js.contains("data-ab-debug"), "the marks stylesheet goes in with them");
         assert!(js.contains("function report("), "and the panel itself");
         assert!(
             js.contains("function CONTROL(") && js.contains("CONTROL({"),
@@ -453,7 +453,7 @@ mod tests {
         assert_eq!(
             css,
             concat!(
-                r#"img:not(.abx-blur-processed),[data-ab-hold]:not(.abx-blur-processed),"#,
+                r#"img:not(.abx-blur-processed),[data-ab-img]:not(.abx-blur-processed),"#,
                 r#"[style*="background-image: url("]"#,
                 "{filter:blur(40px) grayscale(100%)!important}"
             )
@@ -466,7 +466,7 @@ mod tests {
             blur_preload_css(&on),
             concat!(
                 r#"img:not(.abx-blur-processed),video:not(.abx-blur-processed),"#,
-                r#"[data-ab-hold]:not(.abx-blur-processed),[style*="background-image: url("]"#,
+                r#"[data-ab-img]:not(.abx-blur-processed),[style*="background-image: url("]"#,
                 "{filter:blur(20px)!important}"
             )
         );
@@ -491,7 +491,7 @@ mod tests {
         off.blur_marks = false;
         let plain = blur_runtime(&off);
         assert!(plain.contains("var MARKS = false;"));
-        assert!(!plain.contains("data-ab-blur"), "no marks stylesheet");
+        assert!(!plain.contains("data-ab-debug"), "no marks stylesheet");
         assert!(!plain.contains("abx-blur-hud"), "no panel");
         assert!(!plain.contains("function report("), "and nothing that draws either");
         assert!(!plain.contains("__BLUR_"), "every placeholder is replaced");

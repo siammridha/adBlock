@@ -119,9 +119,7 @@ mod tests {
         use crate::stats::api::{SharedState, StaticInfo};
         SharedState::new(
             StaticInfo {
-                version: "test".into(),
                 listen: String::new(),
-                admin_listen: String::new(),
                 started: std::time::Instant::now(),
             },
             &LoggingConfig {

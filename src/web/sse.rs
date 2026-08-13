@@ -18,7 +18,7 @@ use crate::stats::api::{SharedState, UiMsg};
 use super::stats::stats_json;
 use super::AdminResponse;
 
-pub(super) fn sse_stream(state: Arc<SharedState>) -> AdminResponse {
+pub(super) fn sse_stream(state: Arc<SharedState>, web_server_listen: String) -> AdminResponse {
     let (tx, rx) = mpsc::channel::<Bytes>(64);
     let mut updates = state.subscribe_ui();
 
@@ -27,7 +27,7 @@ pub(super) fn sse_stream(state: Arc<SharedState>) -> AdminResponse {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let frame = tokio::select! {
-                _ = tick.tick() => sse_frame("stats", &stats_json(&state)),
+                _ = tick.tick() => sse_frame("stats", &stats_json(&state, &web_server_listen)),
                 msg = updates.recv() => match msg {
                     Ok(m) => ui_frame(&m),
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,

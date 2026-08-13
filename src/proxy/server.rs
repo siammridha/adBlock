@@ -748,9 +748,7 @@ mod tests {
     ) -> (Proxy, Arc<SharedState>) {
         let state = Arc::new(SharedState::new(
             StaticInfo {
-                version: "test".into(),
                 listen: String::new(),
-                admin_listen: String::new(),
                 started: std::time::Instant::now(),
             },
             &LoggingConfig {

@@ -152,7 +152,7 @@ const HOLD = "abx-blur{filter:blur(";
 {
   const p = page(build(false));
   assert(p.styles().includes(HOLD), "with no panel the runtime puts its sheet in on load");
-  assert(!p.styles().includes("data-ab-blur"), "and none of the panel's");
+  assert(!p.styles().includes("data-ab-debug"), "and none of the panel's");
   assert.equal(p.body.children.length, 0, "nothing is added to the page itself");
   assert.equal(p.seen.observed, 1, "it watches the page");
   assert.equal(p.seen.sweeps, 1, "and sweeps it");
@@ -162,7 +162,7 @@ const HOLD = "abx-blur{filter:blur(";
 const p = page(build(true));
 const panel = p.body.children.find((c) => c.id === "abx-blur-hud");
 assert(panel, "the panel is put up on load, whether or not the blur is run");
-assert(p.styles().includes("data-ab-blur"), "the panel's stylesheet is in");
+assert(p.styles().includes("data-ab-debug"), "the panel's stylesheet is in");
 assert(!p.styles().includes(HOLD), "the runtime's stylesheet must stay out until it is run");
 assert.equal(p.seen.observed, 0, "nothing is watched before the blur is run");
 assert.equal(p.seen.sweeps, 0, "and nothing is swept");

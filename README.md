@@ -74,7 +74,7 @@ allowed dependency edges, and how they are enforced are in
 | `dns`     | The DNS listener, cache, upstream pool (UDP/TCP/DoT/DoH) and health, rewrites, ECH stripping and probing. |
 | `stats`   | Counters, the rolling 24 h window, the event log, the request/query logs and their rotating files on disk, body capture storage and decoding, retention. |
 | `tester`  | The rule-type test page at `/test`, the filter list it serves, its test assets, and the record of which of them arrived. Calls nothing — every verdict is reached in the browser, so the page reports on whichever blocker is running. |
-| `web`     | Nothing of its own. It instantiates the modules, calls their APIs, and renders the dashboard + JSON API on `admin_listen`. |
+| `web`     | Nothing of its own. It instantiates the modules, calls their APIs, and renders the dashboard + JSON API on `web_server_listen`. |
 
 `main.rs` is wiring only: it builds each module's config, constructs them, hands
 them to each other, and starts the listeners.
@@ -107,9 +107,9 @@ cargo build --release
 > | `stats-excluded-domains.conf` | stats | domains kept out of the logs and counters |
 >
 > Each file is created on first run from that module's defaults. Deleting one
-> resets that module to its defaults. `admin_listen` is the one wiring-level knob
+> resets that module to its defaults. `web_server_listen` is the one wiring-level knob
 > the root owns, not a module: it defaults to `127.0.0.1:8081` and is overridden
-> with the `PROXY_ADMIN_LISTEN` environment variable (set it empty to turn the
+> with the `WEB_SERVER_LISTEN` environment variable (set it empty to turn the
 > dashboard off).
 
 No native dependencies. **You must supply a signing CA**: the proxy reads
@@ -140,58 +140,60 @@ inspected like any other.
 
 ## Run with Docker
 
-Build the image (multi-stage; `.dockerignore` keeps `target/` and CA material out):
+Build the image (multi-stage; `.dockerignore` keeps `target/` etc. out of the
+build context):
 
 ```bash
-docker build -t proxy:latest .
+docker build -t adblock:latest .
 ```
 
-The image bakes the scriptlet library and two listener settings files
-(`proxy-server.json`, `dns-server.json`) that bind on `0.0.0.0`, and sets
-`PROXY_ADMIN_LISTEN=0.0.0.0:8081`, so published ports work. It does **not**
-contain a CA — bind-mount one at run time (the container exits immediately
-without it):
+The image bakes in this checkout's own `data/certs`, `data/settings`,
+`data/blocklists`, `data/scriptlets/scriptlets.json`, and `data/blur-model`, and
+sets `WEB_SERVER_LISTEN=0.0.0.0:8081`, so it comes up already configured and
+listening on all interfaces — no bind-mounts needed to start it:
 
 ```bash
-docker run -d --name proxy \
+docker run -d --name adblock \
   -p 8080:8080 -p 8081:8081 \
-  -v "$(pwd)/ca-cert.pem:/app/data/certs/ca-cert.pem:ro" \
-  -v "$(pwd)/ca-key.pem:/app/data/certs/ca-key.pem:ro" \
-  -v proxy-data:/app/data \
-  proxy:latest
+  -v adblock-data:/app/data \
+  adblock:latest
 ```
 
-- **CA mounts** are required — point them at your step-ca intermediate in
-  production. Use absolute paths (`$(pwd)/…`); `-v` rejects bare relative paths.
+- **The baked-in CA is a dev/test key, not for production use.** For
+  production, bind-mount your own signer (e.g. a step-ca intermediate) over the
+  baked files so forged leaves chain to a root your devices already trust:
+  `-v ./ca-cert.pem:/app/data/certs/ca-cert.pem:ro -v ./ca-key.pem:/app/data/certs/ca-key.pem:ro`.
+  Use absolute paths (`$(pwd)/…`); `-v` rejects bare relative paths.
 - **`-p 8080`** proxy, **`-p 8081`** admin dashboard (drop `8081` to keep it
   private).
-- **`proxy-data`** named volume persists everything the proxy writes — blocklists,
-  settings, logs, and managed CAs — under `/app/data` (blocklists download on
-  first start).
+- **`adblock-data`** named volume persists everything the proxy writes —
+  blocklists, settings, logs, and managed CAs — under `/app/data`, inheriting
+  the baked-in files on first run.
 
 Verify:
 
 ```bash
-docker logs -f proxy    # want: "proxy listening 0.0.0.0:8080"
+docker logs -f adblock    # want: "proxy listening 0.0.0.0:8080"
 curl -x http://localhost:8080 --cacert data/certs/ca-cert.pem -I https://example.com
 ```
 
-If the container exits at once, `docker logs proxy` shows
-`CA cert/key not found … provide a signing CA` — the mounts didn't land.
+If the container exits at once, `docker logs adblock` shows
+`CA cert/key not found … provide a signing CA` — the CA files didn't land
+(e.g. a bind-mounted empty `/app/data` hid them).
 
 To change the baked settings, mount your own files over
 `/app/data/settings/proxy-server.json` (or `dns-server.json`), or mount a whole
 data dir at `/app/data` that already contains them — a bind-mounted empty dir
 hides the baked files, and the modules would then write loopback defaults. Move
-the dashboard with `-e PROXY_ADMIN_LISTEN=…`. Behind a reverse proxy (Traefik +
+the dashboard with `-e WEB_SERVER_LISTEN=…`. Behind a reverse proxy (Traefik +
 step-ca), don't publish ports — attach to its network and route a
-TCP-passthrough entrypoint to `proxy:8080`.
+TCP-passthrough entrypoint to `adblock:8080`.
 
 ---
 
 ## Admin web dashboard
 
-With `admin_listen` set (default `127.0.0.1:8081`), open
+With `web_server_listen` set (default `127.0.0.1:8081`), open
 `http://127.0.0.1:8081/`. Stats refresh every 2 s over SSE. Tabs:
 
 - **Traffic cards** — requests, blocked, errors, DNS queries/blocked/cached,
@@ -234,7 +236,7 @@ With `admin_listen` set (default `127.0.0.1:8081`), open
   link so a client can trust it.
 - **Setup** — the proxy address and the root-CA download.
 
-JSON API (all on `admin_listen`):
+JSON API (all on `web_server_listen`):
 
 | Endpoint                 | Method   | Purpose                                        |
 |--------------------------|----------|------------------------------------------------|
@@ -273,7 +275,7 @@ JSON API (all on `admin_listen`):
 | `/ca-cert.pem`           | GET      | download the active CA                         |
 
 Bind it to `127.0.0.1` only (the default) — it exposes controls. Set
-`PROXY_ADMIN_LISTEN=""` to disable it entirely.
+`WEB_SERVER_LISTEN=""` to disable it entirely.
 
 Every endpoint here is same-origin, for the dashboard only. The questions a
 filtered page asks do not come here at all: they go to the page's own address,
@@ -490,7 +492,7 @@ the binary ones survive. Two ways to run it:
   through its own HTTP client, extracts it with `tar`, and runs the converter.
   That last step needs a JS runtime: the proxy uses **[LLRT](https://github.com/awslabs/llrt)**
   (AWS's ~14 MB QuickJS runtime, shipped in the Docker image) if it's on `PATH`,
-  otherwise **Node**. Override the choice with `PROXY_JS_RUNTIME=/path/to/bin`.
+  otherwise **Node**.
 
   > uBO's scriptlets are self-registering ESM modules — the name→source→dependency
   > catalog only exists *after the JS runs* — so this conversion step is

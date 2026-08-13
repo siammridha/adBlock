@@ -87,6 +87,9 @@
   // it again.
   var wired = false;
   var CLASS = "abx-blur";
+  // Every video's own toggle() function, so the Cmd/Ctrl+B shortcut can flip
+  // all of them at once without hunting the page for buttons.
+  var toggles = [];
   // A picture with a side under this many of its own pixels is not looked at.
   // Icons, bullets, spacers and tracking pixels are most of what a page carries
   // and none of them can hold a person, but each one costs a run of the
@@ -257,12 +260,12 @@
   // verdict adds abx-blur-processed to it; nothing here has a clock. The proxy's
   // on-load stylesheet writes the same img/video rule ahead of this script; this
   // one rebuilds it and adds CSS backgrounds, which the runtime marks with
-  // data-ab-hold once it finds a real url() on them. Same switches the proxy
+  // data-ab-img once it finds a real url() on them. Same switches the proxy
   // uses: images cover img and backgrounds, videos cover video.
   var HOLD = [];
   if (IMAGES) HOLD.push("img:not(." + CLASS + "-processed)");
   if (VIDEOS) HOLD.push("video:not(." + CLASS + "-processed)");
-  if (IMAGES) HOLD.push("[data-ab-hold]:not(." + CLASS + "-processed)");
+  if (IMAGES) HOLD.push("[data-ab-img]:not(." + CLASS + "-processed)");
 
   var sheet = document.createElement("style");
   sheet.textContent =
@@ -283,14 +286,20 @@
     "." + CLASS + "-box>i{position:absolute;border-radius:5px;" +
     "background:rgba(255,255,255,.2);box-shadow:0 4px 30px rgba(0,0,0,.1);" +
     "backdrop-filter:" + FILTER + ";-webkit-backdrop-filter:" + FILTER + "}" +
-    // The per-video toggle. Placed by script at the video's top-right corner
-    // (top/right here would be against its containing block, not the video), so
-    // left/top are set as it is positioned. A z-index above everything: it is a
-    // control the reader clicks, not a cover.
-    "." + CLASS + "-toggle{position:absolute;z-index:2147483647;margin:0;" +
-    "padding:3px 8px;font:600 11px/1.4 system-ui,sans-serif;color:#fff;" +
-    "background:rgba(0,0,0,.6);border:0;border-radius:12px;cursor:pointer;" +
-    "opacity:.85;pointer-events:auto;user-select:none;-webkit-user-select:none}" +
+    // The per-video toggle, pinned to the video's top-right corner: 50px down,
+    // flush with the right edge. A z-index above everything: it is a control
+    // the reader clicks, not a cover. !important on the box properties: a
+    // page's own aspect-ratio wrapper (Bootstrap's .ratio>*, and others like
+    // it) stretches every one of its children to fill it at the same
+    // specificity as this rule, which would otherwise win or lose by source
+    // order alone.
+    "." + CLASS + "-toggle{position:absolute!important;top:50px!important;" +
+    "right:0!important;left:auto!important;width:auto!important;" +
+    "height:auto!important;z-index:2147483647;margin:0;" +
+    "padding:6px 14px;font:600 14px/1.4 system-ui,sans-serif;color:#fff;" +
+    "background:rgba(0,0,0,.6);border:0;border-radius:16px;cursor:pointer;" +
+    "opacity:.4;transition:opacity .15s ease;pointer-events:auto;user-select:none;" +
+    "-webkit-user-select:none}" +
     "." + CLASS + "-toggle:hover{opacity:1}" +
     // The hold: blurred if the on-load switch says so, hidden outright if it
     // does not. Lets go the moment a verdict adds abx-blur-processed. A hold
@@ -335,6 +344,7 @@
     // one of those paths reports itself through mark() already, and this runs
     // whether or not marks are on.
     if (state === "clear" || state === "blurred" || state === "skipped") {
+      el.__abProc = true;
       el.classList.add(CLASS + "-processed");
     }
     if (MARKS) report(el, state, note);
@@ -1192,6 +1202,7 @@
     unbake(el, false);
     // Re-arm the hold: the next picture on this node has not been looked at, so
     // drop the last one's verdict class or the hold rule would skip it.
+    el.__abProc = false;
     el.classList.remove(CLASS + "-processed");
     if (MARKS) outline(el, []);
     visible.unobserve(el);
@@ -1262,6 +1273,7 @@
         // the cover was there to hide.
         if (why !== "unreadable") {
           show(v);
+          v.__abProc = true;
           v.classList.add(CLASS + "-processed");
         }
         if (MARKS) outline(v, []);
@@ -1329,6 +1341,11 @@
         .then(findPeople)
         .then(function (people) {
           v.__abLooked = true;
+          // The reader can turn the blur off while a look is out at the worker.
+          // Landing after that would put the patch box straight back over a
+          // video the reader just asked to see, so a late answer is dropped
+          // rather than acted on.
+          if (v.__abOff) return;
           // No answer is nearly always a frame the page was not allowed to
           // read, which the model reports as a failure rather than throwing —
           // so the reload that asks for permission has to be tried from here
@@ -1403,30 +1420,19 @@
     // the cover comes off. On again, the current frame is looked at at once and
     // the sampling loop is restarted.
     var btn = null;
-    function place() {
-      // The button is an absolute sibling of the video, so it shares the video's
-      // containing block and rides along on scroll. Its own corner is measured
-      // at the origin and the video's top-right is stepped to from there, which
-      // holds however the page nests the video — the same trick the patch layers
-      // use.
-      btn.style.left = "0px";
-      btn.style.top = "0px";
-      var o = btn.getBoundingClientRect();
-      var r = v.getBoundingClientRect();
-      btn.style.left = r.right - o.left - btn.offsetWidth - 6 + "px";
-      btn.style.top = r.top - o.top + 6 + "px";
-    }
     function toggle() {
       v.__abOff = !v.__abOff;
       btn.textContent = v.__abOff ? "Blur off" : "Blur on";
       if (v.__abOff) {
         // Reader turned this video's blur off: reveal it and mark it processed
         // so the hold rule lets go too.
+        v.__abProc = true;
         v.classList.add(CLASS + "-processed");
         show(v);
         if (MARKS) outline(v, []);
       } else {
         // Back on: re-arm the hold, then look again from scratch.
+        v.__abProc = false;
         v.classList.remove(CLASS + "-processed");
         look();
         schedule();
@@ -1446,8 +1452,7 @@
         toggle();
       });
       (v.parentNode || document.body).insertBefore(btn, v);
-      place();
-      if (window.ResizeObserver) new ResizeObserver(place).observe(v);
+      toggles.push(toggle);
     }
 
     // The reader's switch is put up as soon as the video has laid out, before
@@ -1475,6 +1480,7 @@
       v.__abStop = false;
       show(v);
       // Re-arm the hold for the new video, same as reset() does for a picture.
+      v.__abProc = false;
       v.classList.remove(CLASS + "-processed");
       if (MARKS) outline(v, []);
     });
@@ -1530,12 +1536,12 @@
   // on either is behind everything else on the page, and holding one of those
   // back holds back the whole page rather than a picture in it.
   var UNSEEN =
-    "*:not(img):not(video):not(html):not(body):not([data-ab-bg])";
+    "*:not(img):not(video):not(html):not(body):not([data-ab-skiped])";
 
   // The on-load stylesheet blurs anything with an inline background url,
   // because before this sweep has run there is nothing else to match a
   // background div on. Once every element has been looked at, the ones holding a
-  // picture carry data-ab-hold and that blanket rule only blurs elements no
+  // picture carry data-ab-img and that blanket rule only blurs elements no
   // verdict will ever clear — a box with a border image, a gradient placeholder
   // — so it is cut out of the sheet. Written exactly as blur_preload_css joins
   // it, leading comma and all.
@@ -1550,12 +1556,12 @@
     var all = document.querySelectorAll(UNSEEN);
     for (var i = 0; i < all.length; i++) {
       var url = background(all[i]);
-      all[i].dataset.abBg = "";
+      all[i].dataset.abSkiped = "";
       if (!url) continue;
       // The tag hold rule reaches img and video on its own; a background div has
       // no tag to match, so mark it here — the same moment the old per-element
       // hold went on. The hold rule covers it until a verdict clears the mark.
-      all[i].dataset.abHold = "";
+      all[i].dataset.abImg = "";
       all[i].__abBg = url;
       watchImage(all[i], url);
     }
@@ -1598,11 +1604,26 @@
   // and the player are the same elements throughout, and going back puts
   // different pictures in them. HaramBlur watches the same one attribute for the
   // same reason; a CSS background gets the same treatment on "style" instead.
+  // A player that manages its own state classes on a video (playing, paused,
+  // fullscreen, ...) sometimes writes the whole class attribute rather than
+  // adding to it, which wipes out abx-blur-processed along with whatever else
+  // this script had put there. That drops the hold back over a video already
+  // given a verdict — or one the reader switched off — blurring or hiding it
+  // again for no reason. __abProc is this script's own record of whether the
+  // class belongs on the element, kept outside the attribute the page keeps
+  // overwriting, so it can be put straight back.
+  function restoreProcessed(el) {
+    if (el.tagName === "VIDEO" && el.__abProc && !el.classList.contains(CLASS + "-processed")) {
+      el.classList.add(CLASS + "-processed");
+    }
+  }
+
   var watcher = new MutationObserver(function (records) {
     for (var i = 0; i < records.length; i++) {
       var record = records[i];
       if (record.type === "attributes") {
         if (record.attributeName === "style") watchBackground(record.target);
+        else if (record.attributeName === "class") restoreProcessed(record.target);
         else watch(record.target);
         continue;
       }
@@ -1635,12 +1656,20 @@
       wired = true;
       (document.head || document.documentElement).appendChild(sheet);
       watchLayout();
+      document.addEventListener("keydown", function (e) {
+        if (e.key !== "b" && e.key !== "B") return;
+        if (!e.metaKey && !e.ctrlKey) return;
+        var t = e.target;
+        if (t && (t.isContentEditable || t.tagName === "INPUT" || t.tagName === "TEXTAREA")) return;
+        e.preventDefault();
+        for (var i = 0; i < toggles.length; i++) toggles[i]();
+      });
     }
     watcher.observe(document.documentElement, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["src", "style"],
+      attributeFilter: ["src", "style", "class"],
     });
     if (document.readyState === "loading") {
       document.addEventListener("DOMContentLoaded", sweepAll, { once: true });

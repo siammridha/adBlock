@@ -9,7 +9,7 @@ use crate::stats::api::{EventKind, SharedState};
 use super::respond::json_ok;
 use super::AdminResponse;
 
-pub(super) fn stats_json(state: &SharedState) -> Value {
+pub(super) fn stats_json(state: &SharedState, web_server_listen: &str) -> Value {
     let h = state.history.snapshot();
     let mut totals = serde_json::Map::new();
     let mut series = serde_json::Map::new();
@@ -22,9 +22,9 @@ pub(super) fn stats_json(state: &SharedState) -> Value {
     };
     json!({
         "info": {
-            "version": state.info.version,
+            "version": env!("CARGO_PKG_VERSION"),
             "listen": state.info.listen,
-            "admin_listen": state.info.admin_listen,
+            "web_server_listen": web_server_listen,
         },
         "uptime_secs": state.uptime_secs(),
         "metrics": state.metrics.view(),
@@ -39,7 +39,7 @@ pub(super) fn stats_json(state: &SharedState) -> Value {
     })
 }
 
-pub(super) fn config(state: &SharedState, body: &[u8]) -> AdminResponse {
+pub(super) fn config(state: &SharedState, body: &[u8], web_server_listen: &str) -> AdminResponse {
     let change = match crate::stats::api::StatsOverrides::parse(body) {
         Ok(c) => c,
         Err(e) => {
@@ -61,7 +61,7 @@ pub(super) fn config(state: &SharedState, body: &[u8]) -> AdminResponse {
             s.log_rotate_hours.unwrap_or_default()
         ),
     );
-    json_ok(stats_json(state))
+    json_ok(stats_json(state, web_server_listen))
 }
 
 pub(super) fn exclusions_json(state: &SharedState) -> Value {
@@ -100,9 +100,9 @@ pub(super) fn edit_exclusions(state: &SharedState, body: &[u8]) -> AdminResponse
     }
 }
 
-pub(super) fn reset(state: &SharedState, dns: &DnsService) -> AdminResponse {
+pub(super) fn reset(state: &SharedState, dns: &DnsService, web_server_listen: &str) -> AdminResponse {
     state.reset_stats();
     dns.reset_upstream_stats();
     state.log_event(EventKind::Info, "statistics reset");
-    json_ok(stats_json(state))
+    json_ok(stats_json(state, web_server_listen))
 }

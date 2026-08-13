@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
-# Multi-stage build for proxy (ad/tracker-blocking proxy, no native deps).
-# The build context is pruned by .dockerignore (keeps target/, CA material, etc.
-# out of the builder and the image).
+# Multi-stage build for adBlock (ad/tracker-blocking proxy, no native deps).
+# The build context is pruned by .dockerignore (keeps target/ etc. out of the
+# builder and the image). This checkout's own data/certs and data/settings ARE
+# included and get baked into the image — see the MITM signing CA note below.
 
 # ---- builder ---------------------------------------------------------------
 FROM rust:1-bookworm AS builder
@@ -42,31 +43,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates tar gzip \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /build/target/release/proxy /usr/local/bin/proxy
+COPY --from=builder /build/target/release/adBlock /usr/local/bin/adBlock
 # LLRT + the converter script: together they let the scriptlet library be
 # refreshed from uBO at runtime, inside the container.
 COPY --from=llrt /usr/local/bin/llrt /usr/local/bin/llrt
 COPY tools /app/tools
-# Ship the pre-generated scriptlet library so scriptlets work out of the box.
-# It lives under data/ now (the old top-level lists/ dir is gone). Everything
-# else the proxy persists (blocklists, settings, logs, certs) is created at
-# runtime under /app/data. Blocklists download on first start.
+# Ship the pre-generated scriptlet library and the blur model weights so both
+# work out of the box. Everything else the proxy persists (blocklists, logs)
+# is created at runtime under /app/data. Blocklists download on first start.
 COPY data/scriptlets/scriptlets.json /app/data/scriptlets/scriptlets.json
+COPY data/blur-model /app/data/blur-model
 
-# Each module builds its config from built-in defaults, then layers its own
-# settings file from /app/data/settings over them. The container needs one
-# non-default value: bind on all interfaces instead of loopback, so a published
-# port / reverse proxy can reach the proxy, admin UI, and DNS. Bake the listener
-# settings of the two modules that have one; adblock and stats use their
-# defaults. A named data volume inherits these on first run, like the scriptlet
-# library above. The admin UI has no settings file (the root owns that knob), so
-# it moves off loopback via PROXY_ADMIN_LISTEN below.
-RUN mkdir -p /app/data/settings \
- && printf '{"enabled": true, "listen": "0.0.0.0:8080"}\n' \
-      > /app/data/settings/proxy-server.json \
- && printf '{"enabled": true, "listen": "0.0.0.0:53"}\n' \
-      > /app/data/settings/dns-server.json
-ENV PROXY_ADMIN_LISTEN=0.0.0.0:8081
+# Ship this checkout's own settings and CA (dev/test key, not for production
+# use) so the image comes up already configured the same way. A named data
+# volume inherits these on first run, like the scriptlet library above. The
+# admin UI has no settings file (the root owns that knob), so it's placed via
+# WEB_SERVER_LISTEN below.
+COPY data/certs /app/data/certs
+COPY data/settings /app/data/settings
+COPY data/blocklists /app/data/blocklists
+ENV WEB_SERVER_LISTEN=0.0.0.0:8081
 
 # proxy + admin dashboard.
 EXPOSE 8080 8081
@@ -78,9 +74,11 @@ VOLUME ["/app/data"]
 # --- MITM signing CA (REQUIRED) --------------------------------------------
 # The proxy signs per-host leaf certs with ca_cert/ca_key (default paths
 # /app/data/certs/ca-cert.pem, /app/data/certs/ca-key.pem) and REFUSES TO START
-# if they're missing — it never generates its own CA. Bind-mount a signer at run
-# time, e.g. a step-ca (or other private-PKI) intermediate so forged leaves
-# chain to a root your devices already trust:
+# if they're missing — it never generates its own CA. This image ships this
+# checkout's own dev/test CA baked in under /app/data/certs, so it's not
+# suitable for production use as-is. To use a real signer instead — e.g. a
+# step-ca (or other private-PKI) intermediate so forged leaves chain to a root
+# your devices already trust — bind-mount over the baked-in files:
 #   -v ./ca-cert.pem:/app/data/certs/ca-cert.pem:ro -v ./ca-key.pem:/app/data/certs/ca-key.pem:ro
 # (A self-signed root works too — mount it the same way and install it in each
 # client's trust store.)
@@ -88,15 +86,15 @@ VOLUME ["/app/data"]
 # --- Upstream (egress) trust -----------------------------------------------
 # To trust a private/corporate CA on the *upstream* side (fixes UnknownIssuer
 # when your network does TLS inspection) — distinct from the MITM CA above —
-# mount the PEM and rebuild the store. ENTRYPOINT is "proxy", so override it to
-# get a shell (otherwise the args are passed to proxy, not run as a command):
+# mount the PEM and rebuild the store. ENTRYPOINT is "adBlock", so override it
+# to get a shell (otherwise the args are passed to adBlock, not run as a command):
 #   docker run --entrypoint sh \
 #     -v "$(pwd)/corp-ca.crt:/usr/local/share/ca-certificates/corp.crt" ... proxy:latest \
-#     -c 'update-ca-certificates && proxy'
+#     -c 'update-ca-certificates && adBlock'
 #
 # Note: /app/data is a VOLUME. A single-file bind mount at
 # /app/data/certs/ca-cert.pem still lands correctly on top of that volume.
 
 # proxy layers each module's settings file under /app/data/settings over that
 # module's built-in defaults.
-ENTRYPOINT ["proxy"]
+ENTRYPOINT ["adBlock"]

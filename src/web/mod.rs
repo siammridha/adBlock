@@ -90,6 +90,7 @@ pub struct Admin {
     egress: Arc<EgressPolicy>,
     certs: Arc<CertStore>,
     tester: Arc<Tester>,
+    web_server_listen: String,
 }
 
 impl Admin {
@@ -106,6 +107,7 @@ impl Admin {
         egress: Arc<EgressPolicy>,
         certs: Arc<CertStore>,
         tester: Arc<Tester>,
+        web_server_listen: String,
     ) -> Arc<Self> {
         Arc::new(Self {
             state,
@@ -119,6 +121,7 @@ impl Admin {
             egress,
             certs,
             tester,
+            web_server_listen,
         })
     }
 
@@ -167,12 +170,16 @@ impl Admin {
 
         match (&method, path.as_str()) {
             (&Method::GET, "/") => html(dashboard()),
-            (&Method::GET, "/api/stream") => sse_stream(self.state.clone()),
+            (&Method::GET, "/api/stream") => {
+                sse_stream(self.state.clone(), self.web_server_listen.clone())
+            }
             (&Method::GET, "/api/requests") => logs::requests_page(&self.state, &query),
             (&Method::GET, "/api/request") => logs::request_detail(&self.state, &query),
             (&Method::GET, "/api/request/body") => logs::request_body_decode(&self.state, &query),
             (&Method::GET, "/api/queries") => logs::queries_page(&self.state, &query),
-            (&Method::GET, "/api/stats") => json_ok(stats_json(&self.state)),
+            (&Method::GET, "/api/stats") => {
+                json_ok(stats_json(&self.state, &self.web_server_listen))
+            }
             (&Method::GET, "/api/errors") => meta::error_log(&self.state),
             (&Method::GET, "/api/scriptlets") => json_ok(scriptlets_json(&self.curation)),
             (&Method::GET, "/api/scriptlet") => {
@@ -223,8 +230,10 @@ impl Admin {
             "/api/scriptlets/update" => {
                 blocklists::update_scriptlets(&self.state, &self.updater, &self.curation).await
             }
-            "/api/stats/reset" => stats::reset(&self.state, &self.dns_runtime.service()),
-            "/api/stats/config" => stats::config(&self.state, body),
+            "/api/stats/reset" => {
+                stats::reset(&self.state, &self.dns_runtime.service(), &self.web_server_listen)
+            }
+            "/api/stats/config" => stats::config(&self.state, body, &self.web_server_listen),
             "/api/stats/exclusions" => stats::edit_exclusions(&self.state, body),
             "/api/errors/clear" => meta::clear_errors(&self.state),
             "/api/server/config" => {
@@ -277,7 +286,7 @@ impl Admin {
 
 pub fn parse_addr(s: &str) -> Result<SocketAddr> {
     s.parse()
-        .map_err(|e| Error::Config(format!("invalid admin_listen '{s}': {e}")))
+        .map_err(|e| Error::Config(format!("invalid web_server_listen '{s}': {e}")))
 }
 
 const DASHBOARD: &str = include_str!("dashboard.html");
@@ -337,9 +346,7 @@ mod tests {
             crate::adblock::api::with_store(&cfg, Arc::new(MemoryListStore::new())).unwrap();
         let state = Arc::new(SharedState::new(
             StaticInfo {
-                version: "test".into(),
                 listen: String::new(),
-                admin_listen: String::new(),
                 started: std::time::Instant::now(),
             },
             &LoggingConfig { level: "info".into(), log_actions: true, log_requests: true, ..Default::default() },
@@ -392,6 +399,7 @@ mod tests {
             egress,
             certs,
             Arc::new(Tester::memory()),
+            "127.0.0.1:8081".to_string(),
         )
     }
 
@@ -452,7 +460,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let v = body_json(resp).await;
         assert_eq!(v["metrics"]["requests_total"], 0);
-        assert_eq!(v["info"]["version"], "test");
+        assert_eq!(v["info"]["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(v["info"]["web_server_listen"], "127.0.0.1:8081");
     }
 
     #[tokio::test]

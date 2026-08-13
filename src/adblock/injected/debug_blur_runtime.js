@@ -38,12 +38,12 @@
   function styles() {
     var sheet = document.createElement("style");
     sheet.textContent =
-      "[data-ab-blur]{outline:3px solid #888!important;outline-offset:-3px!important}" +
-      '[data-ab-blur="looking"]{outline-color:#39f!important}' +
-      '[data-ab-blur="skipped"]{outline-color:#a3c!important}' +
-      '[data-ab-blur="clear"]{outline-color:#2c2!important}' +
-      '[data-ab-blur="blurred"]{outline-color:#e33!important}' +
-      '[data-ab-blur="failed"]{outline-color:#f90!important}' +
+      "[data-ab-debug]{outline:3px solid #888!important;outline-offset:-3px!important}" +
+      '[data-ab-debug="looking"]{outline-color:#39f!important}' +
+      '[data-ab-debug="skipped"]{outline-color:#a3c!important}' +
+      '[data-ab-debug="clear"]{outline-color:#2c2!important}' +
+      '[data-ab-debug="blurred"]{outline-color:#e33!important}' +
+      '[data-ab-debug="failed"]{outline-color:#f90!important}' +
       // One box per person found, wherever it was found, labelled with
       // the class and the score. Separate from the blur patches: these are
       // drawn for every person, blurred or not.
@@ -392,7 +392,7 @@
   // this is a debugging switch.
   function report(el, state, note) {
     var text = state + (note === undefined ? "" : " " + note);
-    el.dataset.abBlur = state;
+    el.dataset.abDebug = state;
     el.title = "blur: " + text;
     say(el, text);
     if (state !== "queued" && state !== "looking") top(el);

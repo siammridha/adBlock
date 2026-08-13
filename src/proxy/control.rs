@@ -258,9 +258,7 @@ mod tests {
     fn state() -> Arc<SharedState> {
         Arc::new(SharedState::new(
             StaticInfo {
-                version: "test".into(),
                 listen: String::new(),
-                admin_listen: String::new(),
                 started: std::time::Instant::now(),
             },
             &LoggingConfig { level: "info".into(), log_actions: true, log_requests: true, ..Default::default() },

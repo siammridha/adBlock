@@ -10,7 +10,7 @@ pub struct ServerConfig {
     pub listen: String,
     /// Where the admin web UI listens. The root wiring validates it and hands it
     /// to the web app.
-    pub admin_listen: String,
+    pub web_server_listen: String,
     /// Root of the proxy's on-disk data tree. Proxy keeps its certificates under
     /// `certs/` and its settings files under `settings/`. Defaults to `data`, the
     /// same root the other modules default to, so the existing layout is shared.
@@ -18,7 +18,7 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
-    /// Proxy validates its own listen address; `admin_listen` belongs to the
+    /// Proxy validates its own listen address; `web_server_listen` belongs to the
     /// web app and is checked by the root wiring.
     pub fn validate(&self) -> Result<()> {
         self.listen
@@ -74,7 +74,7 @@ impl Default for ServerConfig {
         Self {
             enabled: true,
             listen: "127.0.0.1:8080".into(),
-            admin_listen: "127.0.0.1:8081".into(),
+            web_server_listen: "127.0.0.1:8081".into(),
             data_dir: PathBuf::from("data"),
         }
     }
@@ -106,7 +106,7 @@ pub struct ProxyBaseConfig {
 impl ProxyBaseConfig {
     /// Build Proxy's base config from built-in defaults. `data_dir` is
     /// root-supplied wiring and always wins for the on-disk data root.
-    /// `admin_listen` is validated by the root, not here.
+    /// `web_server_listen` is validated by the root, not here.
     pub fn load(data_dir: &std::path::Path) -> Result<Self> {
         let cfg = Self {
             server: ServerConfig {

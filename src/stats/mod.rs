@@ -137,9 +137,7 @@ impl StatsOverrides {
 }
 
 pub struct StaticInfo {
-    pub version: String,
     pub listen: String,
-    pub admin_listen: String,
     pub started: Instant,
 }
 
@@ -741,9 +739,7 @@ mod tests {
 
     fn state() -> Arc<SharedState> {
         let info = StaticInfo {
-            version: "test".into(),
             listen: String::new(),
-            admin_listen: String::new(),
             started: Instant::now(),
         };
         let logging = LoggingConfig {
@@ -954,9 +950,7 @@ mod tests {
 
     fn state_with_log(path: &std::path::Path) -> Arc<SharedState> {
         let info = StaticInfo {
-            version: "test".into(),
             listen: String::new(),
-            admin_listen: String::new(),
             started: Instant::now(),
         };
         let logging = LoggingConfig {
@@ -1016,9 +1010,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let info = StaticInfo {
-            version: "test".into(),
             listen: String::new(),
-            admin_listen: String::new(),
             started: Instant::now(),
         };
         let logging =
@@ -1083,9 +1075,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let info = || StaticInfo {
-            version: "test".into(),
             listen: String::new(),
-            admin_listen: String::new(),
             started: Instant::now(),
         };
         let logging =
@@ -1122,9 +1112,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let info = StaticInfo {
-            version: "test".into(),
             listen: String::new(),
-            admin_listen: String::new(),
             started: Instant::now(),
         };
         let logging =
@@ -1188,9 +1176,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let info = StaticInfo {
-            version: "test".into(),
             listen: String::new(),
-            admin_listen: String::new(),
             started: Instant::now(),
         };
         let logging =
@@ -1229,9 +1215,7 @@ mod tests {
         assert_eq!(s.stats_settings().log_rotate_hours, Some(168));
 
         let info = StaticInfo {
-            version: "test".into(),
             listen: String::new(),
-            admin_listen: String::new(),
             started: Instant::now(),
         };
         let s2 = SharedState::new(info, &logging).with_data_dir(&dir);
@@ -1242,9 +1226,7 @@ mod tests {
     #[test]
     fn an_inert_exchange_never_computes_or_attaches() {
         let info = StaticInfo {
-            version: "test".into(),
             listen: String::new(),
-            admin_listen: String::new(),
             started: Instant::now(),
         };
         let s = Arc::new(SharedState::new(

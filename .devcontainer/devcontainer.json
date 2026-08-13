@@ -47,12 +47,12 @@
 	// Trust the Mac's roots for anything in here that makes an outbound TLS
 	// connection — the proxy's upstream requests, cargo, curl. rustls reads the
 	// Debian store (/etc/ssl/certs), so the mounted bundle has to land there.
-	"postCreateCommand": "sudo cp /usr/local/share/mac-roots.pem /usr/local/share/ca-certificates/mac-roots.crt && sudo update-ca-certificates",
+	"postCreateCommand": "sudo cp /usr/local/share/mac-roots.pem /usr/local/share/ca-certificates/mac-roots.crt && sudo update-ca-certificates"
 
 	// DNS needs UDP, which VS Code's forwardPorts can't do (TCP only), so
 	// publish port 53 straight through docker -p, bound to the Mac's loopback.
-	"appPort": [
-		"127.0.0.1:53:53/udp",
-		"127.0.0.1:53:53/tcp"
-	]
+	// "appPort": [
+	// 	"127.0.0.1:53:53/udp",
+	// 	"127.0.0.1:53:53/tcp"
+	// ]
 }

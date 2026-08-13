@@ -31,6 +31,21 @@ pub(super) fn request_type<B>(req: &Request<B>) -> String {
             "video" | "audio" => "media",
             "font" => "font",
             "object" | "embed" => "object",
+            // A service worker serving a navigation fetches the page with an
+            // empty destination but the navigate mode, so the browser still
+            // renders the result as a page. Named a document, not a fetch, so it
+            // is handed cosmetic rules, scriptlets and the blur runtime — none
+            // of which a plain fetch ever gets. A real `fetch()` never carries
+            // the navigate mode, so this only catches navigations.
+            "empty"
+                if header_is(
+                    req,
+                    hyper::header::HeaderName::from_static("sec-fetch-mode"),
+                    "navigate",
+                ) =>
+            {
+                "document"
+            }
             "empty" => "fetch",
             _ => "other",
         }
@@ -165,6 +180,22 @@ mod tests {
     #[test]
     fn a_frame_is_named_a_subdocument() {
         assert_eq!(request_type(&req(&[("sec-fetch-dest", "iframe")])), "subdocument");
+    }
+
+    /// A service worker serving a navigation fetches the page with an empty
+    /// destination but the navigate mode. It is still a page and must be named a
+    /// document, or it gets no cosmetic rules, scriptlets or blur runtime.
+    #[test]
+    fn a_service_worker_navigation_is_a_document_not_a_fetch() {
+        assert_eq!(
+            request_type(&req(&[("sec-fetch-dest", "empty"), ("sec-fetch-mode", "navigate")])),
+            "document"
+        );
+        // A plain fetch never carries the navigate mode, so it stays a fetch.
+        assert_eq!(
+            request_type(&req(&[("sec-fetch-dest", "empty"), ("sec-fetch-mode", "cors")])),
+            "fetch"
+        );
     }
 
     #[test]

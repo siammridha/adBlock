@@ -74,11 +74,6 @@ impl ScriptletSource for UboShellSource {
 }
 
 fn js_runtime() -> String {
-    if let Ok(bin) = std::env::var("PROXY_JS_RUNTIME") {
-        if !bin.trim().is_empty() {
-            return bin;
-        }
-    }
     if on_path("llrt") {
         return "llrt".into();
     }
