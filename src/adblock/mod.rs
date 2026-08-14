@@ -357,8 +357,20 @@ impl AdBlocker {
     /// Whether a rule blocks the host outright — one like `||ads.example^`,
     /// which also matches the host's root document. A rule that only blocks a
     /// specific resource does not.
+    ///
+    /// A CONNECT tunnel carries no source page, so a rule with options
+    /// (`$domain=`, `$third-party`, a resource type, ...) can't be judged
+    /// correctly here — with no source to check them against, the engine
+    /// matches such a rule unconditionally rather than rejecting it. Only a
+    /// plain host rule, with no options, is safe to act on this early; a
+    /// conditional one is left for the real per-request check, once the
+    /// source page is known.
     pub fn check_host(&self, scheme: &str, host: &str) -> BlockDecision {
-        self.check(&format!("{scheme}://{host}/"), "", "document")
+        let decision = self.check(&format!("{scheme}://{host}/"), "", "document");
+        match decision.attribution.rule.as_deref() {
+            Some(rule) if decision.blocked && rule.contains('$') => BlockDecision::pass(),
+            _ => decision,
+        }
     }
 
     pub fn check(&self, url: &str, source_url: &str, request_type: &str) -> BlockDecision {
@@ -1175,6 +1187,19 @@ mod tests {
             "image",
         );
         assert!(d.blocked);
+    }
+
+    #[test]
+    fn check_host_blocks_a_plain_host_rule_but_not_a_domain_scoped_one() {
+        let (b, _) = blocker_with(&["||ads.example.com^", "||cdn.example.com^$domain=news.example.org"]);
+        assert!(
+            b.check_host("https", "ads.example.com").blocked,
+            "a rule with no options blocks a CONNECT outright"
+        );
+        assert!(
+            !b.check_host("https", "cdn.example.com").blocked,
+            "a rule scoped to a source page can't be judged with no source page, so a CONNECT must not block on it"
+        );
     }
 
     #[test]

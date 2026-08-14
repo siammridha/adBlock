@@ -59,7 +59,9 @@ pub struct DecisionOverrides {
     pub blur_hover_images: Option<bool>,
     pub blur_hover_videos: Option<bool>,
     pub blur_marks: Option<bool>,
-    /// Blur radius in CSS pixels, 10–50 — HaramBlur's own range.
+    /// Blur strength as a percentage, 10–100. HaramBlur's own range is a CSS
+    /// pixel radius of 10–50; this is that same number shown as a percentage
+    /// and extended up to 100.
     pub blur_amount: Option<u8>,
     /// How eager the detector is, 10–100 — HaramBlur's 0.1–1 as a percentage.
     /// Higher blurs on weaker evidence.
@@ -105,7 +107,7 @@ impl DecisionOverrides {
             blur_hover_images: flag("blur_hover_images"),
             blur_hover_videos: flag("blur_hover_videos"),
             blur_marks: flag("blur_marks"),
-            blur_amount: number("blur_amount", 10, 50)?.map(|n| n as u8),
+            blur_amount: number("blur_amount", 10, 100)?.map(|n| n as u8),
             blur_strictness: number("blur_strictness", 10, 100)?.map(|n| n as u8),
         })
     }
@@ -236,7 +238,7 @@ impl DecisionPolicy {
             blur_hover_images: AtomicBool::new(saved.blur_hover_images.unwrap_or(false)),
             blur_hover_videos: AtomicBool::new(saved.blur_hover_videos.unwrap_or(false)),
             blur_marks: AtomicBool::new(saved.blur_marks.unwrap_or(false)),
-            blur_amount: AtomicU8::new(saved.blur_amount.unwrap_or(25).clamp(10, 50)),
+            blur_amount: AtomicU8::new(saved.blur_amount.unwrap_or(25).clamp(10, 100)),
             blur_strictness: AtomicU8::new(saved.blur_strictness.unwrap_or(40).clamp(10, 100)),
             path,
         };
@@ -409,10 +411,10 @@ mod tests {
         assert_eq!((o.blur, o.blur_amount, o.blur_strictness), (Some(true), Some(10), Some(100)));
         assert_eq!(DecisionOverrides::parse(b"{}").unwrap().blur_amount, None, "absent is fine");
         for bad in [
-            // The radius and the strictness both run over HaramBlur's range, so
-            // a number outside it is a caller sending something else's units.
+            // The amount and the strictness both run 10-100, so a number
+            // outside that is a caller sending something else's units.
             &br#"{"blur_amount":9}"#[..],
-            &br#"{"blur_amount":51}"#[..],
+            &br#"{"blur_amount":101}"#[..],
             &br#"{"blur_strictness":9}"#[..],
             &br#"{"blur_strictness":101}"#[..],
             &br#"{"blur_amount":"20"}"#[..],

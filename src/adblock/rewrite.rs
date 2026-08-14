@@ -161,9 +161,11 @@ pub(crate) const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Whether a response's own `Content-Type` says picture — the one accurate
 /// signal for "is this an image", read off the response instead of guessed
 /// from the request (a script tag can fetch a picture, a request can be
-/// misclassified, but the bytes that came back don't lie).
+/// misclassified, but the bytes that came back don't lie). Vector and icon
+/// formats are excluded: they carry no pixels the blur detector can look at,
+/// so there is nothing to buffer them for.
 pub(crate) fn response_is_image(headers: &hyper::HeaderMap) -> bool {
-    headers
+    let content_type = headers
         .get(hyper::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
@@ -171,8 +173,12 @@ pub(crate) fn response_is_image(headers: &hyper::HeaderMap) -> bool {
         .next()
         .unwrap_or("")
         .trim()
-        .to_ascii_lowercase()
-        .starts_with("image/")
+        .to_ascii_lowercase();
+    content_type.starts_with("image/")
+        && !matches!(
+            content_type.as_str(),
+            "image/svg+xml" | "image/x-icon" | "image/vnd.microsoft.icon"
+        )
 }
 
 /// Whether a response is a picture the server-side blur prototype can look

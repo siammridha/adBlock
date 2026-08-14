@@ -67,7 +67,7 @@ lru = "0.18.0"
 # whatever format a picture arrives in and always re-encodes the result as
 # JPEG.
 ort = { version = "2.0.0-rc.13", default-features = false, features = ["load-dynamic", "coreml", "openvino"] }
-image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "rayon"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "avif-native", "rayon"] }
 
 # Allocator: jemalloc returns freed memory to the OS far better than glibc
 # malloc, which spins up one arena per worker thread and retains each arena's

@@ -861,7 +861,7 @@
           <legend>Blur</legend>
           <p class="hint switches" style="margin-top:8px">
             <span class="slide">Blur amount
-              <input type="range" id="blur-amount" min="10" max="50" step="1">
+              <input type="range" id="blur-amount" min="10" max="100" step="1">
               <output id="blur-amount-value"></output></span>
             <label class="sw"><input type="checkbox" id="blur-gray"> Grayscale</label>
           </p>
@@ -1410,7 +1410,7 @@ $("blur-on").addEventListener("change", blurGroups);
 $("blur-server").addEventListener("change", blurGroups);
 // A slider says nothing on its own, so each one writes its value beside it.
 function blurSlides(){
-  $("blur-amount-value").textContent = $("blur-amount").value + " px";
+  $("blur-amount-value").textContent = $("blur-amount").value + "%";
   $("blur-strictness-value").textContent = $("blur-strictness").value + "%";
 }
 $("blur-amount").addEventListener("input", blurSlides);

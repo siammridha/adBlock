@@ -90,6 +90,47 @@
   // Every video's own toggle() function, so the Cmd/Ctrl+B shortcut can flip
   // all of them at once without hunting the page for buttons.
   var toggles = [];
+
+  // The toggle button is a sibling of its video, not a child, so CSS alone
+  // cannot pin it to the video's corner: an absolutely positioned sibling is
+  // placed against its nearest positioned ancestor, which is rarely the video
+  // itself and is shared by every other video under the same ancestor. Its
+  // position is worked out from the video's own rect instead, the same trick
+  // placeAll() uses for a patch layer: reset to the origin, measure where that
+  // origin actually landed, then step to the video's corner from there. This
+  // holds however the page nests the video, and however many others share it.
+  var toggleEls = []; // {v, btn}
+  var togglesQueued = false;
+  var toggleResizeWired = false;
+
+  function placeToggle(v, btn) {
+    var r = v.getBoundingClientRect();
+    btn.style.left = "0px";
+    btn.style.top = "0px";
+    var o = btn.getBoundingClientRect();
+    btn.style.left = r.left - o.left + r.width - o.width + "px";
+    btn.style.top = r.top - o.top + 50 + "px";
+  }
+
+  function placeToggles() {
+    togglesQueued = false;
+    for (var i = 0; i < toggleEls.length; i++) {
+      var t = toggleEls[i];
+      if (t.v.isConnected) placeToggle(t.v, t.btn);
+    }
+  }
+
+  function reflowToggles() {
+    if (togglesQueued) return;
+    togglesQueued = true;
+    requestAnimationFrame(placeToggles);
+  }
+
+  function wireToggleResize() {
+    if (toggleResizeWired) return;
+    toggleResizeWired = true;
+    window.addEventListener("resize", reflowToggles);
+  }
   // A picture with a side under this many of its own pixels is not looked at.
   // Icons, bullets, spacers and tracking pixels are most of what a page carries
   // and none of them can hold a person, but each one costs a run of the
@@ -287,14 +328,15 @@
     "background:rgba(255,255,255,.2);box-shadow:0 4px 30px rgba(0,0,0,.1);" +
     "backdrop-filter:" + FILTER + ";-webkit-backdrop-filter:" + FILTER + "}" +
     // The per-video toggle, pinned to the video's top-right corner: 50px down,
-    // flush with the right edge. A z-index above everything: it is a control
-    // the reader clicks, not a cover. !important on the box properties: a
-    // page's own aspect-ratio wrapper (Bootstrap's .ratio>*, and others like
-    // it) stretches every one of its children to fill it at the same
-    // specificity as this rule, which would otherwise win or lose by source
-    // order alone.
-    "." + CLASS + "-toggle{position:absolute!important;top:50px!important;" +
-    "right:0!important;left:auto!important;width:auto!important;" +
+    // flush with the right edge. left/top are set by placeToggle() from the
+    // video's own rect, not by this rule — a fixed top/right here would place
+    // it against whatever ancestor happens to be positioned, not the video. A
+    // z-index above everything: it is a control the reader clicks, not a
+    // cover. !important on width/height: a page's own aspect-ratio wrapper
+    // (Bootstrap's .ratio>*, and others like it) stretches every one of its
+    // children to fill it at the same specificity as this rule, which would
+    // otherwise win or lose by source order alone.
+    "." + CLASS + "-toggle{position:absolute!important;width:auto!important;" +
     "height:auto!important;z-index:2147483647;margin:0;" +
     "padding:6px 14px;font:600 14px/1.4 system-ui,sans-serif;color:#fff;" +
     "background:rgba(0,0,0,.6);border:0;border-radius:16px;cursor:pointer;" +
@@ -1388,6 +1430,10 @@
         })
         .catch(function (e) {
           busy = false;
+          // Same drop as the answered path above: the reader can turn the
+          // blur off while a read is out, and a read that comes back failed
+          // is still a late answer to a question nobody is asking any more.
+          if (v.__abOff) return;
           if (retry()) return;
           failed("unreadable");
           if (MARKS) console.warn("blur: cannot read video", v.currentSrc || v.src, e);
@@ -1453,6 +1499,9 @@
       });
       (v.parentNode || document.body).insertBefore(btn, v);
       toggles.push(toggle);
+      toggleEls.push({ v: v, btn: btn });
+      placeToggle(v, btn);
+      wireToggleResize();
     }
 
     // The reader's switch is put up as soon as the video has laid out, before
@@ -1462,6 +1511,9 @@
     function ready() {
       if (v.__abStop) return;
       addToggle();
+      // Metadata can change the video's own laid-out size after the button
+      // already went up, so it is re-placed rather than only placed once.
+      if (btn) placeToggle(v, btn);
     }
 
     v.addEventListener("loadeddata", ready);
@@ -1479,9 +1531,20 @@
       fails = 0;
       v.__abStop = false;
       show(v);
-      // Re-arm the hold for the new video, same as reset() does for a picture.
-      v.__abProc = false;
-      v.classList.remove(CLASS + "-processed");
+      if (v.__abOff) {
+        // The reader turned this video's blur off, and that choice outlives
+        // the source underneath it — a player swapping to the next clip does
+        // not ask to be blurred again. Stay revealed and processed, or the
+        // hold below would cover a video the reader already said to leave
+        // alone, with nothing left running to lift it: __abOff stops every
+        // sampling path, so no verdict is ever coming to add the class back.
+        v.__abProc = true;
+        v.classList.add(CLASS + "-processed");
+      } else {
+        // Re-arm the hold for the new video, same as reset() does for a picture.
+        v.__abProc = false;
+        v.classList.remove(CLASS + "-processed");
+      }
       if (MARKS) outline(v, []);
     });
 
