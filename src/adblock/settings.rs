@@ -44,6 +44,11 @@ pub struct DecisionOverrides {
     pub scriptlets: Option<bool>,
     pub runtime: Option<bool>,
     pub blur: Option<bool>,
+    /// The server-side prototype: the same detector, run here on the way
+    /// through instead of in the browser. Independent of `blur` so the two
+    /// can be tested one at a time — turn `blur` off and this on to see the
+    /// server path alone.
+    pub blur_server: Option<bool>,
     pub blur_men: Option<bool>,
     pub blur_women: Option<bool>,
     pub blur_images: Option<bool>,
@@ -89,6 +94,7 @@ impl DecisionOverrides {
             scriptlets: flag("scriptlets"),
             runtime: flag("runtime"),
             blur: flag("blur"),
+            blur_server: flag("blur_server"),
             blur_men: flag("blur_men"),
             blur_women: flag("blur_women"),
             blur_images: flag("blur_images"),
@@ -118,6 +124,8 @@ pub struct DecisionSettings {
     /// Find the people in pictures and blur them. Off by default: it downloads
     /// several megabytes of model on the first page that needs it.
     pub blur: bool,
+    /// The server-side prototype of the same detector, independent of `blur`.
+    pub blur_server: bool,
     /// Blur the people the detector reads as men.
     pub blur_men: bool,
     /// Blur the people the detector reads as women or as girls. The detector
@@ -162,6 +170,14 @@ impl DecisionSettings {
     pub(crate) fn blurring(&self) -> bool {
         self.blur && (self.blur_men || self.blur_women) && (self.blur_images || self.blur_videos)
     }
+
+    /// Whether the server-side prototype would do anything: on, and there is
+    /// somebody it would look for. Independent of `blur` — the images/videos
+    /// switches are the client runtime's own, and this only ever looks at
+    /// images.
+    pub(crate) fn blurring_server(&self) -> bool {
+        self.blur_server && (self.blur_men || self.blur_women)
+    }
 }
 
 pub struct DecisionPolicy {
@@ -173,6 +189,7 @@ pub struct DecisionPolicy {
     scriptlets: AtomicBool,
     runtime: AtomicBool,
     blur: AtomicBool,
+    blur_server: AtomicBool,
     blur_men: AtomicBool,
     blur_women: AtomicBool,
     blur_images: AtomicBool,
@@ -208,6 +225,7 @@ impl DecisionPolicy {
             // except the master switch: ours downloads a model on the first page
             // that needs it, so it is opt-in.
             blur: AtomicBool::new(saved.blur.unwrap_or(false)),
+            blur_server: AtomicBool::new(saved.blur_server.unwrap_or(false)),
             blur_men: AtomicBool::new(saved.blur_men.unwrap_or(false)),
             blur_women: AtomicBool::new(saved.blur_women.unwrap_or(true)),
             blur_images: AtomicBool::new(saved.blur_images.unwrap_or(true)),
@@ -248,6 +266,7 @@ impl DecisionPolicy {
             scriptlets: self.scriptlets.load(Ordering::Relaxed),
             runtime: self.runtime.load(Ordering::Relaxed),
             blur: self.blur.load(Ordering::Relaxed),
+            blur_server: self.blur_server.load(Ordering::Relaxed),
             blur_men: self.blur_men.load(Ordering::Relaxed),
             blur_women: self.blur_women.load(Ordering::Relaxed),
             blur_images: self.blur_images.load(Ordering::Relaxed),
@@ -275,6 +294,7 @@ impl DecisionPolicy {
             (upd.scriptlets, &self.scriptlets),
             (upd.runtime, &self.runtime),
             (upd.blur, &self.blur),
+            (upd.blur_server, &self.blur_server),
             (upd.blur_men, &self.blur_men),
             (upd.blur_women, &self.blur_women),
             (upd.blur_images, &self.blur_images),
@@ -319,6 +339,7 @@ impl DecisionPolicy {
                 scriptlets: Some(snap.scriptlets),
                 runtime: Some(snap.runtime),
                 blur: Some(snap.blur),
+                blur_server: Some(snap.blur_server),
                 blur_men: Some(snap.blur_men),
                 blur_women: Some(snap.blur_women),
                 blur_images: Some(snap.blur_images),
@@ -437,6 +458,28 @@ mod tests {
         assert!(snap.blur, "the switch is still on");
         assert!(!snap.blurring(), "but there is nobody left to look for");
         assert!(!snap.injects(), "so nothing goes into the page");
+    }
+
+    #[test]
+    fn gender_to_blur_is_shared_between_browser_and_server() {
+        let policy = DecisionPolicy::all_on();
+        let snap = policy.apply(&DecisionOverrides {
+            blur: Some(true),
+            blur_server: Some(true),
+            blur_men: Some(true),
+            blur_women: Some(false),
+            ..Default::default()
+        });
+        assert!(snap.blurring(), "browser has somebody to look for");
+        assert!(snap.blurring_server(), "server reads the same switch");
+
+        let snap = policy.apply(&DecisionOverrides {
+            blur_men: Some(false),
+            blur_women: Some(false),
+            ..Default::default()
+        });
+        assert!(!snap.blurring(), "browser: nobody left");
+        assert!(!snap.blurring_server(), "server: nobody left either, same switches");
     }
 
     #[test]

@@ -153,6 +153,45 @@ pub(crate) fn response_is_editable(status: u16, headers: &hyper::HeaderMap) -> b
     (200..300).contains(&status) && is_html && !headers.contains_key(hyper::header::CONTENT_ENCODING)
 }
 
+/// Above this, an image is forwarded unlooked-at rather than buffered: the
+/// server-side blur prototype is not worth the memory a huge original would
+/// cost to hold twice over (once collected, once re-encoded).
+pub(crate) const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Whether a response's own `Content-Type` says picture — the one accurate
+/// signal for "is this an image", read off the response instead of guessed
+/// from the request (a script tag can fetch a picture, a request can be
+/// misclassified, but the bytes that came back don't lie).
+pub(crate) fn response_is_image(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("image/")
+}
+
+/// Whether a response is a picture the server-side blur prototype can look
+/// at: a successful, uncompressed image not too large to buffer. Anything
+/// else is forwarded as it arrived.
+pub(crate) fn response_is_blurrable_image(status: u16, headers: &hyper::HeaderMap) -> bool {
+    if !response_is_image(headers)
+        || !(200..300).contains(&status)
+        || headers.contains_key(hyper::header::CONTENT_ENCODING)
+    {
+        return false;
+    }
+    headers
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        .is_none_or(|len| len <= MAX_IMAGE_BYTES)
+}
+
 /// Splice the CSS and scriptlets into a served page.
 ///
 /// This works on raw bytes, never on a `&str`. The insertion points are all
@@ -386,6 +425,7 @@ mod tests {
             scriptlets: true,
             runtime: true,
             blur: true,
+            blur_server: false,
             blur_men: true,
             blur_women: true,
             blur_images: true,

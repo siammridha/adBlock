@@ -51,6 +51,16 @@ COPY tools /app/tools
 # Ship the pre-generated scriptlet library and the blur model weights so both
 # work out of the box. Everything else the proxy persists (blocklists, logs)
 # is created at runtime under /app/data. Blocklists download on first start.
+#
+# data/blur-model also carries onnxruntime.so, the shared library the server-
+# side blur's model loads at first use. Whatever's in this checkout at build
+# time is what ships: a plain CPU build there (the default) needs nothing
+# else and is what's baked in above. Dropping an OpenVINO-capable build in
+# its place turns on Intel GPU acceleration; a CoreML-capable build turns on
+# Apple M1 GPU acceleration — same binary, no rebuild, no code change either
+# way, since it's picked up at runtime, not compiled in. CoreML specifically
+# can't be reached from inside this (or any) Linux container at all — it
+# only works if the adBlock binary runs natively on macOS.
 COPY data/scriptlets/scriptlets.json /app/data/scriptlets/scriptlets.json
 COPY data/blur-model /app/data/blur-model
 

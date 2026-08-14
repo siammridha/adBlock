@@ -7,20 +7,26 @@ use crate::adblock::updater::ScriptletUpdater;
 use crate::adblock::{ListCuration, ListEntry};
 use crate::adblock::error::Error;
 use super::fetch::HttpClient;
-use crate::stats::api::{EventKind, SharedState};
+use crate::stats::api::{EventKind, Metric, SharedState};
 
 type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
-/// The slice of Stats that Adblock's maintenance jobs need: reporting an
-/// event. Kept as a trait so Adblock states exactly what it needs from Stats
-/// instead of depending on the whole of it.
+/// The slice of Stats that Adblock needs outside of a request's own filter
+/// decision: reporting a maintenance event, and counting a server-blur run.
+/// Kept as a trait so Adblock states exactly what it needs from Stats instead
+/// of depending on the whole of it.
 pub trait AdblockEventLog: Send + Sync {
     fn log_event(&self, kind: EventKind, message: String);
+    fn count(&self, metric: Metric, domain: &str);
 }
 
 impl AdblockEventLog for SharedState {
     fn log_event(&self, kind: EventKind, message: String) {
         SharedState::log_event(self, kind, message);
+    }
+
+    fn count(&self, metric: Metric, domain: &str) {
+        SharedState::count(self, metric, domain);
     }
 }
 

@@ -57,6 +57,18 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 hickory-proto = "0.26"
 lru = "0.18.0"
 
+# Server-side picture blur: runs the person detector on the way through
+# instead of in the visitor's browser. ort (ONNX Runtime bindings) with
+# load-dynamic loads whichever onnxruntime shared library it finds at
+# <blur_model_dir>/onnxruntime<ext> (or $ORT_DYLIB_PATH) when the model first
+# loads — a plain CPU build there means zero-setup CPU inference; dropping in
+# an OpenVINO- or CoreML-capable build there instead is what turns on Intel
+# or Apple M1 GPU acceleration, same binary either way. `image` decodes
+# whatever format a picture arrives in and always re-encodes the result as
+# JPEG.
+ort = { version = "2.0.0-rc.13", default-features = false, features = ["load-dynamic", "coreml", "openvino"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "rayon"] }
+
 # Allocator: jemalloc returns freed memory to the OS far better than glibc
 # malloc, which spins up one arena per worker thread and retains each arena's
 # high-water-mark forever (the cause of multi-GB idle RSS). Not available on

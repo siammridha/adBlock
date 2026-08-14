@@ -615,7 +615,7 @@ impl Proxy {
         }
         if !edit.injected.is_empty() {
             let names = edit.injected.join(", ");
-            tracing::info!(%url, injected = %names, "blur injected");
+            tracing::info!(%url, injected = %names, "blur");
             exchange.attach(CaptureSlot::Injected, Box::new(move || names));
         }
         let out = edit.body.map_or(collected, Bytes::from);

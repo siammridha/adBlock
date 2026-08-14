@@ -52,10 +52,11 @@ pub struct Metrics {
     pub dns_blocked_total: AtomicU64,
     pub dns_cached_total: AtomicU64,
     pub dns_errors_total: AtomicU64,
+    pub images_processed_total: AtomicU64,
 }
 
 impl Metrics {
-    fn counters(&self) -> [(&'static str, Option<&'static str>, &AtomicU64); 7] {
+    fn counters(&self) -> [(&'static str, Option<&'static str>, &AtomicU64); 8] {
         [
             ("requests_total", None, &self.requests_total),
             ("blocked_total", None, &self.blocked_total),
@@ -64,6 +65,7 @@ impl Metrics {
             ("dns_blocked_total", Some("blocked"), &self.dns_blocked_total),
             ("dns_cached_total", Some("cached"), &self.dns_cached_total),
             ("dns_errors_total", Some("errors"), &self.dns_errors_total),
+            ("images_processed_total", None, &self.images_processed_total),
         ]
     }
 
@@ -315,6 +317,7 @@ impl SharedState {
             Metric::DnsQueries => &self.metrics.dns_queries_total,
             Metric::DnsBlocked => &self.metrics.dns_blocked_total,
             Metric::DnsCached => &self.metrics.dns_cached_total,
+            Metric::ImagesProcessed => &self.metrics.images_processed_total,
         };
         counter.fetch_add(1, Ordering::Relaxed);
         self.history.record(metric, domain);

@@ -13,6 +13,7 @@ use adblock::Engine;
 use error::Result;
 
 pub mod api;
+mod blur_detect;
 mod classify;
 pub mod commands;
 pub mod config;
@@ -100,6 +101,16 @@ pub struct AdBlocker {
     /// because there is no CDN for this model — it is HaramBlur's, unpacked
     /// from the extension.
     blur_model_dir: std::path::PathBuf,
+    /// The server-side blur prototype's model, loaded on first use rather
+    /// than at startup — most installs never turn `blur_server` on. `None`
+    /// once loading has been tried and failed, so a broken or absent model
+    /// is not retried on every image.
+    blur_model: std::sync::OnceLock<Option<blur_detect::BlurModel>>,
+    /// Where Adblock reports the server-blur's throughput. Set once by the
+    /// root after construction (`set_stats`) — every call site that builds an
+    /// `AdBlocker` for a test never needs to supply one, and a count is
+    /// simply skipped until it is set.
+    stats: std::sync::OnceLock<Arc<dyn maintenance::AdblockEventLog>>,
 }
 
 #[derive(Clone, Debug)]
@@ -177,9 +188,19 @@ pub struct ResponseEdit {
     /// Scriptlets that went into the page, for the caller's log. Empty unless
     /// the page was rewritten.
     pub scriptlets: Vec<String>,
-    /// The blur's two edits, named for the caller's log: the runtime script and
-    /// the blur-on-load stylesheet, whichever of them went in.
-    pub injected: Vec<&'static str>,
+    /// Tags for the caller's log: on a page, which of the blur's two edits
+    /// went in (the runtime script, the blur-on-load stylesheet); on an
+    /// image, the server-side blur's own outcome (`processed`/`clear`/
+    /// `failed`) and its head count (`men:N`, `women:N`, `person:N`).
+    pub injected: Vec<String>,
+}
+
+/// A server-blur outcome tag plus the head counts that go with it, for
+/// `edit_image`'s three return paths.
+fn tagged(body: Option<Vec<u8>>, outcome: &str, counts: &[String]) -> ResponseEdit {
+    let mut injected = vec![outcome.to_string()];
+    injected.extend_from_slice(counts);
+    ResponseEdit { body, scriptlets: Vec::new(), injected }
 }
 
 /// A stand-in body for a blocked request: a neutered copy of the real resource
@@ -279,6 +300,8 @@ pub fn with_store(
             core: core.clone(),
             decisions: settings::DecisionPolicy::load(cfg.settings_path()),
             blur_model_dir: cfg.blur_model_dir(),
+            blur_model: std::sync::OnceLock::new(),
+            stats: std::sync::OnceLock::new(),
         }),
         Arc::new(ListCuration::new(core, store)),
     ))
@@ -290,6 +313,13 @@ impl AdBlocker {
     /// and no page is touched.
     pub fn enabled(&self) -> bool {
         self.core.enabled && self.decisions.settings().enabled
+    }
+
+    /// Where to report the server-blur's throughput. Called once, by the root,
+    /// after construction — every request path that runs before this is called
+    /// simply skips the count.
+    pub fn set_stats(&self, stats: Arc<dyn maintenance::AdblockEventLog>) {
+        let _ = self.stats.set(stats);
     }
 
     /// What happens to this request, as it arrived. Adblock reads the resource
@@ -366,7 +396,14 @@ impl AdBlocker {
             csp: (allow.csp && !result.matched)
                 .then(|| engine.get_csp_directives(&request))
                 .flatten(),
-            wants_body: renders_a_page && !result.matched && allow.injects(),
+            // The server-side blur prototype is the other reason to buffer a
+            // body: it wants a picture's bytes, not to inject into them. Which
+            // request looked like an image is a guess (a script can fetch one
+            // just as well); whether the response actually is one is decided
+            // for real once its headers arrive, in `reads_body`.
+            wants_body: !result.matched
+                && ((renders_a_page && allow.injects())
+                    || (!renders_a_page && allow.blurring_server())),
             // Filled in by `check`, which is the only way in here.
             req_type: String::new(),
             route: None,
@@ -474,7 +511,9 @@ impl AdBlocker {
     /// Whether Adblock needs this response's body. The caller buffers the
     /// response only when the answer is yes, and streams it otherwise.
     pub fn reads_body(&self, decision: &BlockDecision, status: u16, headers: &hyper::HeaderMap) -> bool {
-        decision.wants_body && rewrite::response_is_editable(status, headers)
+        decision.wants_body
+            && (rewrite::response_is_editable(status, headers)
+                || rewrite::response_is_blurrable_image(status, headers))
     }
 
     /// Turn the response the server sent into the response to forward.
@@ -489,7 +528,15 @@ impl AdBlocker {
         parts: &mut hyper::http::response::Parts,
         body: Option<&[u8]>,
     ) -> ResponseEdit {
-        let edit = body.and_then(|b| self.edit_page(url, parts, b)).unwrap_or_default();
+        let edit = body
+            .and_then(|b| {
+                if rewrite::response_is_image(&parts.headers) {
+                    self.edit_image(parts, b)
+                } else {
+                    self.edit_page(url, parts, b)
+                }
+            })
+            .unwrap_or_default();
         // The blur runtime has to read a picture's pixels to judge it, which a
         // cross-origin response forbids by default. This is the response side
         // of that one feature and rides its switch.
@@ -595,9 +642,78 @@ impl AdBlocker {
             scriptlets: scriptlets.map(|i| i.names).unwrap_or_default(),
             injected: [("blur script", !blur.is_empty()), ("blur-on-load css", !blur_css.is_empty())]
                 .into_iter()
-                .filter_map(|(name, went_in)| went_in.then_some(name))
+                .filter_map(|(name, went_in)| went_in.then(|| name.to_string()))
                 .collect(),
         })
+    }
+
+    /// The server-side blur prototype: look at a picture's own bytes and, if
+    /// somebody the settings want blurred is in it, hand back a blurred copy —
+    /// the whole picture or just the boxes found, per `blur_regions`, grayscale
+    /// per `blur_gray`, same as the browser runtime. `None` before detection
+    /// ever runs — settings off, too big, no model — because there is nothing
+    /// for the caller's log to say yet. Once detection runs, always `Some`,
+    /// tagged with what it found, so a picture nobody was in can be told apart
+    /// from one detection failed on.
+    fn edit_image(&self, parts: &mut hyper::http::response::Parts, body: &[u8]) -> Option<ResponseEdit> {
+        let on = self.decisions.settings();
+        if !on.blurring_server() {
+            return None;
+        }
+        if body.len() > rewrite::MAX_IMAGE_BYTES {
+            return None;
+        }
+        let model = self.blur_model()?;
+        if let Some(stats) = self.stats.get() {
+            stats.count(crate::stats::api::Metric::ImagesProcessed, "");
+        }
+        let threshold = blur_detect::score_threshold(on.blur_strictness);
+        let found = match model.detect(body, threshold) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(error = %e, "server blur: detection failed, forwarding original");
+                return Some(tagged(None, "failed", &[]));
+            }
+        };
+        let mut counts = blur_detect::count_tags(&found);
+        counts.push(format!("gpu:{}", model.provider()));
+        let boxes = blur_detect::wanted_boxes(&found, on.blur_men, on.blur_women);
+        if boxes.is_empty() {
+            return Some(tagged(None, "clear", &counts));
+        }
+        let result = if on.blur_regions {
+            blur_detect::blur_regions(body, on.blur_amount as u32, on.blur_gray, &boxes)
+        } else {
+            blur_detect::blur_whole(body, on.blur_amount as u32, on.blur_gray)
+        };
+        let blurred = match result {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(error = %e, "server blur: blurring failed, forwarding original");
+                return Some(tagged(None, "failed", &counts));
+            }
+        };
+        parts.headers.remove(hyper::header::CONTENT_LENGTH);
+        parts.headers.insert(
+            hyper::header::CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("image/jpeg"),
+        );
+        Some(tagged(Some(blurred), "processed", &counts))
+    }
+
+    /// The prototype's model, loaded the first time it is needed. `None` if
+    /// there is no model to load — a fresh checkout has none until one is put
+    /// in `<data>/blur-model/model.onnx` by hand, same as the browser
+    /// runtime's own weights.
+    fn blur_model(&self) -> Option<&blur_detect::BlurModel> {
+        self.blur_model
+            .get_or_init(|| {
+                let path = self.blur_model_dir.join("model.onnx");
+                blur_detect::BlurModel::load(&path)
+                    .map_err(|e| tracing::warn!(error = %e, path = %path.display(), "server blur: model did not load"))
+                    .ok()
+            })
+            .as_ref()
     }
 
     /// Adblock's own switches, for the settings UI.
@@ -1528,8 +1644,57 @@ mod tests {
                 .0;
             let d = b.check("https://news.test/", "https://news.test/", "document");
             let edit = b.filter_response("https://news.test/", &d, &mut html, Some(page));
-            assert_eq!(edit.injected, want, "settings: {setting}");
+            assert_eq!(edit.injected.iter().map(String::as_str).collect::<Vec<_>>(), want, "settings: {setting}");
         }
+    }
+
+    /// The server-side blur tags every picture it actually runs detection on
+    /// with its outcome and head count, so a blurred picture, a clear one and
+    /// a failed one all read differently in the log. Skips like the
+    /// blur_detect test when there's no local model to detect with.
+    #[test]
+    fn the_server_blur_tags_its_outcome_and_head_count() {
+        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
+        let dylib_ext = if cfg!(target_os = "windows") { "dll" } else if cfg!(target_os = "macos") { "dylib" } else { "so" };
+        if !data_dir.join("blur-model/model.onnx").exists()
+            || !data_dir.join(format!("blur-model/onnxruntime.{dylib_ext}")).exists()
+        {
+            eprintln!("skipping: no model/onnxruntime at {} (put them there to run this test)", data_dir.display());
+            return;
+        }
+        let (b, _) =
+            with_store(&AdblockConfig { data_dir, ..cfg(&[]) }, Arc::new(MemoryListStore::new())).unwrap();
+        b.set_decisions(br#"{"blur_server":true,"blur_men":true,"blur_women":true}"#).unwrap();
+
+        let fixture = |name: &str| std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/blur-model").join(name)).unwrap();
+        let parts = || {
+            hyper::Response::builder()
+                .header(hyper::header::CONTENT_TYPE, "image/jpeg")
+                .body(())
+                .unwrap()
+                .into_parts()
+                .0
+        };
+
+        let person = fixture("test-person.jpg");
+        let d = b.check("https://news.test/p.jpg", "https://news.test/", "image");
+        let mut p = parts();
+        let edit = b.filter_response("https://news.test/p.jpg", &d, &mut p, Some(&person));
+        assert_eq!(edit.injected[0], "processed", "person picture: {:?}", edit.injected);
+        assert!(edit.body.is_some(), "a processed picture comes back blurred");
+
+        let empty = fixture("test-empty.jpg");
+        let d = b.check("https://news.test/e.jpg", "https://news.test/", "image");
+        let mut p = parts();
+        let edit = b.filter_response("https://news.test/e.jpg", &d, &mut p, Some(&empty));
+        assert_eq!(edit.injected[0], "clear", "empty picture: {:?}", edit.injected);
+        assert!(edit.body.is_none(), "a clear picture is forwarded untouched");
+        assert_eq!(
+            edit.injected[1..],
+            ["men:0".to_string(), "women:0".to_string(), "person:0".to_string(), format!("gpu:{}", b.blur_model().unwrap().provider())],
+            "empty picture: {:?}",
+            edit.injected
+        );
     }
 
     #[test]

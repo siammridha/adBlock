@@ -152,6 +152,13 @@ The image bakes in this checkout's own `data/certs`, `data/settings`,
 sets `WEB_SERVER_LISTEN=0.0.0.0:8081`, so it comes up already configured and
 listening on all interfaces — no bind-mounts needed to start it:
 
+`data/blur-model` also holds `onnxruntime.so`, the shared library the
+server-side blur's model loads at runtime — a plain CPU build works
+everywhere with no setup; swapping it for an OpenVINO or CoreML build turns
+on Intel or Apple M1 GPU acceleration respectively, same binary either way
+(CoreML only works when the binary runs natively on macOS, not in this or
+any Linux container).
+
 ```bash
 docker run -d --name adblock \
   -p 8080:8080 -p 8081:8081 \
