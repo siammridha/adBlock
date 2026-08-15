@@ -393,6 +393,38 @@ and that scriptlet <em>does</em> work here. So the option is unsupported but the
 </table>
 </div>
 
+<h3>Which page a request came from</h3>
+
+<p>Every option in this table turns on one question: which page is this request for? uBO is
+told — the browser hands it the tab and the frame. We have to work it out from what crosses the
+wire, and we answer it the same way uBO does:</p>
+
+<ul>
+  <li><strong>A top-level page is its own source.</strong> uBO reads a <code>main_frame</code>
+    request as first-party to itself: the tab is about to <em>become</em> this page, so the site
+    you clicked the link on has no say over which rules apply to it. We ignore the referer on a
+    document request for the same reason.</li>
+  <li><strong>Everything else belongs to the frame that asked for it</strong>, which is what the
+    <code>Referer</code> names — the parent page for an iframe's own load, the frame's own URL for
+    anything inside it.</li>
+  <li><strong>When the referer is withheld</strong> (<code>Referrer-Policy: no-referrer</code>, a
+    sandboxed frame) we fall back to the page that client last navigated to, which we saw go past
+    minutes earlier. That is the parent uBO would use, unless the frame is itself inside another
+    frame.</li>
+  <li><strong>When we have nothing at all</strong> — a client that has never navigated through us —
+    the request is judged against a reserved name no <code>$domain=</code> list can contain, so a
+    rule written for named pages correctly does not apply. Leaving it blank would be worse: the
+    engine then skips the <code>$domain=</code> check rather than failing it, and an exception
+    written for someone else's site would cancel a plain <code>||host^</code> for everyone.</li>
+</ul>
+
+<p>The one place this cannot be exact is a <code>CONNECT</code> tunnel, which names a host and
+nothing else — there is no telling whether the browser is about to navigate there (first-party) or
+fetch a subresource for the page it is already on (third-party), and <code>$third-party</code> says
+opposite things about the two. We ask both ways and refuse only when they agree, so a CONNECT is
+never refused where uBO would have allowed the request. Everything else opens the tunnel, where the
+per-request check reads the real type and the real referer.</p>
+
 <h3>2.3 Advanced matching — 5 options<span class="pct">0 of 5 covered · 0%</span></h3>
 
 <div class="tablewrap">

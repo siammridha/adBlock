@@ -7,6 +7,23 @@ FROM mcr.microsoft.com/devcontainers/base:bullseye
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
+
+# libdav1d: the `image` crate's avif-native feature (AVIF picture decoding)
+# pulls in dav1d-sys, which requires libdav1d >= 1.3.0 via pkg-config. Debian
+# bullseye only packages 0.7.1, so build the version dav1d-sys itself targets
+# from source instead. Static build: it links straight into the adBlock
+# binary, so no runtime .so needs to be around afterwards.
+ARG DAV1D_VERSION=1.5.0
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends meson ninja-build nasm git \
+    && rm -rf /var/lib/apt/lists/* \
+    && git clone --depth 1 -b "$DAV1D_VERSION" \
+         https://code.videolan.org/videolan/dav1d.git /tmp/dav1d \
+    && meson setup --prefix=/usr/local -Ddefault_library=static \
+         -Denable_tools=false -Denable_tests=false -Denable_docs=false \
+         /tmp/dav1d/build /tmp/dav1d \
+    && ninja -C /tmp/dav1d/build install \
+    && rm -rf /tmp/dav1d
 # Rust via rustup, in the same shared paths the official rust image uses (so
 # the cargo-cache volume mount in devcontainer.json keeps working).
 ENV CARGO_HOME=/usr/local/cargo \

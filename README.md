@@ -28,7 +28,9 @@ An intercepting HTTP/HTTPS proxy in Rust that blocks ads and trackers:
   Strips CSP so the injected script runs (a deliberate security tradeoff).
   Toggleable at runtime. See [Scriptlet injection](#scriptlet-injection).
 - **CONNECT-stage host blocking** so whole-host rules apply even to
-  certificate-pinned domains the proxy can't MITM.
+  certificate-pinned domains the proxy can't MITM. A CONNECT names a host and
+  nothing else, so it is judged both as a navigation and as a fetch for the page
+  the client is on, and refused only when both agree.
 - **Filtering DNS server** — its own resolver with a cache, UDP/TCP/DoT/DoH
   upstreams (failover or load-balance), local rewrites, and optional ECH
   stripping. The proxy resolves through it, so DNS-level blocking and rewrites
@@ -112,7 +114,12 @@ cargo build --release
 > with the `WEB_SERVER_LISTEN` environment variable (set it empty to turn the
 > dashboard off).
 
-No native dependencies. **You must supply a signing CA**: the proxy reads
+One native dependency: **libdav1d 1.3.0+** (AVIF picture decoding, via the
+`image` crate's avif-native feature). The devcontainer and the release
+Dockerfile both build a static copy from source automatically; building
+`cargo build --release` on bare metal needs it on the machine first — see the
+`libdav1d` step near the top of either `Dockerfile` or `.devcontainer/Dockerfile`
+for the exact commands. **You must supply a signing CA**: the proxy reads
 `data/certs/ca-cert.pem` / `data/certs/ca-key.pem` and refuses to start if
 they're missing — it never generates its own. (Once running, the dashboard's
 **Certificates** tab manages further CAs under `data/certs/` and picks which one
@@ -378,9 +385,14 @@ line in `ROUTES` and the function it names; the proxy does not change.
   page, or one with a single bad byte, is filtered like any other.
 - **Cert-pinned / bypassed hosts.** Some hosts (e.g. Apple's own `*.apple.com`)
   are pinned by the client, so MITM fails; `||host^` rules are enforced at the
-  CONNECT stage instead. Traffic that skips the proxy entirely (HTTP/3/QUIC, OS
-  proxy-bypass lists) can't be filtered here — block those via DNS, `/etc/hosts`,
-  or an app-layer firewall on the client.
+  CONNECT stage instead. A rule that answers differently depending on whether the
+  browser is navigating to the host or fetching from it — `$third-party` and
+  `$domain=` both do — is deliberately not enforced there, because refusing early
+  on a guess means a site that will not load at all. Such a host is only blocked
+  once it can be read inside the tunnel, so on a pinned host it gets through.
+  Traffic that skips the proxy entirely (HTTP/3/QUIC, OS proxy-bypass lists)
+  can't be filtered here — block those via DNS, `/etc/hosts`, or an app-layer
+  firewall on the client.
 
 ---
 
@@ -701,7 +713,10 @@ Covers ad-block match/allow/disabled, `$redirect` body decoding and
 `$removeparam` URL rewriting, runtime list add/rebuild, list-store
 reconciliation (in-memory store), the blocklist fetch flow (canned downloader,
 no network), the request/response/CONNECT pipeline decisions (target, type,
-cosmetic injectability, deny/tunnel/MITM), the IO shell driven in-process through its seams (canned
+cosmetic injectability, deny/tunnel/MITM), which page a request is judged
+against (a navigation as its own source, the page a client was last on, and the
+stand-in used when there is none),
+the IO shell driven in-process through its seams (canned
 upstream/DNS/clock), request-log recording + capture (buffered and streaming),
 DNS upstream parsing/health and listener control, the admin API end-to-end
 in-process, the upstream HTTP client (loopback + redirects), cosmetic CSS

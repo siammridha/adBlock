@@ -83,25 +83,24 @@ pub(super) fn request_type<B>(req: &Request<B>) -> String {
 
 /// The page this request belongs to — what `$domain=`, `$1p`/`$3p` and `$csp`
 /// are asked about.
+///
+/// A top-level page is its own source, whatever referer came with it. uBO reads
+/// a `main_frame` request the same way: the tab is going to *become* this page,
+/// so it is first-party to itself, and the site you clicked the link on has no
+/// say over the rules that apply to it.
+///
+/// Everything else belongs to the frame that asked for it, which is what the
+/// referer names. An empty answer means we could not tell — a frame whose
+/// referer was withheld — and the caller fills that in.
 pub(super) fn source_url<B>(req: &Request<B>, url: &str, req_type: &str) -> String {
-    let referer = req
-        .headers()
+    if req_type == "document" {
+        return url.to_string();
+    }
+    req.headers()
         .get(hyper::header::REFERER)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !referer.is_empty() {
-        return referer.to_string();
-    }
-    // Typing a URL in and following a link off-site both arrive without a
-    // referer, and a page loaded that way is its own source. Left empty the
-    // engine reads the page as third-party to nothing, so none of those rules
-    // apply to the one request that matters most. Only for a top-level page: an
-    // iframe without a referer really does have a parent we cannot see, and
-    // guessing itself there would call a third-party frame first-party.
-    match req_type {
-        "document" => url.to_string(),
-        _ => String::new(),
-    }
+        .unwrap_or("")
+        .to_string()
 }
 
 /// A fire-and-forget cross-origin POST: what `navigator.sendBeacon()` produces.
@@ -219,22 +218,25 @@ mod tests {
     }
 
     #[test]
-    fn a_top_level_page_without_a_referer_is_its_own_source() {
+    fn a_page_is_its_own_source_and_a_frame_belongs_to_its_referer() {
         let nav = req(&[("sec-fetch-dest", "document")]);
         assert_eq!(source_url(&nav, "http://e.com/page", "document"), "http://e.com/page");
 
         let referred = req(&[("referer", "http://other.test/")]);
         assert_eq!(
             source_url(&referred, "http://e.com/page", "document"),
-            "http://other.test/",
-            "a referer we were given always wins"
+            "http://e.com/page",
+            "following a link off-site does not make the page you land on third-party"
         );
+
+        let framed = req(&[("sec-fetch-dest", "iframe"), ("referer", "http://e.com/")]);
+        assert_eq!(source_url(&framed, "http://e.com/f", "subdocument"), "http://e.com/");
 
         let frame = req(&[("sec-fetch-dest", "iframe")]);
         assert_eq!(
             source_url(&frame, "http://e.com/f", "subdocument"),
             "",
-            "a frame has a parent we cannot see; calling it its own would make it first-party"
+            "a frame whose referer was withheld has a parent only the caller can name"
         );
     }
 

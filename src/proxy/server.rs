@@ -33,6 +33,17 @@ fn request_facts<'a>(plan: &'a pipeline::RequestPlan, req_type: &'a str) -> Requ
     RequestFacts { method: &plan.method, req_type, url: &plan.url, host: &plan.host }
 }
 
+/// The address a request came from. It is on the connection, not in the
+/// request, so the proxy is the only one that can see it — Adblock needs it to
+/// tell one client's browsing from another's. Carried as an extension so that
+/// every path a request takes through here keeps it without a signature for it.
+#[derive(Clone, Copy)]
+struct ClientIp(std::net::IpAddr);
+
+fn client_of<B>(req: &Request<B>) -> Option<std::net::IpAddr> {
+    req.extensions().get::<ClientIp>().map(|c| c.0)
+}
+
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type BodyError = std::io::Error;
 type ResBody = BoxBody<Bytes, BodyError>;
@@ -265,9 +276,10 @@ impl Proxy {
         let proxy = self.clone();
         let served = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = served.clone();
-        let service = service_fn(move |req| {
+        let service = service_fn(move |mut req: Request<Incoming>| {
             let proxy = proxy.clone();
             seen.store(true, std::sync::atomic::Ordering::Relaxed);
+            req.extensions_mut().insert(ClientIp(peer.ip()));
             async move { proxy.dispatch(req).await }
         });
         let mut blocked_drop = false;
@@ -339,11 +351,12 @@ impl Proxy {
             .map(|a| a.to_string())
             .ok_or("CONNECT without authority")?;
         let state = &self.inner.state;
+        let client = client_of(&req);
 
         let plan = pipeline::plan_connect(
             &authority,
             |host| {
-                let decision = self.inner.adblock.check_host("https", host);
+                let decision = self.inner.adblock.check_host("https", host, client);
                 decision.blocked.then(|| decision.attribution.display())
             },
             |host| self.inner.exclusions.matching(host),
@@ -383,7 +396,7 @@ impl Proxy {
                     let io = TokioIo::new(upgraded);
                     if blind {
                         let _ = proxy.blind_tunnel(io, &authority).await;
-                    } else if let Err(e) = proxy.mitm(io, &host).await {
+                    } else if let Err(e) = proxy.mitm(io, &host, client).await {
                         tracing::warn!(%host, error = %e, "could not start MITM (certificate setup failed)");
                     }
                     let ms = opened.elapsed().as_millis() as u64;
@@ -402,7 +415,7 @@ impl Proxy {
         Ok(Response::new(empty_body()))
     }
 
-    async fn mitm<S>(&self, stream: S, host: &str) -> Result<()>
+    async fn mitm<S>(&self, stream: S, host: &str, client: Option<std::net::IpAddr>) -> Result<()>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
@@ -428,8 +441,11 @@ impl Proxy {
         let tls_io = TokioIo::new(tls);
 
         let proxy = self.clone();
-        let service = service_fn(move |req| {
+        let service = service_fn(move |mut req: Request<Incoming>| {
             let proxy = proxy.clone();
+            if let Some(client) = client {
+                req.extensions_mut().insert(ClientIp(client));
+            }
             async move { proxy.handle_forward(req, true).await.map_err(ProxyError::from) }
         });
         if let Err(e) = hyper::server::conn::http1::Builder::new()
@@ -475,7 +491,7 @@ impl Proxy {
 
         // Adblock reads the request as it arrived and answers what happens to
         // it, including what kind of resource it decided this is.
-        let decision = self.inner.adblock.check_request(&plan.url, &req);
+        let decision = self.inner.adblock.check_request(&plan.url, &req, client_of(&req));
 
         // Collect the request up front so blocked and forwarded requests capture
         // their headers and body through the same path. A block happens before
@@ -510,7 +526,7 @@ impl Proxy {
             // no stand-in to serve: a path-level block gets an answer so the
             // other requests sharing this connection keep working.
             let stand_in = decision.redirect.is_some();
-            if !stand_in && self.inner.adblock.check_host(&plan.scheme, &plan.host).blocked {
+            if !stand_in && decision.host_wide {
                 return Err(Box::new(BlockedDropped));
             }
             if stand_in {
@@ -952,6 +968,39 @@ mod tests {
         assert_eq!(recs[0].status, 0);
         assert!(recs[0].blocked_by.starts_with("||allowed.example/ads/tracker.js"));
         assert!(recs[0].req_headers.contains("accept: */*"));
+    }
+
+    /// The address a request came from only exists on the connection, so the
+    /// proxy has to carry it to Adblock for Adblock to tell one client's
+    /// browsing from another's. Here the exception only applies on
+    /// `news.example`, and the only thing that says this client is on it is the
+    /// page load that went past first.
+    #[tokio::test]
+    async fn the_client_address_reaches_adblock_and_names_the_page() {
+        let upstream = CannedUpstream::new(StatusCode::OK, vec![], b"");
+        let (proxy, _state) = test_proxy(
+            &["||ads.example.com^", "@@||ads.example.com^$domain=news.example"],
+            upstream,
+            FixedResolver::to(&["93.184.216.34:80"]),
+        );
+        let from = |url: &str, dest: &str| {
+            let mut req = get(url, &[("accept", "*/*"), ("sec-fetch-dest", dest)]);
+            req.extensions_mut().insert(ClientIp(std::net::IpAddr::from([10, 0, 0, 7])));
+            req
+        };
+
+        let unknown = get("http://ads.example.com/ad.js", &[("accept", "*/*")]);
+        assert!(
+            proxy.handle_forward(unknown, false).await.is_err(),
+            "a client we know nothing about is on no page the exception names"
+        );
+
+        proxy.handle_forward(from("http://news.example/", "document"), false).await.unwrap();
+        let resp = proxy
+            .handle_forward(from("http://ads.example.com/ad.js", "script"), false)
+            .await
+            .expect("on news.example the exception applies, so nothing is blocked");
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]

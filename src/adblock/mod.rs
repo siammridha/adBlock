@@ -1,6 +1,7 @@
 //! Ad blocking: wraps the `adblock` crate engine and owns the filter lists
 //! behind it.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -37,6 +38,11 @@ use scriptlets::ScriptletLibrary as Scriptlets;
 
 pub const CUSTOM_LIST: &str = "custom";
 const CUSTOM_SOURCE: &str = "config + ui";
+
+/// Stands in for the page a request came from when we could not work out which
+/// one that was. `.invalid` is reserved (RFC 2606) and can never appear in a
+/// `$domain=` list, so a rule scoped to named pages correctly does not apply.
+const UNKNOWN_SOURCE: &str = "http://unknown.invalid/";
 
 /// The in-page evaluator for procedural cosmetic rules. What `:has-text` or
 /// `:remove()` means is a filter-rule question, so the rules and the evaluator
@@ -111,7 +117,20 @@ pub struct AdBlocker {
     /// `AdBlocker` for a test never needs to supply one, and a count is
     /// simply skipped until it is set.
     stats: std::sync::OnceLock<Arc<dyn maintenance::AdblockEventLog>>,
+    /// The page each client is currently on, by the address it asked from.
+    /// uBO knows the tab a request belongs to; here the only thing that says so
+    /// is the page load that went past moments before, on the same connection.
+    /// Kept for a few minutes so a CONNECT — which carries no page of its own —
+    /// and a frame whose referer was withheld both have something to be judged
+    /// against.
+    pages: Mutex<HashMap<std::net::IpAddr, (String, std::time::Instant)>>,
 }
+
+/// How long a client's page stands in for the page a later request came from.
+const PAGE_TAG_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How many clients to remember before dropping the stale ones.
+const PAGE_TAG_CAP: usize = 256;
 
 #[derive(Clone, Debug)]
 pub struct ListEntry {
@@ -136,6 +155,11 @@ impl ListEntry {
 
 pub struct BlockDecision {
     pub blocked: bool,
+    /// The rules take the whole host, not just this one resource on it. The
+    /// caller uses it to choose between dropping the connection and answering
+    /// on it, so that a path-level block leaves the other requests sharing the
+    /// connection working. Only meaningful when `blocked`.
+    pub host_wide: bool,
     pub attribution: BlockAttribution,
     /// What to serve instead of the blocked resource, from a `$redirect` or
     /// `$redirect-rule` option. Only ever set when `blocked` is true: a
@@ -169,6 +193,7 @@ impl BlockDecision {
     fn pass() -> Self {
         Self {
             blocked: false,
+            host_wide: false,
             attribution: BlockAttribution { rule: None, list: None },
             redirect: None,
             rewritten_url: None,
@@ -302,6 +327,7 @@ pub fn with_store(
             blur_model_dir: cfg.blur_model_dir(),
             blur_model: std::sync::OnceLock::new(),
             stats: std::sync::OnceLock::new(),
+            pages: Mutex::new(HashMap::new()),
         }),
         Arc::new(ListCuration::new(core, store)),
     ))
@@ -324,8 +350,16 @@ impl AdBlocker {
 
     /// What happens to this request, as it arrived. Adblock reads the resource
     /// type and the page it came from off the request itself — both are things
-    /// filter rules match on, so neither is the caller's to decide.
-    pub fn check_request<B>(&self, url: &str, req: &hyper::Request<B>) -> BlockDecision {
+    /// filter rules match on, so neither is the caller's to decide. `client` is
+    /// the address the request came from, which is not in the request and only
+    /// the caller can know; Adblock uses it to remember which page that client
+    /// is on, and works out the source page itself.
+    pub fn check_request<B>(
+        &self,
+        url: &str,
+        req: &hyper::Request<B>,
+        client: Option<std::net::IpAddr>,
+    ) -> BlockDecision {
         // Adblock's own endpoints are recognised before anything else looks at
         // the request, so no filter list can shadow one and none of them ever
         // reaches the site.
@@ -336,8 +370,20 @@ impl AdBlocker {
             };
         }
         let req_type = classify::request_type(req);
-        let source = classify::source_url(req, url, &req_type);
+        // A frame whose referer was withheld leaves `source_url` empty. The page
+        // this client is on is the nearest thing to the parent uBO would use.
+        let mut source = classify::source_url(req, url, &req_type);
+        if source.is_empty() {
+            source = self.page_for(client);
+        }
         let decision = self.check(url, &source, &req_type);
+        // Only a page that is actually going to load becomes the client's page,
+        // and only a top-level one — a frame has a parent, so letting one in
+        // here would make an ad frame the page every later request is judged
+        // against.
+        if req_type == "document" && !decision.blocked {
+            self.remember_page(client, url);
+        }
         // A `navigator.sendBeacon()` call arrives as an ordinary no-cors POST,
         // so it was matched above as a `fetch`. Most `$ping` rules name only
         // that type, and would miss it. Ask a second time as a `ping` — but
@@ -354,30 +400,73 @@ impl AdBlocker {
         decision
     }
 
+    /// The page this client is on, if we saw it load recently enough to still
+    /// believe it.
+    fn page_for(&self, client: Option<std::net::IpAddr>) -> String {
+        let Some(client) = client else {
+            return String::new();
+        };
+        let pages = self.pages.lock().expect("pages lock");
+        match pages.get(&client) {
+            Some((url, seen)) if seen.elapsed() < PAGE_TAG_TTL => url.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn remember_page(&self, client: Option<std::net::IpAddr>, url: &str) {
+        let Some(client) = client else { return };
+        let mut pages = self.pages.lock().expect("pages lock");
+        if pages.len() >= PAGE_TAG_CAP {
+            pages.retain(|_, (_, seen)| seen.elapsed() < PAGE_TAG_TTL);
+        }
+        pages.insert(client, (url.to_string(), std::time::Instant::now()));
+    }
+
     /// Whether a rule blocks the host outright — one like `||ads.example^`,
     /// which also matches the host's root document. A rule that only blocks a
     /// specific resource does not.
     ///
-    /// A CONNECT tunnel carries no source page, so a rule with options
-    /// (`$domain=`, `$third-party`, a resource type, ...) can't be judged
-    /// correctly here — with no source to check them against, the engine
-    /// matches such a rule unconditionally rather than rejecting it. Only a
-    /// plain host rule, with no options, is safe to act on this early; a
-    /// conditional one is left for the real per-request check, once the
-    /// source page is known.
-    pub fn check_host(&self, scheme: &str, host: &str) -> BlockDecision {
-        let decision = self.check(&format!("{scheme}://{host}/"), "", "document");
-        match decision.attribution.rule.as_deref() {
-            Some(rule) if decision.blocked && rule.contains('$') => BlockDecision::pass(),
-            _ => decision,
+    /// A CONNECT tunnel is the one place uBO's answer cannot be reproduced: it
+    /// names a host and nothing else, so there is no telling whether the browser
+    /// is about to navigate to it — first-party to itself — or fetch a
+    /// subresource for the page it is already on, which is third-party. A rule
+    /// like `||host^$third-party` says opposite things about the two.
+    ///
+    /// So ask both ways and refuse only when they agree. Anything else opens the
+    /// tunnel, where the per-request check reads the real type and the real
+    /// referer and answers exactly. Refusing early is a guess, and a wrong guess
+    /// here is a site that will not load at all.
+    pub fn check_host(
+        &self,
+        scheme: &str,
+        host: &str,
+        client: Option<std::net::IpAddr>,
+    ) -> BlockDecision {
+        let root = format!("{scheme}://{host}/");
+        let as_navigation = self.check(&root, &root, "document");
+        if !as_navigation.blocked {
+            return BlockDecision::pass();
+        }
+        let from_page = self.check(&root, &self.page_for(client), "document");
+        if from_page.blocked {
+            from_page
+        } else {
+            BlockDecision::pass()
         }
     }
 
     pub fn check(&self, url: &str, source_url: &str, request_type: &str) -> BlockDecision {
-        BlockDecision {
-            req_type: request_type.to_string(),
-            ..self.match_request(url, source_url, request_type)
-        }
+        let decision = self.match_request(url, source_url, request_type);
+        // Whether the whole host is gone, or only this one resource on it. The
+        // caller drops the connection for the first and answers on it for the
+        // second, and this is the only point where the page the request came
+        // from is known for certain.
+        let host_wide = decision.blocked
+            && match host_root(url) {
+                Some(root) => root == url || self.match_request(&root, source_url, "document").blocked,
+                None => false,
+            };
+        BlockDecision { req_type: request_type.to_string(), host_wide, ..decision }
     }
 
     fn match_request(&self, url: &str, source_url: &str, request_type: &str) -> BlockDecision {
@@ -388,6 +477,15 @@ impl AdBlocker {
         // image has nothing to inject into.
         let renders_a_page = matches!(request_type, "document" | "subdocument");
         let request_type = filter_request_type(request_type);
+        // uBO always has a page to name. Where we have none, name one that
+        // exists but is nobody: an empty source makes the engine *skip* the
+        // `$domain=` check rather than fail it, so a rule written for five sites
+        // we have never visited applies here — including an exception, which
+        // then cancels a plain `||host^` for everyone. A reserved name no
+        // `$domain=` list can contain fails the check instead, leaving the
+        // unscoped rules to decide. `domain=~a.example`, which names no page at
+        // all, still applies, as it should.
+        let source_url = if source_url.is_empty() { UNKNOWN_SOURCE } else { source_url };
         let request = match Request::new(url, source_url, request_type) {
             Ok(r) => r,
             Err(_) => return BlockDecision::pass(),
@@ -397,6 +495,8 @@ impl AdBlocker {
         let allow = self.decisions.settings();
         BlockDecision {
             blocked: result.matched,
+            // Filled in by `check`, which is the only way in here.
+            host_wide: false,
             attribution: self.attribution(result.filter.as_deref()),
             redirect: (result.matched && allow.redirect)
                 .then(|| result.redirect.as_deref().and_then(decode_redirect))
@@ -910,6 +1010,14 @@ impl AdBlocker {
     }
 }
 
+/// `https://host/path?q` → `https://host/`. The URL a rule that blocks the whole
+/// host would have to match as well.
+fn host_root(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    (!host.is_empty()).then(|| format!("{scheme}://{host}/"))
+}
+
 fn filter_request_type(req_type: &str) -> &str {
     if req_type == "fetch" {
         "xmlhttprequest"
@@ -1193,13 +1301,163 @@ mod tests {
     fn check_host_blocks_a_plain_host_rule_but_not_a_domain_scoped_one() {
         let (b, _) = blocker_with(&["||ads.example.com^", "||cdn.example.com^$domain=news.example.org"]);
         assert!(
-            b.check_host("https", "ads.example.com").blocked,
+            b.check_host("https", "ads.example.com", None).blocked,
             "a rule with no options blocks a CONNECT outright"
         );
         assert!(
-            !b.check_host("https", "cdn.example.com").blocked,
+            !b.check_host("https", "cdn.example.com", None).blocked,
             "a rule scoped to a source page can't be judged with no source page, so a CONNECT must not block on it"
         );
+    }
+
+    /// A page load, as it reaches `check_request`.
+    fn visit(b: &AdBlocker, url: &str, client: std::net::IpAddr) -> BlockDecision {
+        let req = hyper::Request::builder()
+            .uri(url)
+            .header("sec-fetch-dest", "document")
+            .body(())
+            .unwrap();
+        b.check_request(url, &req, Some(client))
+    }
+
+    fn a_client() -> std::net::IpAddr {
+        std::net::IpAddr::from([10, 0, 0, 7])
+    }
+
+    /// The reported bug. An exception written for five sites nobody here visits
+    /// used to cancel a plain host rule for everyone, because with no page to
+    /// check `$domain=` against the engine skipped the check instead of failing
+    /// it.
+    #[test]
+    fn an_exception_for_other_peoples_pages_does_not_cancel_a_plain_host_rule() {
+        let (b, _) = blocker_with(&[
+            "||ads.example.com^",
+            "@@||ads.example.com^$script,domain=a.example|b.example|c.example",
+        ]);
+
+        assert!(
+            b.check_host("https", "ads.example.com", None).blocked,
+            "with no page at all the scoped exception names nobody, so the plain rule decides"
+        );
+
+        let client = a_client();
+        visit(&b, "https://news.example.org/", client);
+        assert!(
+            b.check_host("https", "ads.example.com", Some(client)).blocked,
+            "and the page this client is actually on is not one the exception names either"
+        );
+
+        assert!(
+            !b.check("https://ads.example.com/x.js", "https://a.example/", "script").blocked,
+            "on a page it does name, the exception still applies"
+        );
+    }
+
+    #[test]
+    fn an_unscoped_exception_applies_even_with_no_page() {
+        let (b, _) = blocker_with(&["||ads.example.com^", "@@||ads.example.com^"]);
+        assert!(!b.check_host("https", "ads.example.com", None).blocked);
+        assert!(!b.check("https://ads.example.com/x.js", "", "script").blocked);
+    }
+
+    /// The stand-in source has to be a URL the engine accepts. If it were not,
+    /// every source-less request would fall out of `match_request` as a pass and
+    /// nothing would be blocked at all.
+    #[test]
+    fn a_request_with_no_page_is_still_matched() {
+        let (b, _) = blocker_with(&["||ads.example.com^"]);
+        assert!(b.check("https://ads.example.com/x.js", "", "script").blocked);
+    }
+
+    #[test]
+    fn a_rule_that_excludes_pages_by_name_still_applies_when_we_know_of_none() {
+        let (b, _) = blocker_with(&["||ads.example.com^$domain=~safe.example"]);
+        assert!(b.check("https://ads.example.com/x.js", "", "script").blocked);
+        assert!(!b.check("https://ads.example.com/x.js", "https://safe.example/", "script").blocked);
+    }
+
+    /// A CONNECT names a host and nothing else, so it could be a navigation to
+    /// that host or a fetch for the page we are already on. `$third-party` says
+    /// opposite things about the two, so the tunnel opens — and the request
+    /// inside it is still blocked, and still takes the whole host with it.
+    #[test]
+    fn a_connect_is_only_refused_when_both_readings_agree() {
+        let (b, _) = blocker_with(&["||track.example^$third-party"]);
+        let client = a_client();
+        visit(&b, "https://news.example.org/", client);
+
+        assert!(
+            !b.check_host("https", "track.example", Some(client)).blocked,
+            "navigating there would be first-party, and uBO would allow it"
+        );
+
+        let inside = b.check("https://track.example/beacon.js", "https://news.example.org/", "script");
+        assert!(inside.blocked, "but a request for the page we are on is third-party");
+        assert!(inside.host_wide, "and the whole host goes, not just this one script");
+    }
+
+    #[test]
+    fn a_path_level_block_does_not_take_the_host_with_it() {
+        let (b, _) = blocker_with(&["||cdn.example.com/ads/"]);
+        let d = b.check("https://cdn.example.com/ads/banner.png", "https://news.example.org/", "image");
+        assert!(d.blocked);
+        assert!(!d.host_wide, "the rest of the host still works, so the connection must stay open");
+    }
+
+    /// A host blocked everywhere except on one page. Whether the tunnel opens
+    /// depends on which page the client is on, and that is the only thing the
+    /// remembered page is for.
+    fn blocked_except_on_news() -> Arc<AdBlocker> {
+        blocker_with(&["||ads.example.com^", "@@||ads.example.com^$domain=news.example.org"]).0
+    }
+
+    #[test]
+    fn the_page_a_client_is_on_is_remembered_but_a_frame_is_not() {
+        let b = blocked_except_on_news();
+        let client = a_client();
+
+        assert!(b.check_host("https", "ads.example.com", Some(client)).blocked);
+
+        let frame = hyper::Request::builder()
+            .uri("https://news.example.org/f")
+            .header("sec-fetch-dest", "iframe")
+            .body(())
+            .unwrap();
+        b.check_request("https://news.example.org/f", &frame, Some(client));
+        assert!(
+            b.check_host("https", "ads.example.com", Some(client)).blocked,
+            "a frame has a parent of its own, so it never becomes the client's page"
+        );
+
+        visit(&b, "https://news.example.org/", client);
+        assert!(
+            !b.check_host("https", "ads.example.com", Some(client)).blocked,
+            "on the page the exception names, the tunnel has to open"
+        );
+    }
+
+    #[test]
+    fn a_blocked_page_never_becomes_the_page_a_client_is_on() {
+        let (b, _) = blocker_with(&[
+            "||news.example.org^",
+            "||ads.example.com^",
+            "@@||ads.example.com^$domain=news.example.org",
+        ]);
+        let client = a_client();
+        assert!(visit(&b, "https://news.example.org/", client).blocked);
+        assert!(b.check_host("https", "ads.example.com", Some(client)).blocked);
+    }
+
+    #[test]
+    fn a_page_we_saw_too_long_ago_is_no_longer_the_page_a_client_is_on() {
+        let b = blocked_except_on_news();
+        let client = a_client();
+        visit(&b, "https://news.example.org/", client);
+        assert!(!b.check_host("https", "ads.example.com", Some(client)).blocked);
+
+        let stale = std::time::Instant::now() - PAGE_TAG_TTL;
+        b.pages.lock().unwrap().insert(client, ("https://news.example.org/".into(), stale));
+        assert!(b.check_host("https", "ads.example.com", Some(client)).blocked);
     }
 
     #[test]
@@ -1212,7 +1470,7 @@ mod tests {
         b.set_decisions(br#"{"enabled":false}"#).unwrap();
         assert!(!b.enabled());
         assert!(!b.check(url, "", "image").blocked, "nothing matches with blocking off");
-        assert!(!b.check_host("https", "ads.example.com").blocked);
+        assert!(!b.check_host("https", "ads.example.com", None).blocked);
         assert!(!b.check_dns("ads.example.com").blocked);
         assert!(b.cosmetic_css("https://example.com/", &["ad-slot".into()], &[]).is_empty());
 

@@ -113,6 +113,15 @@ rules match on all three (`$script`, `$image`, `$domain=`, `$1p`/`$3p`, `$ping`)
 Adblock reads them off the request itself. It names the resource type in its answer,
 for the caller to log.
 
+It also says who is asking: the address the request came from. That is the one thing
+about a request that is not in it — it belongs to the connection, and only the caller
+can see it. Adblock uses it to tell one client's browsing from another's, and works
+out the source page itself: it remembers the page each client last navigated to, so
+that a request whose referer was withheld, and a CONNECT tunnel that carries no page
+at all, still have something to be judged against. Saying who is asking is not
+describing the request. Which page it came from is still Adblock's answer, not the
+caller's.
+
 Handing over the request lets Adblock make it into the request that goes upstream —
 the `$removeparam` cleaned URL, and asking for a body it can read. The caller does
 not rewrite anything; it sends what it gets back.
