@@ -1555,9 +1555,9 @@
   // Images and videos are two switches, as they are in HaramBlur: with one off
   // that kind of media is never looked at and never touched.
   function watch(el) {
-    if (el.tagName === "IMG") {
-      if (IMAGES) watchImage(el, el.src);
-    } else if (VIDEOS) {
+    if (IMAGES && el.tagName === "IMG") {
+      watchImage(el, el.src);
+    } else if (VIDEOS && el.tagName === "VIDEO") {
       watchVideo(el);
     }
   }
