@@ -187,6 +187,12 @@ pub struct BlockDecision {
     /// any rule was consulted. The caller hands the request body back to
     /// `own_response` and forwards the answer.
     route: Option<(routes::Handler, String)>,
+    /// Whether the browser is going to render this as a page — a document or
+    /// subdocument request. `wants_body` can be true for other reasons (the
+    /// server-side blur buffering a guessed image), so `filter_response` uses
+    /// this rather than `wants_body` to decide whether the full page-editing
+    /// path (cosmetic CSS, scriptlets, the runtime script) applies.
+    renders_a_page: bool,
 }
 
 impl BlockDecision {
@@ -201,6 +207,7 @@ impl BlockDecision {
             wants_body: false,
             req_type: String::new(),
             route: None,
+            renders_a_page: false,
         }
     }
 }
@@ -519,6 +526,7 @@ impl AdBlocker {
             // Filled in by `check`, which is the only way in here.
             req_type: String::new(),
             route: None,
+            renders_a_page,
         }
     }
 
@@ -644,8 +652,10 @@ impl AdBlocker {
             .and_then(|b| {
                 if rewrite::response_is_image(&parts.headers) {
                     self.edit_image(parts, b)
-                } else {
+                } else if decision.renders_a_page {
                     self.edit_page(url, parts, b)
+                } else {
+                    None
                 }
             })
             .unwrap_or_default();
@@ -2000,6 +2010,41 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&data_dir).ok();
+    }
+
+    /// `blur_server` only means "buffer this in case it's a picture" — it must
+    /// not make a background `fetch()`/XHR for an HTML template get the
+    /// page-editing treatment (cosmetic CSS, scriptlets, the runtime script)
+    /// meant for an actual page load. Regression test: turning `blur_server` on
+    /// used to break Azure B2C's `selfAsserted.html` template fetch by splicing
+    /// the cosmetic runtime script into it.
+    #[test]
+    fn blur_server_does_not_edit_a_non_page_fetch_of_html() {
+        let (b, _) = blocker_with(&[]);
+        b.set_decisions(br#"{"blur_server":true,"blur_women":true}"#).unwrap();
+
+        let url = "https://login.example.com/selfAsserted.html";
+        let req = hyper::Request::builder()
+            .uri(url)
+            .header("sec-fetch-dest", "empty")
+            .header("x-requested-with", "XMLHttpRequest")
+            .body(())
+            .unwrap();
+        let d = b.check_request(url, &req, None);
+        assert!(d.wants_body, "blur_server's image guess still buffers a fetch");
+
+        let mut html = hyper::Response::builder()
+            .header(hyper::header::CONTENT_TYPE, "text/html")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let page = b"<html><body><script>buildForm()</script></body></html>";
+        let edit = b.filter_response(url, &d, &mut html, Some(page));
+        assert!(
+            edit.body.is_none(),
+            "a non-page fetch's HTML must pass through untouched, not get the page-editing treatment"
+        );
     }
 
     #[test]
