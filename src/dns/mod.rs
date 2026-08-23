@@ -17,13 +17,13 @@ mod settings;
 mod tls;
 mod upstream;
 
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hickory_proto::op::{Message, Query, ResponseCode};
-use hickory_proto::rr::rdata::{A, CNAME};
+use hickory_proto::rr::rdata::{A, AAAA, CNAME};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use serde::Serialize;
 
@@ -93,6 +93,7 @@ pub struct DnsStatus {
     pub ech_probe_domain: String,
     pub ech_probe_mins: u32,
     pub log_ipv6: bool,
+    pub enable_ipv6: bool,
     pub cache: CacheStatus,
 }
 
@@ -372,6 +373,7 @@ impl DnsService {
             ech_probe_domain: live.settings.ech_probe_domain.clone(),
             ech_probe_mins: live.settings.ech_probe_mins,
             log_ipv6: live.settings.log_ipv6,
+            enable_ipv6: live.settings.enable_ipv6,
             cache: self.cache.status(),
         }
     }
@@ -437,8 +439,9 @@ impl DnsService {
     async fn handle_from(&self, request: &Message, proxy: bool) -> Message {
         let started = Instant::now();
 
+        let ipv6_enabled = self.live().settings.enable_ipv6;
         let (query, domain, verdict) =
-            match plan::plan_query(request, &self.rewrites, &self.adblock) {
+            match plan::plan_query(request, &self.rewrites, &self.adblock, ipv6_enabled) {
                 plan::QueryPlan::Invalid(code) => {
                     self.state.count(Metric::DnsQueries, "");
                     return error_response(request, code);
@@ -538,7 +541,7 @@ impl DnsService {
                         REWRITE_TTL,
                         RData::CNAME(CNAME(target.clone())),
                     ));
-                    if qtype == RecordType::A {
+                    if matches!(qtype, RecordType::A | RecordType::AAAA) {
                         if let Ok((upstream_resp, _)) =
                             self.resolver().resolve(&Query::query(target, qtype)).await
                         {
@@ -564,15 +567,23 @@ impl DnsService {
             BlockingMode::Nxdomain => {
                 resp.metadata.response_code = ResponseCode::NXDomain;
             }
-            BlockingMode::NullIp => {
-                if query.query_type() == RecordType::A {
+            BlockingMode::NullIp => match query.query_type() {
+                RecordType::A => {
                     resp.add_answer(Record::from_rdata(
                         query.name().clone(),
                         self.base.blocked_ttl_secs,
                         RData::A(A(std::net::Ipv4Addr::UNSPECIFIED)),
                     ));
                 }
-            }
+                RecordType::AAAA => {
+                    resp.add_answer(Record::from_rdata(
+                        query.name().clone(),
+                        self.base.blocked_ttl_secs,
+                        RData::AAAA(AAAA(Ipv6Addr::UNSPECIFIED)),
+                    ));
+                }
+                _ => {}
+            },
         }
         resp
     }
@@ -727,6 +738,25 @@ mod tests {
             assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
             assert!(resp.answers.is_empty(), "{domain} must get NODATA");
         }
+    }
+
+    #[tokio::test]
+    async fn blocked_aaaa_gets_null_ip_once_ipv6_is_enabled() {
+        let dir = std::env::temp_dir().join("proxy-dns-svc-enable-ipv6");
+        let _ = std::fs::remove_dir_all(&dir);
+        let svc = build_service(
+            &["||ads.example.com^"],
+            BlockingMode::NullIp,
+            vec!["udp://127.0.0.1:1".into()],
+            dir,
+        );
+        svc.apply_settings(DnsOverrides { enable_ipv6: Some(true), ..Default::default() })
+            .unwrap();
+
+        let resp = svc.handle(&query_msg("ads.example.com.", RecordType::AAAA)).await;
+        assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(resp.answers.len(), 1);
+        assert_eq!(resp.answers[0].data, RData::AAAA(AAAA(Ipv6Addr::UNSPECIFIED)));
     }
 
     #[tokio::test]

@@ -29,6 +29,7 @@ pub(super) fn plan_query(
     request: &Message,
     rewrites: &RewriteStore,
     adblock: &AdBlocker,
+    ipv6_enabled: bool,
 ) -> QueryPlan {
     if request.metadata.op_code != OpCode::Query {
         return QueryPlan::Invalid(ResponseCode::NotImp);
@@ -42,7 +43,7 @@ pub(super) fn plan_query(
         .trim_end_matches('.')
         .to_ascii_lowercase();
 
-    let verdict = if query.query_type() == RecordType::AAAA {
+    let verdict = if query.query_type() == RecordType::AAAA && !ipv6_enabled {
         Verdict::Nodata
     } else {
         let rewrite_answers = rewrites.matching(&domain);
@@ -99,7 +100,7 @@ mod tests {
     }
 
     fn verdict(msg: &Message, rewrites: &RewriteStore, adblock: &AdBlocker) -> Verdict {
-        match plan_query(msg, rewrites, adblock) {
+        match plan_query(msg, rewrites, adblock, false) {
             QueryPlan::Answer { verdict, .. } => verdict,
             QueryPlan::Invalid(code) => panic!("expected a verdict, got Invalid({code:?})"),
         }
@@ -111,11 +112,11 @@ mod tests {
         let mut msg = request("example.com.", RecordType::A);
         msg.metadata.op_code = OpCode::Update;
         assert!(matches!(
-            plan_query(&msg, &rw, &ab),
+            plan_query(&msg, &rw, &ab, false),
             QueryPlan::Invalid(ResponseCode::NotImp)
         ));
         assert!(matches!(
-            plan_query(&Message::query(), &rw, &ab),
+            plan_query(&Message::query(), &rw, &ab, false),
             QueryPlan::Invalid(ResponseCode::FormErr)
         ));
     }
@@ -129,6 +130,29 @@ mod tests {
             verdict(&request("app.example.com.", RecordType::AAAA), &rw, &ab),
             Verdict::Nodata
         ));
+    }
+
+    #[test]
+    fn aaaa_falls_through_to_the_normal_pipeline_once_enabled() {
+        let rw = rewrites("aaaa-enabled");
+        rw.add("app.example.com", "10.0.0.1").unwrap();
+        let ab = blocker(&["||ads.example.com^"]);
+
+        let QueryPlan::Answer { verdict: Verdict::Rewrite(_), .. } =
+            plan_query(&request("app.example.com.", RecordType::AAAA), &rw, &ab, true)
+        else {
+            panic!("AAAA must hit the rewrite store once enabled");
+        };
+        let QueryPlan::Answer { verdict: Verdict::Blocked { .. }, .. } =
+            plan_query(&request("ads.example.com.", RecordType::AAAA), &rw, &ab, true)
+        else {
+            panic!("AAAA must hit the blocklist once enabled");
+        };
+        let QueryPlan::Answer { verdict: Verdict::Resolve(_), .. } =
+            plan_query(&request("fine.example.com.", RecordType::AAAA), &rw, &ab, true)
+        else {
+            panic!("a clean AAAA domain must resolve once enabled");
+        };
     }
 
     #[test]
@@ -168,7 +192,7 @@ mod tests {
     fn domain_is_canonicalized_before_matching() {
         let (rw, ab) = (empty_rewrites(), blocker(&["||ads.example.com^"]));
         let QueryPlan::Answer { domain, verdict, .. } =
-            plan_query(&request("Sub.ADS.Example.COM.", RecordType::A), &rw, &ab)
+            plan_query(&request("Sub.ADS.Example.COM.", RecordType::A), &rw, &ab, false)
         else {
             panic!("well-formed query");
         };

@@ -62,4 +62,7 @@
 	// 	"127.0.0.1:53:53/udp",
 	// 	"127.0.0.1:53:53/tcp"
 	// ]
+	//   "runArgs": [
+	// 	"--device=/dev/ttyUSB0:/dev/ttyUSB0"
+	// ]
 }

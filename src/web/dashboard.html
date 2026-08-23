@@ -450,9 +450,10 @@
       <p class="hint">Local DNS records, answered before any filtering or recursion —
         so they win over blocklists and are never cached. An IPv4 answers A queries,
         anything else becomes a CNAME (its target resolved upstream and appended).
-        IPv6 answers are not supported — the resolver is IPv4-only.
-        <code>*.domain</code> covers the domain and every subdomain; one domain can
-        hold several answers. Persisted across restarts.</p>
+        There is no syntax for a literal IPv6 answer, but a CNAME's target AAAA
+        record is used once IPv6 (AAAA) resolution is turned on in the DNS
+        service tab. <code>*.domain</code> covers the domain and every subdomain;
+        one domain can hold several answers. Persisted across restarts.</p>
       <p class="hint" id="rw-status"></p>
     </div>
   </section>
@@ -560,6 +561,20 @@
     </div>
 
     <div class="panel">
+      <h2>IPv6 (AAAA) resolution</h2>
+      <div class="actions" style="margin-top:0">
+        <label style="display:flex;align-items:center;gap:7px">
+          <input type="checkbox" id="dns-ipv6"> Resolve AAAA queries</label>
+        <button id="ipv6-save">Save</button>
+        <span class="hint" id="ipv6-status"></span>
+      </div>
+      <p class="hint">Off by default: every AAAA query is answered NODATA without touching
+        rewrites, blocklists, or upstream — clients fall back to IPv4. Turn on to give AAAA the
+        same treatment as A: local rewrites and the blocklist apply, and clean domains resolve
+        upstream. Applied live and persisted.</p>
+    </div>
+
+    <div class="panel">
       <h2>Query log</h2>
       <div class="actions" style="margin-top:0">
         <label style="display:flex;align-items:center;gap:7px">
@@ -567,9 +582,10 @@
         <button id="lv6-save">Save</button>
         <span class="hint" id="lv6-status"></span>
       </div>
-      <p class="hint">The resolver is IPv4-only — AAAA queries are answered NODATA without
-        resolving — so they are kept out of the live query log by default. Turn on to log them
-        too. Applied live and persisted; metrics count AAAA queries either way.</p>
+      <p class="hint">While IPv6 resolution above is off, AAAA queries are kept out of the live
+        query log by default — turn this on to log them too. Once IPv6 resolution is on, AAAA
+        queries log the same as any other query and this setting has no effect. Applied live and
+        persisted; metrics count AAAA queries either way.</p>
     </div>
 
     <div class="panel">
@@ -2680,7 +2696,7 @@ async function loadDnsCfg(){
   try {
     const r = await fetch("/api/dns"); const d = await r.json();
     if(!d.enabled){
-      for(const id of ["rw-add","up-add","up-save","ca-save","ech-save","ech-probe","lv6-save","dnscfg-reset"]) $(id).disabled = true;
+      for(const id of ["rw-add","up-add","up-save","ca-save","ech-save","ech-probe","ipv6-save","lv6-save","dnscfg-reset"]) $(id).disabled = true;
       say($("up-status"), "DNS resolver disabled (set dns.enabled = true)");
       return;
     }
@@ -2694,6 +2710,7 @@ async function loadDnsCfg(){
     $("ech-domain").value = d.ech_probe_domain || "";
     $("ech-mins").value = d.ech_probe_mins;
     $("sech-strip").checked = !!d.strip_ech;
+    $("dns-ipv6").checked = !!d.enable_ipv6;
     $("lv6-log").checked = !!d.log_ipv6;
   } catch(e){}
 }
@@ -2814,11 +2831,14 @@ $("ech-save").addEventListener("click", ()=>{
 $("sech-save").addEventListener("click", ()=>{
   postDnsConfig({strip_ech: $("sech-strip").checked}, "sech-status", "applying…");
 });
+$("ipv6-save").addEventListener("click", ()=>{
+  postDnsConfig({enable_ipv6: $("dns-ipv6").checked}, "ipv6-status", "applying…");
+});
 $("lv6-save").addEventListener("click", ()=>{
   postDnsConfig({log_ipv6: $("lv6-log").checked}, "lv6-status", "applying…");
 });
 $("dnscfg-reset").addEventListener("click", ()=>{
-  if(!confirm("Drop every saved DNS override (upstream servers, mode, bootstrap, cache, ECH probing and stripping, query-log IPv6) and return to base config?")) return;
+  if(!confirm("Drop every saved DNS override (upstream servers, mode, bootstrap, cache, ECH probing and stripping, IPv6 resolution, query-log IPv6) and return to base config?")) return;
   postDnsConfig({reset:true}, "ca-status", "resetting…");
 });
 

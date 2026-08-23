@@ -1937,19 +1937,39 @@ mod tests {
     /// blur_detect test when there's no local model to detect with.
     #[test]
     fn the_server_blur_tags_its_outcome_and_head_count() {
-        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
+        let real_data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
         let dylib_ext = if cfg!(target_os = "windows") { "dll" } else if cfg!(target_os = "macos") { "dylib" } else { "so" };
-        if !data_dir.join("blur-model/model.onnx").exists()
-            || !data_dir.join(format!("blur-model/onnxruntime.{dylib_ext}")).exists()
+        if !real_data_dir.join("blur-model/model.onnx").exists()
+            || !real_data_dir.join(format!("blur-model/onnxruntime.{dylib_ext}")).exists()
         {
-            eprintln!("skipping: no model/onnxruntime at {} (put them there to run this test)", data_dir.display());
+            eprintln!("skipping: no model/onnxruntime at {} (put them there to run this test)", real_data_dir.display());
             return;
         }
+
+        // A real data_dir points settings_path() at the real, live
+        // data/settings/adblock.json too — this test only needs the model
+        // files that live there, so it copies those into an isolated data
+        // dir rather than pointing at the real one, or every run of this
+        // test would overwrite whatever the dashboard has saved.
+        let data_dir = std::env::temp_dir().join(format!(
+            "sp-server-blur-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let model_dir = data_dir.join("blur-model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        for entry in std::fs::read_dir(real_data_dir.join("blur-model")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                std::fs::copy(entry.path(), model_dir.join(entry.file_name())).unwrap();
+            }
+        }
+
         let (b, _) =
-            with_store(&AdblockConfig { data_dir, ..cfg(&[]) }, Arc::new(MemoryListStore::new())).unwrap();
+            with_store(&AdblockConfig { data_dir: data_dir.clone(), ..cfg(&[]) }, Arc::new(MemoryListStore::new())).unwrap();
         b.set_decisions(br#"{"blur_server":true,"blur_men":true,"blur_women":true}"#).unwrap();
 
-        let fixture = |name: &str| std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/blur-model").join(name)).unwrap();
+        let fixture = |name: &str| std::fs::read(real_data_dir.join("blur-model").join(name)).unwrap();
         let parts = || {
             hyper::Response::builder()
                 .header(hyper::header::CONTENT_TYPE, "image/jpeg")
@@ -1978,6 +1998,8 @@ mod tests {
             "empty picture: {:?}",
             edit.injected
         );
+
+        std::fs::remove_dir_all(&data_dir).ok();
     }
 
     #[test]

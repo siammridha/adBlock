@@ -103,7 +103,7 @@ cargo build --release
 > | `active-ca.json`          | proxy | which managed CA signs leaves |
 > | `adblock.json`            | adblock | whether adblock filters at all (`enabled`), and which rules it may act on: `redirect`, `removeparam`, `csp`, `cosmetic`, `scriptlets`, `runtime` |
 > | `dns-server.json`         | dns   | DNS listener: `enabled`, `listen` |
-> | `dns-settings.json`       | dns   | upstreams, mode, bootstrap, cache size, TTL bounds, ECH |
+> | `dns-settings.json`       | dns   | upstreams, mode, bootstrap, cache size, TTL bounds, ECH, AAAA resolution |
 > | `dns-rewrites.conf`       | dns   | local DNS records (`!` prefix = switched off) |
 > | `stats-settings.json`     | stats | `retention_hours`, `log_rotate_hours` |
 > | `stats-excluded-domains.conf` | stats | domains kept out of the logs and counters |
