@@ -72,7 +72,7 @@ allowed dependency edges, and how they are enforced are in
 | Module    | Owns                                                                                |
 |-----------|-------------------------------------------------------------------------------------|
 | `adblock` | Filter engine and block decisions (including `$redirect` bodies, `$removeparam` URLs and `$csp` directives), rewriting the pages that pass through (cosmetic CSS, procedural rules, scriptlets, the live-DOM runtime), the uBO scriptlet library, blocklist storage/fetching/auto-update, custom filters, the rule tester. |
-| `proxy`   | The accept loop, plain-HTTP forwarding, CONNECT/MITM, the signing CA and managed cert store, MITM exclusions, its pooled upstream HTTP client, egress policy (resolver-only, IPv6). It changes no request and no response: every one goes past the adblock API and whatever comes back is what it forwards. |
+| `proxy`   | The accept loop, plain-HTTP forwarding, CONNECT/MITM, the signing CA and managed cert store, MITM exclusions, its pooled upstream HTTP client (HTTP/1.1 or HTTP/2 by ALPN, with a Chrome-ordered TLS handshake and HTTP/2 settings, close to a browser's but not identical), egress policy (resolver-only, IPv6). It changes no request and no response: every one goes past the adblock API and whatever comes back is what it forwards. |
 | `dns`     | The DNS listener, cache, upstream pool (UDP/TCP/DoT/DoH) and health, rewrites, ECH stripping and probing. |
 | `stats`   | Counters, the rolling 24 h window, the event log, the request/query logs and their rotating files on disk, body capture storage and decoding, retention. |
 | `tester`  | The rule-type test page at `/test`, the filter list it serves, its test assets, and the record of which of them arrived. Calls nothing — every verdict is reached in the browser, so the page reports on whichever blocker is running. |
@@ -719,7 +719,7 @@ stand-in used when there is none),
 the IO shell driven in-process through its seams (canned
 upstream/DNS/clock), request-log recording + capture (buffered and streaming),
 DNS upstream parsing/health and listener control, the admin API end-to-end
-in-process, the upstream HTTP client (loopback + redirects), cosmetic CSS
+in-process, the upstream HTTP client (loopback, redirects, HTTP/2 over TLS with connection reuse), cosmetic CSS
 generation (hide, `:style()`, and splitting operator rules out to the
 procedural evaluator), `$csp` header application, beacon re-matching, injection
 into non-UTF-8 pages, the live-DOM runtime and its endpoint, scriptlet

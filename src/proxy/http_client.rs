@@ -1,5 +1,6 @@
-//! The proxy's upstream HTTP/1.1 client: per-host connection pooling,
-//! optional TLS/ECH, and egress-policy-aware dialing.
+//! The proxy's upstream HTTP client: per-host connection pooling, HTTP/1.1 or
+//! HTTP/2 (whichever ALPN picks), a Chrome-like TLS handshake, optional ECH,
+//! and egress-policy-aware dialing.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -11,14 +12,20 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpStream;
 
 use super::egress::EgressPolicy;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
+type H2Sender = hyper::client::conn::http2::SendRequest<Full<Bytes>>;
 type PoolKey = (String, u16, bool);
+
+enum Dialed {
+    H1(Sender),
+    H2(H2Sender),
+}
 
 struct Pooled {
     sender: Sender,
@@ -117,6 +124,8 @@ const DEFAULT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 pub struct HttpClient {
     tls: tokio_rustls::TlsConnector,
     pool: Arc<Pool>,
+    // One multiplexed connection per host; every request clones its sender.
+    h2: Arc<Mutex<HashMap<PoolKey, (H2Sender, bool)>>>,
     connect_timeout: Option<std::time::Duration>,
     egress: Option<Arc<EgressPolicy>>,
 }
@@ -142,6 +151,7 @@ impl HttpClient {
         Self {
             tls: tokio_rustls::TlsConnector::from(config),
             pool: Arc::new(Pool::new()),
+            h2: Arc::default(),
             connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
             egress: None,
         }
@@ -175,6 +185,14 @@ impl HttpClient {
         };
         let mut req = to_origin_form(req);
 
+        if let Some((mut sender, ech)) = self.h2_checkout(&key) {
+            let retry = clone_request(&req);
+            match sender.try_send_request(h2_request(req, host, port)).await {
+                Ok(resp) => return Ok((resp, ech)),
+                Err(e) => req = replay_or_surface(e, retry).map_err(Box::new)?,
+            }
+        }
+
         if let Some(mut pooled) = self.pool.checkout(&key, want_ech) {
             let retry = clone_request(&req);
             match pooled.sender.try_send_request(req).await {
@@ -187,10 +205,30 @@ impl HttpClient {
             }
         }
 
-        let (mut sender, ech) = self.dial(host, port, tls).await?;
-        let resp = sender.send_request(req).await?;
-        self.pool.park_when_ready(key, sender, ech);
-        Ok((resp, ech))
+        match self.dial(host, port, tls).await? {
+            (Dialed::H1(mut sender), ech) => {
+                let resp = sender.send_request(req).await?;
+                self.pool.park_when_ready(key, sender, ech);
+                Ok((resp, ech))
+            }
+            (Dialed::H2(mut sender), ech) => {
+                self.h2.lock().expect("h2 lock").insert(key, (sender.clone(), ech));
+                let resp = sender.send_request(h2_request(req, host, port)).await?;
+                Ok((resp, ech))
+            }
+        }
+    }
+
+    fn h2_checkout(&self, key: &PoolKey) -> Option<(H2Sender, bool)> {
+        let mut conns = self.h2.lock().expect("h2 lock");
+        match conns.get(key) {
+            Some((sender, ech)) if !sender.is_closed() => Some((sender.clone(), *ech)),
+            Some(_) => {
+                conns.remove(key);
+                None
+            }
+            None => None,
+        }
     }
 
     async fn dial(
@@ -198,33 +236,28 @@ impl HttpClient {
         host: &str,
         port: u16,
         tls: bool,
-    ) -> std::result::Result<(Sender, bool), BoxError> {
+    ) -> std::result::Result<(Dialed, bool), BoxError> {
         let tcp = self.connect_tcp(host, port).await?;
         if !tls {
-            return Ok((handshake(TokioIo::new(tcp)).await?, false));
+            return Ok((Dialed::H1(handshake(TokioIo::new(tcp)).await?), false));
         }
 
         if let Some(egress) = self.egress.as_ref() {
             if let Some(list) = egress.ech_config_list(host).await {
                 match ech_connect(&list, host, tcp).await {
-                    Ok((stream, ech_used)) => {
-                        let io = TokioIo::new(IgnoreTlsCloseNotify(stream));
-                        return Ok((handshake(io).await?, ech_used));
-                    }
+                    Ok((stream, ech_used)) => return Ok((negotiated(stream).await?, ech_used)),
                     Err(e) => {
                         tracing::debug!(%host, error = %e, "ECH connect failed; retrying without ECH");
                         let tcp = self.connect_tcp(host, port).await?;
                         let stream = self.plain_tls_connect(host, tcp).await?;
-                        let io = TokioIo::new(IgnoreTlsCloseNotify(stream));
-                        return Ok((handshake(io).await?, false));
+                        return Ok((negotiated(stream).await?, false));
                     }
                 }
             }
         }
 
         let stream = self.plain_tls_connect(host, tcp).await?;
-        let io = TokioIo::new(IgnoreTlsCloseNotify(stream));
-        Ok((handshake(io).await?, false))
+        Ok((negotiated(stream).await?, false))
     }
 
     pub(crate) async fn connect_tcp(
@@ -404,6 +437,54 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for IgnoreTlsCloseN
     }
 }
 
+/// Speak whichever protocol ALPN settled on.
+async fn negotiated(
+    stream: tokio_rustls::client::TlsStream<TcpStream>,
+) -> std::result::Result<Dialed, BoxError> {
+    let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+    let io = TokioIo::new(IgnoreTlsCloseNotify(stream));
+    Ok(if h2 { Dialed::H2(handshake_h2(io).await?) } else { Dialed::H1(handshake(io).await?) })
+}
+
+async fn handshake_h2<S>(io: TokioIo<S>) -> std::result::Result<H2Sender, BoxError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    // Chrome's SETTINGS: 64 KiB header table, 6 MiB stream window, 256 KiB
+    // header list, no max frame size, and a 15 MiB connection window.
+    let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .header_table_size(65_536)
+        .max_frame_size(None)
+        .initial_stream_window_size(6_291_456)
+        .initial_connection_window_size(15_728_640)
+        .max_header_list_size(262_144)
+        .handshake(io)
+        .await?;
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            tracing::debug!(error = %e, "upstream h2 conn error");
+        }
+    });
+    Ok(sender)
+}
+
+/// HTTP/2 carries the target in `:scheme` and `:authority`, not in a `Host`
+/// header, so the origin-form request becomes absolute-form and loses `Host`.
+fn h2_request(req: Request<Full<Bytes>>, host: &str, port: u16) -> Request<Full<Bytes>> {
+    let (mut parts, body) = req.into_parts();
+    let authority = parts
+        .headers
+        .remove(hyper::header::HOST)
+        .and_then(|h| h.to_str().ok().map(str::to_owned))
+        .unwrap_or_else(|| if port == 443 { host.to_owned() } else { format!("{host}:{port}") });
+    let path = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
+    if let Ok(uri) = format!("https://{authority}{path}").parse() {
+        parts.uri = uri;
+    }
+    parts.version = hyper::Version::HTTP_2;
+    Request::from_parts(parts, body)
+}
+
 async fn handshake<S>(io: TokioIo<S>) -> std::result::Result<Sender, BoxError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -497,11 +578,44 @@ fn build_client_config(roots: Arc<rustls::RootCertStore>) -> Arc<rustls::ClientC
     let verifier = rustls::client::WebPkiServerVerifier::builder(roots)
         .build()
         .expect("root store is non-empty (webpki bundle is compiled in)");
-    let config = rustls::ClientConfig::builder()
+    let mut config = rustls::ClientConfig::builder_with_provider(chrome_provider())
+        .with_safe_default_protocol_versions()
+        .expect("the provider supports the default protocol versions")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(IssuerLoggingVerifier { inner: verifier }))
         .with_no_client_auth();
+    config.alpn_protocols = ALPN.iter().map(|p| p.to_vec()).collect();
     Arc::new(config)
+}
+
+const ALPN: [&[u8]; 2] = [b"h2", b"http/1.1"];
+
+/// The crypto provider with its suites and key-exchange groups in Chrome's
+/// order, so the ClientHello reads like a browser's. rustls has no CBC or
+/// RSA-key-exchange suites, GREASE or ALPS, so it is close but not identical.
+fn chrome_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::aws_lc_rs::{cipher_suite as cs, kx_group as kx};
+    use std::sync::OnceLock;
+
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| {
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            provider.cipher_suites = vec![
+                cs::TLS13_AES_128_GCM_SHA256,
+                cs::TLS13_AES_256_GCM_SHA384,
+                cs::TLS13_CHACHA20_POLY1305_SHA256,
+                cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                cs::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+            ];
+            provider.kx_groups = vec![kx::X25519MLKEM768, kx::X25519, kx::SECP256R1, kx::SECP384R1];
+            Arc::new(provider)
+        })
+        .clone()
 }
 
 fn root_store() -> Arc<rustls::RootCertStore> {
@@ -554,12 +668,6 @@ async fn ech_connect(
 
 fn ech_client_config(list: &[u8]) -> std::result::Result<Arc<rustls::ClientConfig>, BoxError> {
     use rustls::client::{EchConfig, EchMode};
-    use std::sync::OnceLock;
-
-    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
-    let provider = PROVIDER
-        .get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-        .clone();
 
     let ech = EchConfig::new(
         rustls::pki_types::EchConfigListBytes::from(list.to_vec()),
@@ -567,11 +675,12 @@ fn ech_client_config(list: &[u8]) -> std::result::Result<Arc<rustls::ClientConfi
     )
     .map_err(|e| format!("no usable ECH config: {e}"))?;
 
-    let config = rustls::ClientConfig::builder_with_provider(provider)
+    let mut config = rustls::ClientConfig::builder_with_provider(chrome_provider())
         .with_ech(EchMode::Enable(ech))
         .map_err(|e| format!("enabling ECH: {e}"))?
         .with_root_certificates((*root_store()).clone())
         .with_no_client_auth();
+    config.alpn_protocols = ALPN.iter().map(|p| p.to_vec()).collect();
     Ok(Arc::new(config))
 }
 
@@ -636,7 +745,21 @@ impl rustls::client::danger::ServerCertVerifier for IssuerLoggingVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.inner.supported_verify_schemes()
+        use rustls::SignatureScheme as S;
+        let supported = self.inner.supported_verify_schemes();
+        [
+            S::ECDSA_NISTP256_SHA256,
+            S::RSA_PSS_SHA256,
+            S::RSA_PKCS1_SHA256,
+            S::ECDSA_NISTP384_SHA384,
+            S::RSA_PSS_SHA384,
+            S::RSA_PKCS1_SHA384,
+            S::RSA_PSS_SHA512,
+            S::RSA_PKCS1_SHA512,
+        ]
+        .into_iter()
+        .filter(|s| supported.contains(s))
+        .collect()
     }
 }
 
@@ -768,6 +891,84 @@ mod tests {
         let (resp, _) = client.send(req(), "127.0.0.1", addr.port(), false).await.unwrap();
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], b"ok", "the request must be replayed on a fresh connection");
+    }
+
+    #[test]
+    fn the_handshake_offers_chrome_ordered_suites_groups_and_alpn() {
+        let provider = chrome_provider();
+        assert_eq!(
+            provider.cipher_suites[0].suite(),
+            rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+        );
+        assert_eq!(
+            provider.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768,
+        );
+        assert_eq!(default_client_config().alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn https_upstream_speaks_h2_on_one_reused_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        ensure_crypto_provider();
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let mut server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![key.cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key.key_pair.serialize_der().into()),
+            )
+            .unwrap();
+        server.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                seen.fetch_add(1, Ordering::SeqCst);
+                let tls = acceptor.accept(tcp).await.unwrap();
+                let svc = hyper::service::service_fn(|req: Request<Incoming>| async move {
+                    let authority = req.uri().authority().map(|a| a.to_string()).unwrap_or_default();
+                    let host_header = req.headers().contains_key(hyper::header::HOST);
+                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(
+                        format!("{authority} host_header={host_header}"),
+                    ))))
+                });
+                tokio::spawn(
+                    hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tls), svc),
+                );
+            }
+        });
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(key.cert.der().clone()).unwrap();
+        let mut config = rustls::ClientConfig::builder_with_provider(chrome_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = ALPN.iter().map(|p| p.to_vec()).collect();
+        let client = HttpClient::with_tls_config(Arc::new(config));
+
+        for _ in 0..2 {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/x")
+                .header(hyper::header::HOST, "localhost")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let (resp, _) = client.send(req, "localhost", port, true).await.unwrap();
+            assert_eq!(resp.version(), hyper::Version::HTTP_2);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&body[..], b"localhost host_header=false");
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "the second request must reuse the h2 connection");
     }
 
     async fn one_shot_server(response: &'static [u8]) -> std::net::SocketAddr {
