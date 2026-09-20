@@ -123,6 +123,8 @@ const DEFAULT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 #[derive(Clone)]
 pub struct HttpClient {
     tls: tokio_rustls::TlsConnector,
+    // Same config offering only http/1.1, for connections that will be upgraded.
+    tls_h1: tokio_rustls::TlsConnector,
     pool: Arc<Pool>,
     // One multiplexed connection per host; every request clones its sender.
     h2: Arc<Mutex<HashMap<PoolKey, (H2Sender, bool)>>>,
@@ -148,8 +150,11 @@ impl HttpClient {
     }
 
     pub fn with_tls_config(config: Arc<rustls::ClientConfig>) -> Self {
+        let mut h1_only = (*config).clone();
+        h1_only.alpn_protocols = alpn(true);
         Self {
             tls: tokio_rustls::TlsConnector::from(config),
+            tls_h1: tokio_rustls::TlsConnector::from(Arc::new(h1_only)),
             pool: Arc::new(Pool::new()),
             h2: Arc::default(),
             connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
@@ -185,6 +190,15 @@ impl HttpClient {
         };
         let mut req = to_origin_form(req);
 
+        // An upgrade uses its connection up, and only HTTP/1.1 can carry one:
+        // it gets a fresh connection that is never pooled.
+        if is_websocket_upgrade(&req) {
+            return match self.dial(host, port, tls, true).await? {
+                (Dialed::H1(mut sender), ech) => Ok((sender.send_request(req).await?, ech)),
+                (Dialed::H2(_), _) => Err("server chose h2 though only http/1.1 was offered".into()),
+            };
+        }
+
         if let Some((mut sender, ech)) = self.h2_checkout(&key) {
             let retry = clone_request(&req);
             match sender.try_send_request(h2_request(req, host, port)).await {
@@ -205,7 +219,7 @@ impl HttpClient {
             }
         }
 
-        match self.dial(host, port, tls).await? {
+        match self.dial(host, port, tls, false).await? {
             (Dialed::H1(mut sender), ech) => {
                 let resp = sender.send_request(req).await?;
                 self.pool.park_when_ready(key, sender, ech);
@@ -236,6 +250,7 @@ impl HttpClient {
         host: &str,
         port: u16,
         tls: bool,
+        h1_only: bool,
     ) -> std::result::Result<(Dialed, bool), BoxError> {
         let tcp = self.connect_tcp(host, port).await?;
         if !tls {
@@ -244,19 +259,19 @@ impl HttpClient {
 
         if let Some(egress) = self.egress.as_ref() {
             if let Some(list) = egress.ech_config_list(host).await {
-                match ech_connect(&list, host, tcp).await {
+                match ech_connect(&list, host, tcp, h1_only).await {
                     Ok((stream, ech_used)) => return Ok((negotiated(stream).await?, ech_used)),
                     Err(e) => {
                         tracing::debug!(%host, error = %e, "ECH connect failed; retrying without ECH");
                         let tcp = self.connect_tcp(host, port).await?;
-                        let stream = self.plain_tls_connect(host, tcp).await?;
+                        let stream = self.plain_tls_connect(host, tcp, h1_only).await?;
                         return Ok((negotiated(stream).await?, false));
                     }
                 }
             }
         }
 
-        let stream = self.plain_tls_connect(host, tcp).await?;
+        let stream = self.plain_tls_connect(host, tcp, h1_only).await?;
         Ok((negotiated(stream).await?, false))
     }
 
@@ -323,10 +338,12 @@ impl HttpClient {
         &self,
         host: &str,
         tcp: TcpStream,
+        h1_only: bool,
     ) -> std::result::Result<tokio_rustls::client::TlsStream<TcpStream>, BoxError> {
         let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
             .map_err(|e| format!("bad server name: {e}"))?;
-        Ok(self.tls.connect(server_name, tcp).await?)
+        let connector = if h1_only { &self.tls_h1 } else { &self.tls };
+        Ok(connector.connect(server_name, tcp).await?)
     }
 
     pub async fn get_text(&self, url: &str) -> std::result::Result<String, String> {
@@ -491,7 +508,7 @@ where
 {
     let (sender, conn) = hyper::client::conn::http1::handshake(io).await?;
     tokio::spawn(async move {
-        if let Err(e) = conn.await {
+        if let Err(e) = conn.with_upgrades().await {
             tracing::debug!(error = %e, "upstream conn error");
         }
     });
@@ -584,11 +601,20 @@ fn build_client_config(roots: Arc<rustls::RootCertStore>) -> Arc<rustls::ClientC
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(IssuerLoggingVerifier { inner: verifier }))
         .with_no_client_auth();
-    config.alpn_protocols = ALPN.iter().map(|p| p.to_vec()).collect();
+    config.alpn_protocols = alpn(false);
     Arc::new(config)
 }
 
-const ALPN: [&[u8]; 2] = [b"h2", b"http/1.1"];
+fn alpn(h1_only: bool) -> Vec<Vec<u8>> {
+    let all: &[&[u8]] = if h1_only { &[b"http/1.1"] } else { &[b"h2", b"http/1.1"] };
+    all.iter().map(|p| p.to_vec()).collect()
+}
+
+fn is_websocket_upgrade<B>(req: &Request<B>) -> bool {
+    req.headers()
+        .get(hyper::header::UPGRADE)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
+}
 
 /// The crypto provider with its suites and key-exchange groups in Chrome's
 /// order, so the ClientHello reads like a browser's. rustls has no CBC or
@@ -653,8 +679,9 @@ async fn ech_connect(
     list: &[u8],
     host: &str,
     tcp: TcpStream,
+    h1_only: bool,
 ) -> std::result::Result<(tokio_rustls::client::TlsStream<TcpStream>, bool), BoxError> {
-    let config = ech_client_config(list)?;
+    let config = ech_client_config(list, h1_only)?;
     let connector = tokio_rustls::TlsConnector::from(config);
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|e| format!("bad server name: {e}"))?;
@@ -666,7 +693,10 @@ async fn ech_connect(
     Ok((stream, accepted))
 }
 
-fn ech_client_config(list: &[u8]) -> std::result::Result<Arc<rustls::ClientConfig>, BoxError> {
+fn ech_client_config(
+    list: &[u8],
+    h1_only: bool,
+) -> std::result::Result<Arc<rustls::ClientConfig>, BoxError> {
     use rustls::client::{EchConfig, EchMode};
 
     let ech = EchConfig::new(
@@ -680,7 +710,7 @@ fn ech_client_config(list: &[u8]) -> std::result::Result<Arc<rustls::ClientConfi
         .map_err(|e| format!("enabling ECH: {e}"))?
         .with_root_certificates((*root_store()).clone())
         .with_no_client_auth();
-    config.alpn_protocols = ALPN.iter().map(|p| p.to_vec()).collect();
+    config.alpn_protocols = alpn(h1_only);
     Ok(Arc::new(config))
 }
 
@@ -953,7 +983,7 @@ mod tests {
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        config.alpn_protocols = ALPN.iter().map(|p| p.to_vec()).collect();
+        config.alpn_protocols = alpn(false);
         let client = HttpClient::with_tls_config(Arc::new(config));
 
         for _ in 0..2 {
@@ -969,6 +999,67 @@ mod tests {
             assert_eq!(&body[..], b"localhost host_header=false");
         }
         assert_eq!(accepted.load(Ordering::SeqCst), 1, "the second request must reuse the h2 connection");
+    }
+
+    #[tokio::test]
+    async fn a_websocket_upgrade_uses_http1_and_hands_back_the_raw_stream() {
+        ensure_crypto_provider();
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let mut server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![key.cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key.key_pair.serialize_der().into()),
+            )
+            .unwrap();
+        // h2 is preferred: only the client's own ALPN offer keeps it off h2.
+        server.alpn_protocols = alpn(false);
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+            let mut buf = [0u8; 4096];
+            let _ = tls.read(&mut buf).await.unwrap();
+            tls.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let n = tls.read(&mut buf).await.unwrap();
+            tls.write_all(&buf[..n]).await.unwrap();
+        });
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(key.cert.der().clone()).unwrap();
+        let mut config = rustls::ClientConfig::builder_with_provider(chrome_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = alpn(false);
+        let client = HttpClient::with_tls_config(Arc::new(config));
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/socket")
+            .header(hyper::header::HOST, "localhost")
+            .header(hyper::header::CONNECTION, "Upgrade")
+            .header(hyper::header::UPGRADE, "websocket")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (resp, _) = client.send(req, "localhost", port, true).await.unwrap();
+        assert_eq!(resp.status(), hyper::StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(resp.version(), hyper::Version::HTTP_11);
+
+        let mut io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
+        io.write_all(b"ping").await.unwrap();
+        let mut echoed = [0u8; 4];
+        io.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping");
     }
 
     async fn one_shot_server(response: &'static [u8]) -> std::net::SocketAddr {

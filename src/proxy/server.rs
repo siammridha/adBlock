@@ -450,6 +450,7 @@ impl Proxy {
         });
         if let Err(e) = hyper::server::conn::http1::Builder::new()
             .serve_connection(tls_io, service)
+            .with_upgrades()
             .await
         {
             if !is_routine_close(&e) {
@@ -498,6 +499,7 @@ impl Proxy {
         // the body would otherwise be read, so without this a blocked request
         // would have no stored body.
         let (mut parts, body) = req.into_parts();
+        let client_upgrade = parts.extensions.remove::<hyper::upgrade::OnUpgrade>();
         let req_bytes = body.collect().await.map_err(Into::into)?.to_bytes();
         parts.headers.remove(hyper::header::TRANSFER_ENCODING);
         parts.headers.remove(hyper::header::CONTENT_LENGTH);
@@ -596,7 +598,36 @@ impl Proxy {
             CaptureSlot::RespHeaders,
             Box::new(move || format!("{resp_version:?} {resp_status}\n{}", capture::headers_text(&resp_headers))),
         );
+        if upstream.status() == hyper::StatusCode::SWITCHING_PROTOCOLS {
+            if let Some(client_upgrade) = client_upgrade {
+                return Ok(self.splice_upgraded(upstream, client_upgrade, &plan.url, &decision, exchange));
+            }
+        }
         self.filter_response(upstream, &plan.url, &decision, exchange).await
+    }
+
+    /// The server agreed to switch protocols (a WebSocket): send its `101` on,
+    /// then carry bytes both ways until either side closes. The response still
+    /// goes past Adblock; only its body is skipped, as a `101` has none.
+    fn splice_upgraded(
+        &self,
+        mut upstream: Response<ResBody>,
+        client: hyper::upgrade::OnUpgrade,
+        url: &str,
+        decision: &crate::adblock::api::BlockDecision,
+        exchange: Box<dyn ExchangeHandle>,
+    ) -> Response<ResBody> {
+        let server = hyper::upgrade::on(&mut upstream);
+        let (mut parts, _) = upstream.into_parts();
+        self.inner.adblock.filter_response(url, decision, &mut parts, None);
+        tokio::spawn(async move {
+            let opened = std::time::Instant::now();
+            if let (Ok(client), Ok(server)) = (client.await, server.await) {
+                let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(client), &mut TokioIo::new(server)).await;
+            }
+            exchange.closed(opened.elapsed().as_millis() as u64);
+        });
+        Response::from_parts(parts, empty_body())
     }
 
     /// Run the upstream response past Adblock and forward what it hands back.
@@ -1016,6 +1047,76 @@ mod tests {
         let req = get("http://blocked.example/ads/tracker.js", &[("accept", "*/*")]);
         let err = proxy.handle_forward(req, false).await.unwrap_err();
         assert!(err.is::<BlockedDropped>(), "a fully blocked host drops the connection: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_websocket_upgrade_is_spliced_through_the_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = origin.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(request.contains("upgrade: websocket"), "the upgrade must reach the origin: {request}");
+            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n")
+                .await
+                .unwrap();
+            let n = s.read(&mut buf).await.unwrap();
+            s.write_all(&buf[..n]).await.unwrap();
+        });
+
+        let (proxy, _state) = test_proxy(
+            &[],
+            Arc::new(HttpClient::new()),
+            FixedResolver::to(&["93.184.216.34:80"]),
+        );
+        let listener = Proxy::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(proxy.accept_loop(listener));
+
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{origin_port}/socket HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\
+                     Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(client.read_u8().await.unwrap());
+        }
+        assert!(head.starts_with(b"HTTP/1.1 101"), "{}", String::from_utf8_lossy(&head));
+
+        client.write_all(b"ping").await.unwrap();
+        let mut echoed = [0u8; 4];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping");
+    }
+
+    #[tokio::test]
+    async fn a_websocket_rule_blocks_the_upgrade_before_it_goes_upstream() {
+        let upstream = CannedUpstream::new(StatusCode::SWITCHING_PROTOCOLS, vec![], b"");
+        let (proxy, _state) = test_proxy(
+            &["||ws.example/socket$websocket"],
+            upstream.clone(),
+            FixedResolver::to(&["93.184.216.34:80"]),
+        );
+
+        let req = get(
+            "http://ws.example/socket",
+            &[("connection", "Upgrade"), ("upgrade", "websocket")],
+        );
+        if let Ok(resp) = proxy.handle_forward(req, false).await {
+            assert_ne!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        }
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
     }
 
     /// The close log is suppressed by finding `BlockedDropped` in the error hyper
