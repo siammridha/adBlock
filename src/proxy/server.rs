@@ -284,6 +284,7 @@ impl Proxy {
         });
         let mut blocked_drop = false;
         if let Err(e) = hyper::server::conn::http1::Builder::new()
+            .preserve_header_case(true)
             .serve_connection(io, service)
             .with_upgrades()
             .await
@@ -449,6 +450,7 @@ impl Proxy {
             async move { proxy.handle_forward(req, true).await.map_err(ProxyError::from) }
         });
         if let Err(e) = hyper::server::conn::http1::Builder::new()
+            .preserve_header_case(true)
             .serve_connection(tls_io, service)
             .with_upgrades()
             .await

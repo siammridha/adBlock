@@ -1110,4 +1110,51 @@ mod tests {
         let text = client.get_text(&format!("http://{raddr}/")).await.unwrap();
         assert_eq!(text, "rules");
     }
+
+    #[tokio::test]
+    async fn header_names_reach_the_upstream_as_the_client_wrote_them() {
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let captured = tokio::spawn(async move {
+            let (mut s, _) = upstream.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await.unwrap();
+            buf.truncate(n);
+            String::from_utf8(buf).unwrap()
+        });
+
+        let (mut client_io, server_io) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(|req: Request<hyper::body::Incoming>| async move {
+                let (parts, body) = req.into_parts();
+                let body = body.collect().await.map_err(|e| e.to_string())?.to_bytes();
+                let req = Request::from_parts(parts, Full::new(body));
+                let (resp, _) = HttpClient::new()
+                    .send(req, "127.0.0.1", port, false)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>(resp)
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .preserve_header_case(true)
+                .serve_connection(TokioIo::new(server_io), service)
+                .await;
+        });
+        client_io
+            .write_all(
+                b"POST /p HTTP/1.1\r\nHost: h\r\nsec-ch-ua: x\r\nUser-Agent: u\r\nContent-Length: 2\r\nX-Mixed-CASE: 1\r\n\r\nhi",
+            )
+            .await
+            .unwrap();
+
+        let raw = captured.await.unwrap();
+        let names: Vec<&str> = raw
+            .lines()
+            .skip(1)
+            .take_while(|l| !l.is_empty())
+            .map(|l| l.split(':').next().unwrap())
+            .collect();
+        assert_eq!(names, ["Host", "sec-ch-ua", "User-Agent", "Content-Length", "X-Mixed-CASE"]);
+    }
 }
