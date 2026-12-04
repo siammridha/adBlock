@@ -1,53 +1,70 @@
-// For format details, see https://aka.ms/devcontainer.json. For config options, see the
-// README at: https://github.com/devcontainers/templates/tree/main/src/rust
+// For format details, see https://aka.ms/devcontainer.json.
 {
-	"name": "Rust",
-	// Dedicated image: rust + node + Claude Code + rust-analyzer + the
-	// rust-analyzer-lsp plugin are baked in by the Dockerfile.
+	"name": "adblock",
 	"build": {
 		"dockerfile": "Dockerfile"
 	},
 	"workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
 	"remoteUser": "vscode",
-	// Volumes survive rebuilds: cargo cache, and all Claude state (login,
-	// sessions, history, plugins — the Dockerfile sets CLAUDE_CONFIG_DIR so
-	// everything, including what would otherwise be ~/.claude.json, lives in
-	// /home/vscode/.claude).
+	// Delete the container (and everything written to its filesystem) when it
+	// stops. Only the "mounts" below persist; VS Code creates a fresh container
+	// from the existing image on next open.
+	"runArgs": ["--rm"],
+	// `|| true`: the folder may not be a git repo yet; runs again on every open.
+	// The cert step trusts the Mac's roots (mounted below) for outbound TLS from
+	// the proxy, cargo and curl; rustls reads /etc/ssl/certs.
+	"postCreateCommand": "(git config core.hooksPath hooks 2>/dev/null || true) && sudo cp /usr/local/share/mac-roots.pem /usr/local/share/ca-certificates/mac-roots.crt && sudo update-ca-certificates",
+	"remoteEnv": {
+		"GH_TOKEN": "${localEnv:GH_TOKEN}",
+		// Claude Code login, shared by every project: a long-lived token from
+		// `claude setup-token`, exported in the Mac's shell profile. (Sharing
+		// .credentials.json through a symlinked volume doesn't work: Claude
+		// Code replaces the symlink with a regular file when it saves.)
+		"CLAUDE_CODE_OAUTH_TOKEN": "${localEnv:CLAUDE_CODE_OAUTH_TOKEN}"
+	},
+	"containerEnv": {
+		// The workspace is bind-mounted through virtiofs (Docker Desktop's Mac
+		// file sharing), which intermittently fails heavily parallel cargo
+		// builds with "Bad address (os error 14)". Building inside the
+		// container's own filesystem avoids that, and the build output is
+		// deleted along with the container.
+		"CARGO_TARGET_DIR": "/home/vscode/cargo-target",
+		// Full debug info is most of a debug target/'s size; line tables keep
+		// file:line in backtraces at a fraction of it.
+		"CARGO_PROFILE_DEV_DEBUG": "line-tables-only"
+	},
 	"mounts": [
+		// Downloaded crates, shared by every project on this machine.
 		{
-			"source": "devcontainer-cargo-cache",
-			"target": "/usr/local/cargo",
+			"source": "devcontainer-cargo-registry",
+			"target": "/usr/local/cargo/registry",
 			"type": "volume"
 		},
+		{
+			"source": "devcontainer-cargo-git",
+			"target": "/usr/local/cargo/git",
+			"type": "volume"
+		},
+		// This project's Claude sessions, history and settings.
 		{
 			"source": "${localWorkspaceFolderBasename}-devcontainer-claude-config",
 			"target": "/home/vscode/.claude",
 			"type": "volume"
 		},
-		// Bind the host git config so name/email survive rebuilds. SSH keys are
-		// not mounted: VS Code forwards the host SSH agent into the container
-		// automatically, so the key never leaves the host.
+		// Host git config, so name/email are set. SSH keys are not mounted: VS
+		// Code forwards the host SSH agent into the container automatically.
 		{
 			"source": "${localEnv:HOME}/.gitconfig",
 			"target": "/home/vscode/.gitconfig",
 			"type": "bind"
 		},
-		// The Mac's root certificates, read-only. macOS keeps its system roots
-		// as a PEM bundle at /etc/ssl/cert.pem (/etc is a symlink to /private/etc,
-		// and only /private is shared with Docker Desktop by default, so the
-		// source uses the real path). The keychain files themselves are a binary
-		// format nothing in the container can read. postCreateCommand folds this
-		// into the container's trust store, which is what the proxy's upstream
-		// TLS verification reads. On a Linux host use /etc/ssl/cert.pem.
-		// Not included: CAs you added to the login/System keychain — export
-		// those with `security find-certificate -a -p` if you need them.
+		// The Mac's system root certificates as a PEM bundle. /etc is a symlink
+		// to /private/etc, and only /private is shared with Docker Desktop by
+		// default. CAs added to the login/System keychain are not included;
+		// export those with `security find-certificate -a -p` if needed.
 		"source=/private/etc/ssl/cert.pem,target=/usr/local/share/mac-roots.pem,type=bind,readonly"
 	],
 
-	// Trust the Mac's roots for anything in here that makes an outbound TLS
-	// connection — the proxy's upstream requests, cargo, curl. rustls reads the
-	// Debian store (/etc/ssl/certs), so the mounted bundle has to land there.
-	"postCreateCommand": "sudo cp /usr/local/share/mac-roots.pem /usr/local/share/ca-certificates/mac-roots.crt && sudo update-ca-certificates",
 	"customizations": {
 		"vscode": {
 			"extensions": [
