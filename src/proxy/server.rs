@@ -9,15 +9,15 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use http_body_util::{combinators::BoxBody, BodyExt, Full};
-use hyper::body::Incoming;
+use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response};
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
-use crate::adblock::api::AdBlocker;
+use crate::adblock::api::{AdBlocker, Hangup, Waiting};
 use crate::proxy::error::{Error, Result};
 use crate::proxy::exclusions::ExclusionStore;
 use crate::stats::api::Metric;
@@ -621,7 +621,7 @@ impl Proxy {
     ) -> Response<ResBody> {
         let server = hyper::upgrade::on(&mut upstream);
         let (mut parts, _) = upstream.into_parts();
-        self.inner.adblock.filter_response(url, decision, &mut parts, None);
+        self.inner.adblock.filter_response(url, decision, &mut parts, None, &Hangup::default());
         tokio::spawn(async move {
             let opened = std::time::Instant::now();
             if let (Ok(client), Ok(server)) = (client.await, server.await) {
@@ -649,14 +649,23 @@ impl Proxy {
 
         if !buffer {
             // Header-only work — a `$csp` rule — still belongs to Adblock.
-            adblock.filter_response(url, decision, &mut parts, None);
+            adblock.filter_response(url, decision, &mut parts, None, &Hangup::default());
             let captured = capture::stream_response(exchange, body, resp_enc);
             return Ok(Response::from_parts(parts, captured.boxed()));
         }
 
         let collected = body.collect().await?.to_bytes();
         exchange.capture_response_body(&collected, collected.len(), &resp_enc);
-        let edit = adblock.filter_response(url, decision, &mut parts, Some(&collected));
+        // Held until the reply is built. If the client drops this request, the
+        // future is dropped with it and the hang-up stops Adblock's work.
+        let waiting = Waiting::new();
+        let hangup = waiting.hangup();
+        let (adblock, work_url, decision) = (adblock.clone(), url.to_string(), decision.clone());
+        let (edit, parts, collected) = tokio::task::spawn_blocking(move || {
+            let edit = adblock.filter_response(&work_url, &decision, &mut parts, Some(&collected), &hangup);
+            (edit, parts, collected)
+        })
+        .await?;
         if !edit.scriptlets.is_empty() {
             let names = edit.scriptlets.join(", ");
             tracing::info!(%url, scriptlets = %names, "scriptlets injected");
@@ -668,12 +677,23 @@ impl Proxy {
             exchange.attach(CaptureSlot::Injected, Box::new(move || names));
         }
         let out = edit.body.map_or(collected, Bytes::from);
-        Ok(Response::from_parts(parts, full_body(out)))
+        Ok(Response::from_parts(parts, chunked_body(out)))
     }
 }
 
 fn empty_body() -> ResBody {
     Full::new(Bytes::new()).map_err(|e| match e {}).boxed()
+}
+
+/// A body already held in memory, sent on in pieces so the client gets a
+/// streamed reply rather than one block.
+fn chunked_body(bytes: Bytes) -> ResBody {
+    const CHUNK: usize = 16 * 1024;
+    let len = bytes.len();
+    let frames = (0..len)
+        .step_by(CHUNK)
+        .map(move |at| Ok::<_, BodyError>(Frame::data(bytes.slice(at..(at + CHUNK).min(len)))));
+    StreamBody::new(futures_util::stream::iter(frames)).boxed()
 }
 
 fn full_body(bytes: Bytes) -> ResBody {
@@ -1271,6 +1291,35 @@ mod tests {
             html.contains(".ad-banner{display:none !important}"),
             "a plain rule still goes out as CSS: {html}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_edited_page_is_sent_back_in_chunks() {
+        let page: &'static [u8] = Box::leak(
+            [b"<html><head></head><body>".as_slice(), &[b'x'; 40_000], b"</body></html>"]
+                .concat()
+                .into_boxed_slice(),
+        );
+        let upstream = CannedUpstream::new(StatusCode::OK, vec![("content-type", "text/html")], page);
+        let (proxy, _state) = test_proxy(
+            &["example.com##.ad-banner"],
+            upstream,
+            FixedResolver::to(&["93.184.216.34:80"]),
+        );
+
+        let req = get("http://example.com/", &[("accept", "text/html")]);
+        let mut body = proxy.handle_forward(req, false).await.unwrap().into_body();
+        let (mut chunks, mut all) = (0, Vec::new());
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                chunks += 1;
+                all.extend_from_slice(&data);
+            }
+        }
+        assert!(chunks > 1, "one block, not a stream: {chunks} chunk");
+        let html = String::from_utf8(all).unwrap();
+        assert!(html.contains(".ad-banner{display:none !important}"), "still edited");
+        assert!(html.ends_with("</body></html>"));
     }
 
     #[tokio::test]

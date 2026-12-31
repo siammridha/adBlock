@@ -36,7 +36,8 @@ An intercepting HTTP/HTTPS proxy in Rust that blocks ads and trackers:
   stripping. The proxy resolves through it, so DNS-level blocking and rewrites
   apply to proxied traffic too.
 - **Streams** everything it doesn't need to touch; only HTML is buffered (and
-  only when there are cosmetic rules to apply).
+  only when there are cosmetic rules to apply). A buffered page is read whole,
+  edited, then sent back to the browser in 16 KiB chunks.
 - **Admin web dashboard** (separate port) with rolling 24 h stats (per-card
   sparklines, top queried / top blocked domains), searchable request and query
   logs kept on disk, an event log, a rule tester, runtime blocklist editing,
@@ -170,6 +171,11 @@ GPU acceleration.
 Rust links statically on Alpine by default, and a static program can't load that
 library. Both images set `RUSTFLAGS="-C target-feature=-crt-static"` for this; set
 it too if you build on Alpine yourself.
+
+The server-side blur stops when the browser drops the request (a refresh, a
+closed tab or browser): the image download, the wait for the model, a model run
+already in progress, and the blur all end, and a cancelled picture is not
+counted as processed.
 
 ```bash
 docker run -d --name adblock \

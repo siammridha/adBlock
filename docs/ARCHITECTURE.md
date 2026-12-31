@@ -133,6 +133,13 @@ and does not apply them. It passes bytes in and forwards the bytes that come out
 Adblock also answers whether it needs a response body at all, so the caller knows
 whether to buffer it or stream it.
 
+The caller also tells Adblock whether it is still waiting. It holds a `Waiting` for as
+long as it wants the answer and passes Adblock the matching `Hangup`; dropping the
+`Waiting` is the hang-up. Adblock stops what it is doing for that caller — it skips the
+model when the caller has left, ends a model run already in progress, and does not
+finish the blur. The caller only owns the guard; what to stop, and when, is Adblock's
+call.
+
 Because the callers never apply anything, every switch that turns a rewrite on or off
 lives here: `$redirect`, `$removeparam`, `$csp`, cosmetic filtering, scriptlet
 injection, the live-DOM runtime. Adblock decides whether to make a change; the caller

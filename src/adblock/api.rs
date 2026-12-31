@@ -8,6 +8,7 @@
 pub use super::commands::{BlocklistCommand, DnsRuleTest, RuleTest};
 pub use super::error::{Error, Result};
 pub use super::fetch::HttpClient;
+pub use super::hangup::{Hangup, Waiting};
 pub use super::maintenance::{
     event_list_change, event_scriptlets, spawn_blocklist_updater, BlocklistFetcher, Downloader,
     AdblockEventLog, RefreshError,

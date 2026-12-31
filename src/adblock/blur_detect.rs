@@ -7,9 +7,11 @@
 use image::{DynamicImage, GenericImageView};
 use ort::ep::coreml::ComputeUnits;
 use ort::ep::{CoreML, ExecutionProviderDispatch, OpenVINO};
-use ort::session::Session;
+use ort::session::{RunOptions, Session};
 use ort::value::Tensor;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use super::hangup::Hangup;
 
 const MODEL_SIZE: u32 = 640;
 const CLASSES: [&str; 4] = ["woman", "man", "girl", "person"];
@@ -106,10 +108,13 @@ impl BlurModel {
     }
 
     /// Everybody the detector found in this picture, above `score_threshold`.
+    /// A hang-up before the model gets its turn skips the run, and one during
+    /// it ends the run early; either way the answer is an error.
     pub(crate) fn detect(
         &self,
         image_bytes: &[u8],
         score_threshold: f32,
+        hangup: &Hangup,
     ) -> Result<Vec<Detection>, String> {
         let img = image::load_from_memory(image_bytes).map_err(|e| e.to_string())?;
         let (w, h) = img.dimensions();
@@ -117,7 +122,14 @@ impl BlurModel {
         let tensor = Tensor::from_array(([1usize, MODEL_SIZE as usize, MODEL_SIZE as usize, 3usize], input))
             .map_err(|e| e.to_string())?;
         let mut session = self.session.lock().map_err(|_| "model session mutex poisoned".to_string())?;
-        let outputs = session.run(ort::inputs![tensor]).map_err(|e| e.to_string())?;
+        if hangup.gone() {
+            return Err("client gone".to_string());
+        }
+        let run = Arc::new(RunOptions::new().map_err(|e| e.to_string())?);
+        hangup.attach(&run);
+        let ran = session.run_with_options(ort::inputs![tensor], &*run);
+        hangup.detach();
+        let outputs = ran.map_err(|e| e.to_string())?;
         let (_, data) = outputs[0].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
         let mut found = decode(data, score_threshold);
         // Boxes come back in the model's 640x640 letterbox space; undo that scale
@@ -256,9 +268,23 @@ fn encode_jpeg(img: &image::RgbImage) -> Result<Vec<u8>, String> {
 }
 
 /// Blur mode "whole blur": the entire picture, softened.
-pub(crate) fn blur_whole(image_bytes: &[u8], radius: u32, gray: bool) -> Result<Vec<u8>, String> {
+pub(crate) fn blur_whole(
+    image_bytes: &[u8],
+    radius: u32,
+    gray: bool,
+    hangup: &Hangup,
+) -> Result<Vec<u8>, String> {
     let img = image::load_from_memory(image_bytes).map_err(|e| e.to_string())?;
-    encode_jpeg(&soften(&img, radius, gray))
+    let soft = soften(&img, radius, gray);
+    check_line(hangup)?;
+    encode_jpeg(&soft)
+}
+
+fn check_line(hangup: &Hangup) -> Result<(), String> {
+    match hangup.gone() {
+        true => Err("client gone".to_string()),
+        false => Ok(()),
+    }
 }
 
 /// Blur mode "specific blur": soften the whole picture into a scratch copy,
@@ -272,10 +298,12 @@ pub(crate) fn blur_regions(
     radius: u32,
     gray: bool,
     boxes: &[(f32, f32, f32, f32)],
+    hangup: &Hangup,
 ) -> Result<Vec<u8>, String> {
     let img = image::load_from_memory(image_bytes).map_err(|e| e.to_string())?;
     let (w, h) = img.dimensions();
     let soft = soften(&img, radius, gray);
+    check_line(hangup)?;
     let mut out = img.to_rgb8();
     for &(top, left, bottom, right) in boxes {
         let x0 = left.max(0.0).round() as u32;
@@ -288,6 +316,7 @@ pub(crate) fn blur_regions(
             }
         }
     }
+    check_line(hangup)?;
     encode_jpeg(&out)
 }
 
@@ -348,7 +377,7 @@ mod tests {
         eprintln!("blur model provider: {}", model.provider());
 
         let person = std::fs::read(dir.join("test-person.jpg")).expect("test-person.jpg fixture");
-        let found = model.detect(&person, 0.05).expect("detects on a real photo");
+        let found = model.detect(&person, 0.05, &Hangup::default()).expect("detects on a real photo");
         assert!(
             !wanted_boxes(&found, true, true).is_empty(),
             "expected at least one person, got {:?}",
@@ -356,7 +385,7 @@ mod tests {
         );
 
         let empty = std::fs::read(dir.join("test-empty.jpg")).expect("test-empty.jpg fixture");
-        let found = model.detect(&empty, 0.05).expect("detects on a blank picture");
+        let found = model.detect(&empty, 0.05, &Hangup::default()).expect("detects on a blank picture");
         assert!(
             wanted_boxes(&found, true, true).is_empty(),
             "expected nobody in a blank picture, got {:?}",

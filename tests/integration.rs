@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use adBlock::adblock::api::{AdBlocker, AdblockConfig, ListCuration, MemoryListStore};
+use adBlock::adblock::api::{AdBlocker, AdblockConfig, Hangup, ListCuration, MemoryListStore};
 use adBlock::proxy::api::{ExclusionStore, ServerConfig};
 
 fn blocker(rules: &[&str]) -> Arc<AdBlocker> {
@@ -66,7 +66,7 @@ fn cosmetic_rule_is_spliced_into_the_page() {
         let decision = b.check(url, url, "document");
         assert!(decision.wants_body, "a page is a page Adblock wants to read");
         let mut parts = hyper::Response::builder().status(200).body(()).unwrap().into_parts().0;
-        let edit = b.filter_response(url, &decision, &mut parts, Some(page));
+        let edit = b.filter_response(url, &decision, &mut parts, Some(page), &Hangup::default());
         String::from_utf8(edit.body.unwrap_or_else(|| page.to_vec())).unwrap()
     };
 

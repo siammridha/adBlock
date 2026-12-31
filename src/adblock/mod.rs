@@ -12,6 +12,7 @@ use adblock::resources::Resource;
 use adblock::Engine;
 
 use error::Result;
+use hangup::Hangup;
 
 pub mod api;
 mod blur_detect;
@@ -21,6 +22,7 @@ pub mod config;
 mod curation;
 pub mod error;
 pub mod fetch;
+mod hangup;
 pub mod maintenance;
 mod rewrite;
 mod routes;
@@ -153,6 +155,7 @@ impl ListEntry {
     }
 }
 
+#[derive(Clone)]
 pub struct BlockDecision {
     pub blocked: bool,
     /// The rules take the whole host, not just this one resource on it. The
@@ -238,11 +241,13 @@ fn tagged(body: Option<Vec<u8>>, outcome: &str, counts: &[String]) -> ResponseEd
 /// A stand-in body for a blocked request: a neutered copy of the real resource
 /// (an analytics script that does nothing, an empty image) so the page's own
 /// code keeps running instead of tripping over a missing file.
+#[derive(Clone)]
 pub struct Redirect {
     pub mime: String,
     pub body: Vec<u8>,
 }
 
+#[derive(Clone)]
 pub struct BlockAttribution {
     pub rule: Option<String>,
     pub list: Option<String>,
@@ -647,11 +652,12 @@ impl AdBlocker {
         decision: &BlockDecision,
         parts: &mut hyper::http::response::Parts,
         body: Option<&[u8]>,
+        hangup: &Hangup,
     ) -> ResponseEdit {
         let edit = body
             .and_then(|b| {
                 if rewrite::response_is_image(&parts.headers) {
-                    self.edit_image(parts, b)
+                    self.edit_image(parts, b, hangup)
                 } else if decision.renders_a_page {
                     self.edit_page(url, parts, b)
                 } else {
@@ -777,7 +783,12 @@ impl AdBlocker {
     /// for the caller's log to say yet. Once detection runs, always `Some`,
     /// tagged with what it found, so a picture nobody was in can be told apart
     /// from one detection failed on.
-    fn edit_image(&self, parts: &mut hyper::http::response::Parts, body: &[u8]) -> Option<ResponseEdit> {
+    fn edit_image(
+        &self,
+        parts: &mut hyper::http::response::Parts,
+        body: &[u8],
+        hangup: &Hangup,
+    ) -> Option<ResponseEdit> {
         let on = self.decisions.settings();
         if !on.blurring_server() {
             return None;
@@ -785,12 +796,20 @@ impl AdBlocker {
         if body.len() > rewrite::MAX_IMAGE_BYTES {
             return None;
         }
+        if hangup.gone() {
+            return None;
+        }
         let model = self.blur_model()?;
+        let threshold = blur_detect::score_threshold(on.blur_strictness);
+        let found = model.detect(body, threshold, hangup);
+        // The caller left, so nothing below would be read.
+        if hangup.gone() {
+            return None;
+        }
         if let Some(stats) = self.stats.get() {
             stats.count(crate::stats::api::Metric::ImagesProcessed, "");
         }
-        let threshold = blur_detect::score_threshold(on.blur_strictness);
-        let found = match model.detect(body, threshold) {
+        let found = match found {
             Ok(f) => f,
             Err(e) => {
                 tracing::warn!(error = %e, "server blur: detection failed, forwarding original");
@@ -804,12 +823,13 @@ impl AdBlocker {
             return Some(tagged(None, "clear", &counts));
         }
         let result = if on.blur_regions {
-            blur_detect::blur_regions(body, on.blur_amount as u32, on.blur_gray, &boxes)
+            blur_detect::blur_regions(body, on.blur_amount as u32, on.blur_gray, &boxes, hangup)
         } else {
-            blur_detect::blur_whole(body, on.blur_amount as u32, on.blur_gray)
+            blur_detect::blur_whole(body, on.blur_amount as u32, on.blur_gray, hangup)
         };
         let blurred = match result {
             Ok(b) => b,
+            Err(_) if hangup.gone() => return None,
             Err(e) => {
                 tracing::warn!(error = %e, "server blur: blurring failed, forwarding original");
                 return Some(tagged(None, "failed", &counts));
@@ -1901,13 +1921,13 @@ mod tests {
 
             let mut html = parts("text/html");
             let d = b.check("https://news.test/", "https://news.test/", "document");
-            let edit = b.filter_response("https://news.test/", &d, &mut html, Some(page));
+            let edit = b.filter_response("https://news.test/", &d, &mut html, Some(page), &Hangup::default());
             let out = String::from_utf8(edit.body.unwrap_or_else(|| page.to_vec())).unwrap();
             assert_eq!(out.contains("abx-blur"), want, "blur={want}, page: {out}");
 
             let mut img = parts("image/png");
             let d = b.check("https://news.test/p.png", "https://news.test/", "image");
-            b.filter_response("https://news.test/p.png", &d, &mut img, None);
+            b.filter_response("https://news.test/p.png", &d, &mut img, None, &Hangup::default());
             assert_eq!(
                 img.headers.contains_key("access-control-allow-origin"),
                 want,
@@ -1936,7 +1956,7 @@ mod tests {
                 .into_parts()
                 .0;
             let d = b.check("https://news.test/", "https://news.test/", "document");
-            let edit = b.filter_response("https://news.test/", &d, &mut html, Some(page));
+            let edit = b.filter_response("https://news.test/", &d, &mut html, Some(page), &Hangup::default());
             assert_eq!(edit.injected.iter().map(String::as_str).collect::<Vec<_>>(), want, "settings: {setting}");
         }
     }
@@ -1991,14 +2011,14 @@ mod tests {
         let person = fixture("test-person.jpg");
         let d = b.check("https://news.test/p.jpg", "https://news.test/", "image");
         let mut p = parts();
-        let edit = b.filter_response("https://news.test/p.jpg", &d, &mut p, Some(&person));
+        let edit = b.filter_response("https://news.test/p.jpg", &d, &mut p, Some(&person), &Hangup::default());
         assert_eq!(edit.injected[0], "processed", "person picture: {:?}", edit.injected);
         assert!(edit.body.is_some(), "a processed picture comes back blurred");
 
         let empty = fixture("test-empty.jpg");
         let d = b.check("https://news.test/e.jpg", "https://news.test/", "image");
         let mut p = parts();
-        let edit = b.filter_response("https://news.test/e.jpg", &d, &mut p, Some(&empty));
+        let edit = b.filter_response("https://news.test/e.jpg", &d, &mut p, Some(&empty), &Hangup::default());
         assert_eq!(edit.injected[0], "clear", "empty picture: {:?}", edit.injected);
         assert!(edit.body.is_none(), "a clear picture is forwarded untouched");
         assert_eq!(
@@ -2007,6 +2027,14 @@ mod tests {
             "empty picture: {:?}",
             edit.injected
         );
+
+        let waiting = hangup::Waiting::new();
+        let gone = waiting.hangup();
+        drop(waiting);
+        let d = b.check("https://news.test/p.jpg", "https://news.test/", "image");
+        let mut p = parts();
+        let edit = b.filter_response("https://news.test/p.jpg", &d, &mut p, Some(&person), &gone);
+        assert!(edit.body.is_none() && edit.injected.is_empty(), "a hung-up caller gets no work done: {:?}", edit.injected);
 
         std::fs::remove_dir_all(&data_dir).ok();
     }
@@ -2039,7 +2067,7 @@ mod tests {
             .into_parts()
             .0;
         let page = b"<html><body><script>buildForm()</script></body></html>";
-        let edit = b.filter_response(url, &d, &mut html, Some(page));
+        let edit = b.filter_response(url, &d, &mut html, Some(page), &Hangup::default());
         assert!(
             edit.body.is_none(),
             "a non-page fetch's HTML must pass through untouched, not get the page-editing treatment"
