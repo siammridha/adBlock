@@ -960,6 +960,25 @@
         <span class="hint" id="blur-status"></span>
       </div>
     </div>
+
+    <div class="panel">
+      <h2>Server blur skip list <span class="hint" id="bs-count"></span></h2>
+      <div class="log">
+        <table>
+          <thead><tr><th style="width:34px">On</th><th>Picture address</th><th style="width:70px"></th></tr></thead>
+          <tbody id="blur-skips"></tbody>
+        </table>
+      </div>
+      <div class="actions">
+        <input type="text" id="bs-url" aria-label="Picture address to skip" placeholder="khms*.google.com or example.com/maps" style="flex:1;min-width:180px">
+        <button id="bs-add">Add address</button>
+      </div>
+      <p class="hint">Pictures from these addresses go straight through: the server side blur never
+        looks at them. A site covers its subdomains. Add the start of a path to cover only part of
+        a site. <code>*</code> stands for any text. The in browser blur does not use this list.
+        Saved as you change it.</p>
+      <p class="hint" id="bs-status" role="status"></p>
+    </div>
   </section>
 
   <section class="tabpane" id="pane-setup">
@@ -1713,6 +1732,7 @@ function showTab(pane){
   // The proxy egress DNS/ECH policy toggles and the page-filtering toggles.
   if(pane === "pane-proxycfg"){ refreshProxyCfg(); refreshAdblockEnabled(); }
   if(pane === "pane-adblockcfg" || pane === "pane-blur"){ refreshAdblockCfg(); }
+  if(pane === "pane-blur") refreshBlurSkips();
   // The rule-type tester's own on/off switch.
   if(pane === "pane-setup") refreshTester();
   // The managed CA list.
@@ -1869,6 +1889,43 @@ $("ex-add").addEventListener("click", ()=>{
   if(domain) postExclusion({domain}, "adding " + domain + "…");
 });
 $("ex-domain").addEventListener("keydown", e=>{ if(e.key==="Enter") $("ex-add").click(); });
+
+// ---- pictures the server side blur skips ----------------------------------
+async function refreshBlurSkips(){
+  try {
+    const r = await fetch("/api/adblock/blur-skip"); const d = await r.json();
+    $("blur-skips").innerHTML = d.urls.map(x=>{
+      const n = esc(x.url);
+      return `<tr><td><input type="checkbox" class="bs-on" data-url="${n}" aria-label="Skip ${n}"${x.enabled?" checked":""}></td>`+
+        `<td>${n}</td>`+
+        `<td><button class="ghost mini bs-del" data-url="${n}">del</button></td></tr>`;
+    }).join("") || `<tr><td colspan="3" class="hint">no addresses</td></tr>`;
+    $("bs-count").textContent = `(${d.urls.length})`;
+    for(const b of document.querySelectorAll(".bs-del"))
+      b.addEventListener("click", ()=>postBlurSkip({url:b.dataset.url, delete:true}));
+    for(const c of document.querySelectorAll(".bs-on"))
+      c.addEventListener("change", ()=>postBlurSkip({url:c.dataset.url, enabled:c.checked}));
+  } catch(e){}
+}
+
+async function postBlurSkip(body){
+  $("bs-add").disabled = true;
+  try {
+    const r = await fetch("/api/adblock/blur-skip",{method:"POST",
+      headers:{"content-type":"application/json"}, body:JSON.stringify(body)});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.error || r.status);
+    say($("bs-status"), "saved ✓");
+    if(!("delete" in body || "enabled" in body)) $("bs-url").value = "";
+  } catch(e){ say($("bs-status"), "failed: " + e.message); }
+  refreshBlurSkips();
+  $("bs-add").disabled = false;
+}
+$("bs-add").addEventListener("click", ()=>{
+  const url = $("bs-url").value.trim();
+  if(url) postBlurSkip({url});
+});
+$("bs-url").addEventListener("keydown", e=>{ if(e.key==="Enter") $("bs-add").click(); });
 
 // ---- excluded from statistics --------------------------------------------
 async function refreshStatsExclusions(){

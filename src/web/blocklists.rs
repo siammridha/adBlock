@@ -115,6 +115,18 @@ pub(super) fn adblock_settings_json(adblock: &AdBlocker) -> Value {
     serde_json::to_value(adblock.decisions()).unwrap_or_default()
 }
 
+pub(super) fn blur_skips_json(adblock: &AdBlocker) -> Value {
+    json!({ "urls": adblock.blur_skips() })
+}
+
+pub(super) fn edit_blur_skips(state: &SharedState, adblock: &AdBlocker, body: &[u8]) -> AdminResponse {
+    if let Err(resp) = command(adblock.edit_blur_skips(body)) {
+        return resp;
+    }
+    state.log_event(EventKind::Info, "blur skip list changed");
+    json_ok(blur_skips_json(adblock))
+}
+
 /// Hand the raw update to Adblock; it validates its own keys and answers with
 /// the new settings or why it said no.
 pub(super) fn edit_adblock_config(

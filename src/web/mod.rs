@@ -37,8 +37,8 @@ mod sse;
 mod stats;
 
 use self::blocklists::{
-    adblock_settings_json, blocklist_text_json, blocklists_json, check_rule, edit_adblock_config,
-    scriptlet_source_json, scriptlets_json,
+    adblock_settings_json, blocklist_text_json, blocklists_json, blur_skips_json, check_rule,
+    edit_adblock_config, edit_blur_skips, scriptlet_source_json, scriptlets_json,
 };
 use self::dns::{
     check_dns_rule, dns_json, edit_dns_config, edit_dns_upstreams, edit_rewrites, probe_ech,
@@ -186,6 +186,7 @@ impl Admin {
                 json_ok(scriptlet_source_json(&self.curation, &query))
             }
             (&Method::GET, "/api/adblock") => json_ok(adblock_settings_json(&self.adblock)),
+            (&Method::GET, "/api/adblock/blur-skip") => json_ok(blur_skips_json(&self.adblock)),
             (&Method::GET, "/api/blocklists") => json_ok(blocklists_json(&self.curation)),
             (&Method::GET, "/api/blocklist") => {
                 json_ok(blocklist_text_json(&self.curation, &query))
@@ -246,6 +247,7 @@ impl Admin {
             "/api/blocklists" => self.add_blocklist(body).await,
             "/api/exclusions" => edit_exclusions(&self.state, &self.exclusions, body),
             "/api/adblock/config" => edit_adblock_config(&self.state, &self.adblock, body),
+            "/api/adblock/blur-skip" => edit_blur_skips(&self.state, &self.adblock, body),
             "/api/tester/config" => self.set_tester_enabled(body),
             "/api/check" => check_rule(&self.adblock, body),
             "/api/dns/flush" => {
@@ -546,6 +548,18 @@ mod tests {
         let resp = admin.route(post("/api/adblock/config", "[]")).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(body_json(resp).await["error"], "expected a JSON object");
+    }
+
+    #[tokio::test]
+    async fn the_blur_skip_list_is_served_and_a_bad_entry_is_refused() {
+        let admin = admin(&[], Arc::new(CannedDownloader("")));
+
+        let v = body_json(admin.route(get("/api/adblock/blur-skip")).await).await;
+        assert_eq!(v["urls"], json!([]));
+
+        let resp = admin.route(post("/api/adblock/blur-skip", r#"{"url":"/no/site"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(resp).await["error"], "'/no/site' is not a site or picture address");
     }
 
     #[tokio::test]

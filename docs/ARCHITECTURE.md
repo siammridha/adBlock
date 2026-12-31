@@ -146,7 +146,7 @@ injection, the live-DOM runtime. Adblock decides whether to make a change; the c
 never decides whether to ask for one.
 
 **Exposes to the Web App:** APIs for custom filter management, the rule tester,
-blocklist management, and its own settings.
+blocklist management, the server-side blur's skip list, and its own settings.
 
 **Calls:** the Stats API, to submit whatever data it needs to report.
 
