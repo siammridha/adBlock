@@ -63,15 +63,7 @@
 		// default. CAs added to the login/System keychain are not included;
 		// export those with `security find-certificate -a -p` if needed.
 		"source=/private/etc/ssl/cert.pem,target=/usr/local/share/mac-roots.pem,type=bind,readonly"
-	],
-
-	"customizations": {
-		"vscode": {
-			"extensions": [
-				"spencerwmiles.vscode-task-buttons"
-			]
-		}
-	}
+	]
 
 	// DNS needs UDP, which VS Code's forwardPorts can't do (TCP only), so
 	// publish port 53 straight through docker -p, bound to the Mac's loopback.
