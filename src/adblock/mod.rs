@@ -72,18 +72,17 @@ struct EngineCore {
     engine: RwLock<Arc<Engine>>,
     lists: Mutex<Vec<ListEntry>>,
     scriptlets: Scriptlets,
-    /// Where the compiled engine is cached, as the list store reports it.
-    engine_cache: Option<std::path::PathBuf>,
+    engine_cache: Option<Arc<EngineCache>>,
 }
 
 impl EngineCore {
     fn rebuild(&self, lists: &[ListEntry]) {
         let resources = self.scriptlets.resources();
-        let (engine, unsaved) = build_engine(lists, &resources, self.engine_cache.as_deref());
+        let (engine, unsaved) = build_engine(lists, &resources, self.engine_cache.as_ref().map(|c| c.path.as_path()));
         let engine = Arc::new(engine);
         *self.engine.write().expect("engine lock") = engine.clone();
-        if let (Some(path), Some(key)) = (self.engine_cache.clone(), unsaved) {
-            cache_engine_in_background(path, key, engine);
+        if let Some(cache) = &self.engine_cache {
+            cache.save_in_background(unsaved, engine);
         }
     }
 
@@ -317,13 +316,13 @@ pub fn with_store(
         text,
     });
 
-    let engine_cache = store.engine_cache();
+    let engine_cache = store.engine_cache().map(EngineCache::new);
     let started = std::time::Instant::now();
-    let (engine, unsaved) = build_engine(&lists, &scriptlets.resources(), engine_cache.as_deref());
+    let (engine, unsaved) = build_engine(&lists, &scriptlets.resources(), engine_cache.as_ref().map(|c| c.path.as_path()));
     tracing::info!(ms = started.elapsed().as_millis(), "engine ready");
     let engine = Arc::new(engine);
-    if let (Some(path), Some(key)) = (engine_cache.clone(), unsaved) {
-        cache_engine_in_background(path, key, engine.clone());
+    if let Some(cache) = &engine_cache {
+        cache.save_in_background(unsaved, engine.clone());
     }
     let core = Arc::new(EngineCore {
         enabled: cfg.enabled,
@@ -1162,13 +1161,61 @@ fn load_cached_engine(path: &Path, key: u64) -> Option<Engine> {
 /// a list is added, removed, or switched over from the admin UI — so the write
 /// runs on its own thread and nobody waits for it. The engine is already in use
 /// by then; the cache only matters to the next start.
-fn cache_engine_in_background(path: std::path::PathBuf, key: u64, engine: Arc<Engine>) {
-    std::thread::spawn(move || save_cached_engine(&path, key, &engine));
+///
+/// One write runs at a time and only the newest engine waits its turn: each
+/// engine is hundreds of megabytes, and a start that updates several lists
+/// rebuilds it several times over.
+struct EngineCache {
+    /// Where the compiled engine is cached, as the list store reports it.
+    path: std::path::PathBuf,
+    waiting: Mutex<Option<(u64, Arc<Engine>)>>,
+    writing: Mutex<()>,
+}
+
+impl EngineCache {
+    fn new(path: std::path::PathBuf) -> Arc<Self> {
+        remove_unfinished_writes(&path);
+        Arc::new(Self { path, waiting: Mutex::new(None), writing: Mutex::new(()) })
+    }
+
+    /// `unsaved` is `build_engine`'s answer: `None` when the engine came from
+    /// the cache, which also drops an older engine still waiting to replace it.
+    fn save_in_background(self: &Arc<Self>, unsaved: Option<u64>, engine: Arc<Engine>) {
+        *self.waiting.lock().expect("engine cache lock") = unsaved.map(|key| (key, engine));
+        if unsaved.is_none() {
+            return;
+        }
+        let cache = self.clone();
+        std::thread::spawn(move || {
+            let _turn = cache.writing.lock().expect("engine cache write lock");
+            let newest = cache.waiting.lock().expect("engine cache lock").take();
+            if let Some((key, engine)) = newest {
+                save_cached_engine(&cache.path, key, engine);
+            }
+        });
+    }
+}
+
+/// A process killed mid-write leaves its `engine.<key>.tmp` behind, and the next
+/// write has another key, so nothing would ever replace it.
+fn remove_unfinished_writes(path: &Path) {
+    let Some(entries) = path.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("engine.") && name.ends_with(".tmp") {
+            if let Err(e) = std::fs::remove_file(entry.path()) {
+                tracing::warn!(path = %entry.path().display(), error = %e, "removing unfinished engine cache");
+            }
+        }
+    }
 }
 
 /// Best effort: a cache that cannot be written costs startup time and nothing
 /// else, so a failure is logged and the engine is used as built.
-fn save_cached_engine(path: &Path, key: u64, engine: &Engine) {
+fn save_cached_engine(path: &Path, key: u64, engine: Arc<Engine>) {
     // Scriptlet and `$redirect` resources are not part of the serialized form;
     // they are applied to the engine again on the way back in.
     let body = match engine.serialize_raw() {
@@ -1178,13 +1225,13 @@ fn save_cached_engine(path: &Path, key: u64, engine: &Engine) {
             return;
         }
     };
+    // The write below is the slow part; a replaced engine need not outlive it.
+    drop(engine);
     let started = std::time::Instant::now();
     let mut buf = key.to_le_bytes().to_vec();
     buf.extend_from_slice(&body);
     // Write beside the target and rename, so an interrupted write leaves the
-    // previous cache in place instead of a half-written one. The name carries the
-    // key, so two rebuilds in quick succession cannot write over each other's
-    // half-finished file — the rename picks a winner instead.
+    // previous cache in place instead of a half-written one.
     let tmp = path.with_extension(format!("{key:x}.tmp"));
     let written = std::fs::write(&tmp, &buf).and_then(|()| std::fs::rename(&tmp, path));
     match written {
@@ -1281,7 +1328,7 @@ mod tests {
         // background writer so the test does not race it.
         let (built, unsaved) = build_engine(&lists, &[], Some(&path));
         assert!(hits(&built));
-        save_cached_engine(&path, unsaved.expect("a fresh build must want saving"), &built);
+        save_cached_engine(&path, unsaved.expect("a fresh build must want saving"), Arc::new(built));
         assert!(path.exists(), "the cache should have been written");
         let cached = load_cached_engine(&path, engine_key(&lists)).expect("cache should load");
         assert!(hits(&cached));
@@ -1312,6 +1359,43 @@ mod tests {
         // A truncated or junk file is ignored rather than trusted.
         std::fs::write(&path, b"junk").unwrap();
         assert!(load_cached_engine(&path, engine_key(&lists)).is_none());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_newest_engine_is_saved_and_unfinished_writes_are_removed() {
+        let dir = std::env::temp_dir().join(format!("sp-engine-save-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("engine.dat");
+        std::fs::write(dir.join("engine.1a2b.tmp"), b"half").unwrap();
+        std::fs::write(dir.join("easylist.txt"), b"||ads.example.com^").unwrap();
+
+        let cache = EngineCache::new(path.clone());
+        assert!(!dir.join("engine.1a2b.tmp").exists());
+        assert!(dir.join("easylist.txt").exists(), "only unfinished writes go");
+
+        let engine = || Arc::new(Engine::new(false));
+        let replaced = engine();
+        let newest = engine();
+        let turn = cache.writing.lock().unwrap();
+        cache.save_in_background(Some(1), replaced.clone());
+        cache.save_in_background(Some(2), newest.clone());
+        assert_eq!(Arc::strong_count(&replaced), 1, "a replaced engine is let go at once");
+        drop(turn);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(load_cached_engine(&path, 2).is_some());
+
+        // An engine that came from the cache cancels an older one still waiting.
+        let turn = cache.writing.lock().unwrap();
+        cache.save_in_background(Some(3), replaced.clone());
+        cache.save_in_background(None, newest);
+        assert_eq!(Arc::strong_count(&replaced), 1);
+        drop(turn);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
