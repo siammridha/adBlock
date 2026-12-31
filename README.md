@@ -155,6 +155,9 @@ build context):
 docker build -t adblock:latest .
 ```
 
+In Lookout, the `release-build` task runs this on the Mac. It asks for a version
+and tags the image with that version and `latest`.
+
 The image bakes in this checkout's own `data/certs`, `data/settings`,
 `data/blocklists`, `data/scriptlets/scriptlets.json`, and `data/blur-model`, and
 sets `WEB_SERVER_LISTEN=0.0.0.0:8081`, so it comes up already configured and
