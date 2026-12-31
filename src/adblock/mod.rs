@@ -1948,11 +1948,10 @@ mod tests {
     #[test]
     fn the_server_blur_tags_its_outcome_and_head_count() {
         let real_data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
-        let dylib_ext = if cfg!(target_os = "windows") { "dll" } else if cfg!(target_os = "macos") { "dylib" } else { "so" };
-        if !real_data_dir.join("blur-model/model.onnx").exists()
-            || !real_data_dir.join(format!("blur-model/onnxruntime.{dylib_ext}")).exists()
-        {
-            eprintln!("skipping: no model/onnxruntime at {} (put them there to run this test)", real_data_dir.display());
+        let model_path = real_data_dir.join("blur-model/model.onnx");
+        let dylib = blur_detect::dylib_path(&model_path);
+        if !model_path.exists() || !dylib.exists() {
+            eprintln!("skipping: needs {} and {}", model_path.display(), dylib.display());
             return;
         }
 

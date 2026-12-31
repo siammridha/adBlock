@@ -4,6 +4,10 @@
 # added here.
 FROM ghcr.io/siammridha/devbase:latest
 
+# nodejs: runs the scriptlet converter and the tests that check our JavaScript.
+# onnxruntime: the library the server-side blur loads its model with.
+RUN apk add --no-cache nodejs onnxruntime
+
 # The `image` crate's avif-native feature needs libdav1d >= 1.3.0 (via
 # dav1d-sys), which Alpine doesn't carry. Built static so it links straight
 # into the adBlock binary.

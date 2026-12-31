@@ -31,7 +31,10 @@
 		"CARGO_TARGET_DIR": "/home/vscode/cargo-target",
 		// Full debug info is most of a debug target/'s size; line tables keep
 		// file:line in backtraces at a fraction of it.
-		"CARGO_PROFILE_DEV_DEBUG": "line-tables-only"
+		"CARGO_PROFILE_DEV_DEBUG": "line-tables-only",
+		// Rust links statically on Alpine by default, and a static program
+		// can't load onnxruntime (the server-side blur's library) at runtime.
+		"RUSTFLAGS": "-C target-feature=-crt-static"
 	},
 	"mounts": [
 		// Downloaded crates, shared by every project on this machine.

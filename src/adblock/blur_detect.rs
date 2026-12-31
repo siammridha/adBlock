@@ -43,25 +43,23 @@ pub(crate) struct BlurModel {
 }
 
 /// Path to the onnxruntime shared library `ort`'s `load-dynamic` feature
-/// loads at first use: `$ORT_DYLIB_PATH` if set, else a plain
-/// `onnxruntime<ext>` living next to the model — same directory convention
-/// as `model.onnx` (see `AdblockConfig::blur_model_dir`). A CPU build there
-/// is zero-setup; swapping it for an OpenVINO- or CoreML-capable build is
-/// what turns on Intel or Apple M1 GPU acceleration.
-fn dylib_path(model_path: &std::path::Path) -> std::path::PathBuf {
+/// loads at first use: `$ORT_DYLIB_PATH` if set, else where Alpine's
+/// `onnxruntime` package installs it. macOS and Windows have no such package,
+/// so there it is `onnxruntime<ext>` next to the model; a CoreML-capable build
+/// turns on Apple GPU acceleration.
+pub(crate) fn dylib_path(model_path: &std::path::Path) -> std::path::PathBuf {
     if let Ok(p) = std::env::var("ORT_DYLIB_PATH") {
         if !p.is_empty() {
             return std::path::PathBuf::from(p);
         }
     }
-    let ext = if cfg!(target_os = "windows") {
-        "dll"
+    if cfg!(target_os = "windows") {
+        model_path.with_file_name("onnxruntime.dll")
     } else if cfg!(target_os = "macos") {
-        "dylib"
+        model_path.with_file_name("onnxruntime.dylib")
     } else {
-        "so"
-    };
-    model_path.with_file_name(format!("onnxruntime.{ext}"))
+        "/usr/lib/libonnxruntime.so.1".into()
+    }
 }
 
 /// One attempt at building a session with a specific provider list. `None`
@@ -330,19 +328,19 @@ mod tests {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/blur-model")
     }
 
-    /// The one runnable check for this file's logic: the ONNX model, its
-    /// test fixtures, and the onnxruntime shared library are all local dev
-    /// data (gitignored, same as the model itself — see
-    /// `AdblockConfig::blur_model_dir`), so this skips rather than fails
-    /// when they are not present.
+    /// The one runnable check for this file's logic. The ONNX model and its
+    /// test fixtures are local dev data (gitignored, see
+    /// `AdblockConfig::blur_model_dir`) and onnxruntime is a system package,
+    /// so this skips rather than fails when they are not present.
     #[test]
     fn detects_people_and_clears_an_empty_picture() {
         let dir = model_dir();
         let model_path = dir.join("model.onnx");
         if !model_path.exists() || !dylib_path(&model_path).exists() {
             eprintln!(
-                "skipping: no model/onnxruntime at {} (put them there to run this test)",
-                dir.display()
+                "skipping: needs {} and {}",
+                model_path.display(),
+                dylib_path(&model_path).display()
             );
             return;
         }

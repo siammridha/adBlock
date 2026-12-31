@@ -159,12 +159,17 @@ The image bakes in this checkout's own `data/certs`, `data/settings`,
 sets `WEB_SERVER_LISTEN=0.0.0.0:8081`, so it comes up already configured and
 listening on all interfaces — no bind-mounts needed to start it:
 
-`data/blur-model` also holds `onnxruntime.so`, the shared library the
-server-side blur's model loads at runtime — a plain CPU build works
-everywhere with no setup; swapping it for an OpenVINO or CoreML build turns
-on Intel or Apple M1 GPU acceleration respectively, same binary either way
-(CoreML only works when the binary runs natively on macOS, not in this or
-any Linux container).
+The release image and the dev container both run Alpine. The server-side blur
+loads its model with Alpine's `onnxruntime` package, from
+`/usr/lib/libonnxruntime.so.1`; that build runs on the CPU only. To use another
+build, such as one with Intel GPU (OpenVINO) support, set `ORT_DYLIB_PATH` to its
+path; on Alpine it must be built for musl. On macOS the library is
+`onnxruntime.dylib` in `data/blur-model`, and a CoreML build there turns on Apple
+GPU acceleration.
+
+Rust links statically on Alpine by default, and a static program can't load that
+library. Both images set `RUSTFLAGS="-C target-feature=-crt-static"` for this; set
+it too if you build on Alpine yourself.
 
 ```bash
 docker run -d --name adblock \

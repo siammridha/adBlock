@@ -5,18 +5,16 @@
 # included and get baked into the image — see the MITM signing CA note below.
 
 # ---- builder ---------------------------------------------------------------
-FROM rust:1-bookworm AS builder
+FROM rust:1-alpine AS builder
 WORKDIR /build
 
 # libdav1d: the `image` crate's avif-native feature (AVIF picture decoding)
 # pulls in dav1d-sys, which requires libdav1d >= 1.3.0 via pkg-config.
-# Debian bookworm only packages 1.0.x, so build the version dav1d-sys itself
-# targets from source instead. Static build: it links straight into the
+# Alpine doesn't carry it, so build the version dav1d-sys itself targets from
+# source instead. Static build: it links straight into the
 # adBlock binary below, so the runtime image needs nothing extra for it.
 ARG DAV1D_VERSION=1.5.0
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      pkg-config meson ninja-build nasm git \
-    && rm -rf /var/lib/apt/lists/* \
+RUN apk add --no-cache build-base pkgconf openssl-dev meson ninja nasm git \
     && git clone --depth 1 -b "$DAV1D_VERSION" \
          https://code.videolan.org/videolan/dav1d.git /tmp/dav1d \
     && meson setup --prefix=/usr/local -Ddefault_library=static \
@@ -26,6 +24,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /tmp/dav1d
 
 COPY . .
+# Rust links statically on Alpine by default, and a static program can't load
+# onnxruntime (the server-side blur's library) at runtime.
+ENV RUSTFLAGS="-C target-feature=-crt-static"
 RUN cargo build --release
 
 # ---- LLRT (scriptlet-refresh runtime) --------------------------------------
@@ -34,10 +35,10 @@ RUN cargo build --release
 # which must *evaluate* uBO's ESM modules — a JS job. We ship AWS LLRT (a ~14 MB
 # QuickJS runtime) instead of full Node (~40-150 MB). Arch-matched to the build
 # platform; override the pin with --build-arg LLRT_VERSION=...
-FROM debian:bookworm-slim AS llrt
+FROM alpine:3.23 AS llrt
 ARG TARGETARCH
 ARG LLRT_VERSION=v0.8.1-beta
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+RUN apk add --no-cache curl \
     && case "$TARGETARCH" in \
          arm64) A=arm64 ;; \
          amd64) A=x64 ;; \
@@ -45,11 +46,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
        esac \
     && curl -fsSL -o /usr/local/bin/llrt \
          "https://github.com/awslabs/llrt/releases/download/${LLRT_VERSION}/llrt-container-${A}" \
-    && chmod +x /usr/local/bin/llrt \
-    && rm -rf /var/lib/apt/lists/*
+    && chmod +x /usr/local/bin/llrt
 
 # ---- runtime ---------------------------------------------------------------
-FROM debian:bookworm-slim
+FROM alpine:3.23
 WORKDIR /app
 
 # ca-certificates: REQUIRED. Upstream TLS verification trusts this store; an
@@ -57,9 +57,8 @@ WORKDIR /app
 # work, but any private/corporate CA presents as UnknownIssuer).
 # tar: used by the scriptlet updater to unpack the uBO tarball (the download
 # itself goes through the proxy's own HTTP client, so no curl is needed here).
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates tar gzip \
-    && rm -rf /var/lib/apt/lists/*
+# onnxruntime: the library the server-side blur loads its model with (CPU only).
+RUN apk add --no-cache ca-certificates tar onnxruntime
 
 COPY --from=builder /build/target/release/adBlock /usr/local/bin/adBlock
 # LLRT + the converter script: together they let the scriptlet library be
@@ -69,16 +68,6 @@ COPY tools /app/tools
 # Ship the pre-generated scriptlet library and the blur model weights so both
 # work out of the box. Everything else the proxy persists (blocklists, logs)
 # is created at runtime under /app/data. Blocklists download on first start.
-#
-# data/blur-model also carries onnxruntime.so, the shared library the server-
-# side blur's model loads at first use. Whatever's in this checkout at build
-# time is what ships: a plain CPU build there (the default) needs nothing
-# else and is what's baked in above. Dropping an OpenVINO-capable build in
-# its place turns on Intel GPU acceleration; a CoreML-capable build turns on
-# Apple M1 GPU acceleration — same binary, no rebuild, no code change either
-# way, since it's picked up at runtime, not compiled in. CoreML specifically
-# can't be reached from inside this (or any) Linux container at all — it
-# only works if the adBlock binary runs natively on macOS.
 COPY data/scriptlets/scriptlets.json /app/data/scriptlets/scriptlets.json
 COPY data/blur-model /app/data/blur-model
 
