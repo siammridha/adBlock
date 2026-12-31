@@ -116,6 +116,26 @@
   .hint { color:var(--muted); font-size:12px; }
   /* A status line reporting a failure, set by say(). */
   .hint.bad, .bad { color:var(--error); }
+  /* Settings grouped behind one switch. A disabled fieldset disables every
+     control inside it, so the master switch needs no per-control wiring. */
+  fieldset.group { border:1px solid var(--border); border-radius:8px;
+    padding:4px 14px 12px; margin:0; }
+  fieldset.group[disabled] { opacity:.45; }
+  fieldset.group legend { font-weight:600; padding:0 6px; }
+  fieldset.group h4 { margin:12px 0 6px; font-size:12px; color:var(--muted);
+    text-transform:uppercase; letter-spacing:.06em; }
+  .switches { display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  /* A slider with its value beside it, the way HaramBlur shows blur amount and
+     strictness. */
+  .slide { display:flex; align-items:center; gap:8px; }
+  .slide input[type=range] { width:180px; }
+  .slide output { font-variant-numeric:tabular-nums; color:var(--fg);
+    font-weight:600; min-width:44px; }
+  /* What each outline colour means, in the colours the page itself draws. */
+  .marks-key { display:flex; gap:6px 16px; flex-wrap:wrap; margin:6px 0 0; padding:0;
+    list-style:none; color:var(--muted); font-size:12px; }
+  .marks-key li { display:flex; align-items:center; gap:6px; }
+  .marks-key i { width:22px; height:12px; border-radius:2px; flex:none; }
   button { background:var(--accent); color:#fff; border:none; border-radius:8px;
     padding:8px 14px; font-weight:600; cursor:pointer; }
   button.ghost { background:var(--panel2); border:1px solid var(--border); color:var(--fg); }
@@ -316,6 +336,7 @@
     <button class="tab" data-pane="pane-scriptlets"><span class="ticon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></span>Scriptlets</button>
     <button class="tab" data-pane="pane-tester"><span class="ticon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2v7.5L4.7 20.6a1 1 0 0 0 .9 1.4h12.8a1 1 0 0 0 .9-1.4L14 9.5V2"/><path d="M8.5 2h7"/><path d="M7 16h10"/></svg></span>Rule tester</button>
     <button class="tab" data-pane="pane-adblockcfg"><span class="ticon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span>Settings</button>
+    <button class="tab" data-pane="pane-blur"><span class="ticon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></span>Haram Blur</button>
     <button class="tab" data-pane="pane-setup"><span class="ticon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span>Setup</button>
     <button class="tab" data-pane="pane-stats"><span class="ticon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg></span>Statistics</button>
     <button class="tab" data-pane="pane-certs"><span class="ticon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg></span>Certificates</button>
@@ -429,9 +450,10 @@
       <p class="hint">Local DNS records, answered before any filtering or recursion —
         so they win over blocklists and are never cached. An IPv4 answers A queries,
         anything else becomes a CNAME (its target resolved upstream and appended).
-        IPv6 answers are not supported — the resolver is IPv4-only.
-        <code>*.domain</code> covers the domain and every subdomain; one domain can
-        hold several answers. Persisted across restarts.</p>
+        There is no syntax for a literal IPv6 answer, but a CNAME's target AAAA
+        record is used once IPv6 (AAAA) resolution is turned on in the DNS
+        service tab. <code>*.domain</code> covers the domain and every subdomain;
+        one domain can hold several answers. Persisted across restarts.</p>
       <p class="hint" id="rw-status"></p>
     </div>
   </section>
@@ -539,6 +561,20 @@
     </div>
 
     <div class="panel">
+      <h2>IPv6 (AAAA) resolution</h2>
+      <div class="actions" style="margin-top:0">
+        <label style="display:flex;align-items:center;gap:7px">
+          <input type="checkbox" id="dns-ipv6"> Resolve AAAA queries</label>
+        <button id="ipv6-save">Save</button>
+        <span class="hint" id="ipv6-status"></span>
+      </div>
+      <p class="hint">Off by default: every AAAA query is answered NODATA without touching
+        rewrites, blocklists, or upstream — clients fall back to IPv4. Turn on to give AAAA the
+        same treatment as A: local rewrites and the blocklist apply, and clean domains resolve
+        upstream. Applied live and persisted.</p>
+    </div>
+
+    <div class="panel">
       <h2>Query log</h2>
       <div class="actions" style="margin-top:0">
         <label style="display:flex;align-items:center;gap:7px">
@@ -546,9 +582,10 @@
         <button id="lv6-save">Save</button>
         <span class="hint" id="lv6-status"></span>
       </div>
-      <p class="hint">The resolver is IPv4-only — AAAA queries are answered NODATA without
-        resolving — so they are kept out of the live query log by default. Turn on to log them
-        too. Applied live and persisted; metrics count AAAA queries either way.</p>
+      <p class="hint">While IPv6 resolution above is off, AAAA queries are kept out of the live
+        query log by default — turn this on to log them too. Once IPv6 resolution is on, AAAA
+        queries log the same as any other query and this setting has no effect. Applied live and
+        persisted; metrics count AAAA queries either way.</p>
     </div>
 
     <div class="panel">
@@ -760,7 +797,8 @@
     <div id="rt-result"></div>
   </section>
 
-  <section class="panel tabpane" id="pane-adblockcfg">
+  <section class="tabpane" id="pane-adblockcfg">
+    <div class="panel">
     <h2>Adblock settings</h2>
     <div style="display:flex;flex-direction:column;gap:14px;max-width:660px">
       <div>
@@ -808,6 +846,119 @@
     <div class="actions">
       <button id="ab-save">Save</button>
       <span class="hint" id="ab-status"></span>
+    </div>
+    </div>
+
+  </section>
+
+  <section class="tabpane" id="pane-blur">
+    <div class="panel">
+      <h2>Picture blur <span class="hint">— find the people in images and video, and blur them</span></h2>
+      <div style="display:flex;flex-direction:column;gap:14px;max-width:660px">
+        <div>
+          <label class="sw"><input type="checkbox" id="blur-on"> HaramBlur — In Browser</label>
+          <p class="hint">Runs HaramBlur's own detector — a YOLOv8 that finds whole people — in
+            the browser, and blurs the ones you pick. About 12&nbsp;MB downloaded on the first
+            page that needs it, then cached. Off by default.</p>
+        </div>
+
+        <div>
+          <label class="sw"><input type="checkbox" id="blur-server"> HaramBlur — Server Side</label>
+          <p class="hint">Runs the same detector here on the proxy instead of the browser, so a
+            picture arrives already blurred. Independent of the switch above — turn that one off
+            to test this alone. Prototype: images only, no video. Uses Blur mode, Blur amount,
+            Grayscale and Gender to blur below; Media to blur and Additional settings are the
+            browser runtime's own and do not apply here.</p>
+          <p class="hint">Images processed: <b id="blur-img-total">0</b> total,
+            <b id="blur-img-rate">0.0</b>/s</p>
+        </div>
+
+        <fieldset class="group" id="blur-look" disabled>
+          <legend>Blur</legend>
+          <p class="hint switches" style="margin-top:8px">
+            <span class="slide">Blur amount
+              <input type="range" id="blur-amount" min="10" max="100" step="1">
+              <output id="blur-amount-value"></output></span>
+            <label class="sw"><input type="checkbox" id="blur-gray"> Grayscale</label>
+          </p>
+
+          <h4>Blur mode</h4>
+          <p class="hint switches">
+            <label class="sw"><input type="radio" name="blur-mode" id="blur-mode-specific"> Specific blur</label>
+            <label class="sw"><input type="radio" name="blur-mode" id="blur-mode-whole"> Whole blur</label>
+          </p>
+          <p class="hint" style="margin-top:8px">A patch over each person, or the whole
+            picture.</p>
+
+          <h4>Strictness</h4>
+          <p class="hint switches">
+            <span class="slide">
+              <input type="range" id="blur-strictness" min="10" max="100" step="10">
+              <output id="blur-strictness-value"></output></span>
+          </p>
+          <p class="hint" style="margin-top:8px">Higher blurs more and gets it wrong more
+            often.</p>
+        </fieldset>
+
+        <fieldset class="group" id="blur-gender" disabled>
+          <legend>Gender to blur</legend>
+          <p class="hint switches">
+            <label class="sw"><input type="checkbox" id="blur-men"> Male</label>
+            <label class="sw"><input type="checkbox" id="blur-women"> Female</label>
+          </p>
+          <p class="hint" style="margin-top:8px">Shared between the browser and server-side
+            runtimes. Children and people the model cannot read as either are never blurred,
+            whatever these say — HaramBlur's rule.</p>
+        </fieldset>
+
+        <fieldset class="group" id="blur-media" disabled>
+          <legend>Media to blur</legend>
+          <p class="hint switches">
+            <label class="sw"><input type="checkbox" id="blur-images"> Images</label>
+            <label class="sw"><input type="checkbox" id="blur-videos"> Videos</label>
+          </p>
+          <p class="hint" style="margin-top:8px">The browser runtime's own — the server-side
+            prototype always looks at images regardless.</p>
+        </fieldset>
+
+        <fieldset class="group" id="blur-extra" disabled>
+          <legend>Additional settings</legend>
+          <p class="hint switches" style="margin-top:8px">
+            <label class="sw"><input type="checkbox" id="blur-on-load"> Blur media on load</label>
+          </p>
+          <p class="hint" style="margin-top:8px">Nothing is shown before it has been checked
+            either way, however long that takes. On, a picture waits blurred; off, hidden.</p>
+          <h4>Unblur on hover</h4>
+          <p class="hint switches">
+            <label class="sw"><input type="checkbox" id="blur-hover-images"> Images</label>
+            <label class="sw"><input type="checkbox" id="blur-hover-videos"> Videos</label>
+          </p>
+        </fieldset>
+
+        <fieldset class="group" id="blur-other" disabled>
+          <legend>Overlay</legend>
+          <p class="hint switches" style="margin-top:8px">
+            <label class="sw"><input type="checkbox" id="blur-marks"> Show what the detector did</label>
+          </p>
+          <p class="hint" style="margin-top:8px">Outlines every picture with its verdict, boxes
+            each person found, and adds a draggable panel listing these settings. With this on,
+            the blur waits for the panel: nothing is looked at until you tick "run the blur"
+            there, and unticking it stops the blur without unblurring what it already did.</p>
+          <ul class="marks-key">
+            <li><i style="background:#888"></i> seen, waiting</li>
+            <li><i style="background:#39f"></i> at the model</li>
+            <li><i style="background:#2c2"></i> nobody to blur</li>
+            <li><i style="background:#e33"></i> blurred</li>
+            <li><i style="background:#f90"></i> could not be read</li>
+            <li><i style="background:#a3c"></i> too small to bother with</li>
+            <li><i style="background:#0ff"></i> a person, blurred or not</li>
+          </ul>
+        </fieldset>
+      </div>
+      <div class="actions">
+        <button id="blur-save">Save</button>
+        <span class="hint" id="blur-status"></span>
+      </div>
     </div>
   </section>
 
@@ -1076,6 +1227,10 @@ function renderTop(id, rows, barColor, isBlocked){
 // Live proxy listen string for the header/setup line, kept fresh by
 // refreshServer() so it reflects a live rebind rather than the startup value.
 let srvProxyListen = "";
+// Images/sec is a live rate, not a bucketed one: each stats frame carries the
+// running total, so the rate is just how much that total grew since the last
+// frame, divided by the time between them (frames arrive every 2 s over SSE).
+let lastImgTotal = null, lastImgAt = 0;
 function renderStats(s){
   const proxyShown = srvProxyListen || s.info.listen;
   $("hdr-meta").textContent =
@@ -1102,6 +1257,15 @@ function renderStats(s){
     spark("sp-dc", w.series.dns_cached);
     renderTop("top-queried", w.top_queried, "var(--accent)", false);
     renderTop("top-blocked", w.top_blocked, "var(--blocked)", true);
+    const imgTotal = t.images_processed || 0;
+    const now = Date.now();
+    if(lastImgTotal !== null && now > lastImgAt){
+      const rate = (imgTotal - lastImgTotal) / ((now - lastImgAt) / 1000);
+      $("blur-img-rate").textContent = Math.max(0, rate).toFixed(1);
+    }
+    lastImgTotal = imgTotal;
+    lastImgAt = now;
+    $("blur-img-total").textContent = imgTotal.toLocaleString();
   }
 }
 
@@ -1225,13 +1389,52 @@ async function refreshAdblockCfg(){
     $("inj-cosmetic").checked = !!d.cosmetic;
     $("inj-scriptlets").checked = !!d.scriptlets;
     $("inj-runtime").checked = !!d.runtime;
+    $("blur-on").checked = !!d.blur;
+    $("blur-server").checked = !!d.blur_server;
+    $("blur-men").checked = !!d.blur_men;
+    $("blur-women").checked = !!d.blur_women;
+    $("blur-images").checked = !!d.blur_images;
+    $("blur-videos").checked = !!d.blur_videos;
+    $("blur-gray").checked = !!d.blur_gray;
+    $("blur-on-load").checked = !!d.blur_on_load;
+    $("blur-hover-images").checked = !!d.blur_hover_images;
+    $("blur-hover-videos").checked = !!d.blur_hover_videos;
+    // One setting, two radios: HaramBlur puts blur mode as a pair of choices
+    // rather than a tickbox, so the pair is what is shown and the boolean is
+    // what is sent.
+    $("blur-mode-specific").checked = !!d.blur_regions;
+    $("blur-mode-whole").checked = !d.blur_regions;
+    $("blur-marks").checked = !!d.blur_marks;
+    $("blur-amount").value = d.blur_amount;
+    $("blur-strictness").value = d.blur_strictness;
+    blurSlides();
+    blurGroups();
   } catch(e){}
 }
-$("ab-save").addEventListener("click", async ()=>{
-  const el = $("ab-status"); say(el, "saving…");
-  const body = {redirect: $("ab-redirect").checked, removeparam: $("ab-removeparam").checked,
-                csp: $("ab-csp").checked, cosmetic: $("inj-cosmetic").checked,
-                scriptlets: $("inj-scriptlets").checked, runtime: $("inj-runtime").checked};
+// The master switch greys out everything under it. A disabled fieldset disables
+// its own controls, so nothing here touches them one by one. Blur amount and
+// gender to blur are shared with the server-side prototype, so either switch
+// opens them up; media to blur, on-load hold, hover-lift and the debug overlay
+// are browser concepts only the client switch unlocks.
+function blurGroups(){
+  const on = $("blur-on").checked;
+  const anyBlur = on || $("blur-server").checked;
+  $("blur-look").disabled = $("blur-gender").disabled = !anyBlur;
+  $("blur-media").disabled = $("blur-extra").disabled = $("blur-other").disabled = !on;
+}
+$("blur-on").addEventListener("change", blurGroups);
+$("blur-server").addEventListener("change", blurGroups);
+// A slider says nothing on its own, so each one writes its value beside it.
+function blurSlides(){
+  $("blur-amount-value").textContent = $("blur-amount").value + "%";
+  $("blur-strictness-value").textContent = $("blur-strictness").value + "%";
+}
+$("blur-amount").addEventListener("input", blurSlides);
+$("blur-strictness").addEventListener("input", blurSlides);
+// Both panels post to the same endpoint, each sending only its own switches.
+// Adblock leaves anything absent alone, so neither can undo the other.
+async function saveAdblockCfg(el, body){
+  say(el, "saving…");
   try {
     const r = await fetch("/api/adblock/config", {method:"POST",
       headers:{"content-type":"application/json"}, body: JSON.stringify(body)});
@@ -1240,7 +1443,25 @@ $("ab-save").addEventListener("click", async ()=>{
     say(el, "saved ✓ (applied live, persisted)");
     refreshAdblockCfg();
   } catch(e){ say(el, "failed: " + e.message); }
-});
+}
+$("ab-save").addEventListener("click", ()=>
+  saveAdblockCfg($("ab-status"),
+    {redirect: $("ab-redirect").checked, removeparam: $("ab-removeparam").checked,
+     csp: $("ab-csp").checked, cosmetic: $("inj-cosmetic").checked,
+     scriptlets: $("inj-scriptlets").checked, runtime: $("inj-runtime").checked}));
+$("blur-save").addEventListener("click", ()=>
+  saveAdblockCfg($("blur-status"),
+    {blur: $("blur-on").checked, blur_server: $("blur-server").checked, blur_men: $("blur-men").checked,
+     blur_women: $("blur-women").checked, blur_images: $("blur-images").checked,
+     blur_videos: $("blur-videos").checked, blur_gray: $("blur-gray").checked,
+     blur_on_load: $("blur-on-load").checked,
+     blur_hover_images: $("blur-hover-images").checked,
+     blur_hover_videos: $("blur-hover-videos").checked,
+     blur_regions: $("blur-mode-specific").checked, blur_marks: $("blur-marks").checked,
+     // Sent as typed. Adblock decides what a usable number is and says why when
+     // it isn't; an empty box drops out as null and leaves that setting alone.
+     blur_amount: $("blur-amount").valueAsNumber,
+     blur_strictness: $("blur-strictness").valueAsNumber}));
 
 // ---- rule-type tester: whether /test is served at all ---------------------
 async function refreshTester(){
@@ -1467,7 +1688,7 @@ const SECTIONS = {
   "sec-proxy":     ["pane-requests", "pane-errors", "pane-exclusions", "pane-proxycfg"],
   "sec-dns":       ["pane-dns", "pane-dnsrw", "pane-dnscfg"],
   "sec-adblock":   ["pane-custom", "pane-blocklists", "pane-scriptlets", "pane-tester",
-                    "pane-adblockcfg"],
+                    "pane-adblockcfg", "pane-blur"],
   "sec-settings":  ["pane-setup", "pane-stats", "pane-certs"],
 };
 function sectionOf(pane){
@@ -1491,7 +1712,7 @@ function showTab(pane){
   if(["pane-proxycfg", "pane-dnscfg"].includes(pane)) refreshServer();
   // The proxy egress DNS/ECH policy toggles and the page-filtering toggles.
   if(pane === "pane-proxycfg"){ refreshProxyCfg(); refreshAdblockEnabled(); }
-  if(pane === "pane-adblockcfg"){ refreshAdblockCfg(); }
+  if(pane === "pane-adblockcfg" || pane === "pane-blur"){ refreshAdblockCfg(); }
   // The rule-type tester's own on/off switch.
   if(pane === "pane-setup") refreshTester();
   // The managed CA list.
@@ -1819,7 +2040,8 @@ function rqHay(rec){
   const st0 = rec.kind==="tunnel" ? (rec._closed_ms==null ? "open" : "closed")
     : rec.kind==="failed" ? "err error failed" : "blk blocked";
   return [rec.method, rec.status===0 ? st0 : rec.status,
-    rec.type, rec.url, rec.blocked_by, rec.scriptlets, rec.ech ? "ech" : ""].join(" ").toLowerCase();
+    rec.type, rec.url, rec.blocked_by, rec.scriptlets, rec.injected,
+    rec.ech ? "ech" : ""].join(" ").toLowerCase();
 }
 function rqView(){ return rqQuery ? rqAll.filter(r => rqHay(r).includes(rqQuery)) : rqAll; }
 function rqSync(){
@@ -1893,6 +2115,9 @@ function rqRowHTML(rec){
     const names = rec.scriptlets.split(", ").filter(Boolean);
     meta += `<span class="sj"><span>scriptlets</span><span class="sj-name">${esc(names[0])}</span>`+
       (names.length > 1 ? `<span class="hint">+${names.length-1} more</span>` : ``)+`</span>`;
+  }
+  if(rec.injected){
+    meta += `<span class="sj"><span>blur</span><span class="sj-name">${esc(rec.injected)}</span></span>`;
   }
   let host = "";
   try { host = new URL(rec.url).hostname; } catch(e){}
@@ -1986,7 +2211,8 @@ function rqFlush(){
 // ---- detail drawer (fetched on demand) ------------------------------------
 let rqDrawerSeq = null;
 function hasCaptures(rec){
-  return !!(rec.req_headers || rec.resp_headers || rec.req_body || rec.resp_body || rec.scriptlets);
+  return !!(rec.req_headers || rec.resp_headers || rec.req_body || rec.resp_body
+    || rec.scriptlets || rec.injected);
 }
 function openDrawer(seq){
   const rec = rqBySeq.get(seq);
@@ -1997,7 +2223,7 @@ function openDrawer(seq){
   if(rec._detail || hasCaptures(rec)){ renderDrawer(rec); return; }
   renderDrawer(rec, true); // spinner while the capture is fetched
   fetch("/api/request?seq=" + seq).then(r=>r.json()).then(d=>{
-    for(const k of ["req_headers","resp_headers","req_body","resp_body","scriptlets"])
+    for(const k of ["req_headers","resp_headers","req_body","resp_body","scriptlets","injected"])
       if(d[k]) rec[k] = d[k];
     rec._detail = true;
     if(rqDrawerSeq === seq) renderDrawer(rec);
@@ -2053,6 +2279,7 @@ function renderDrawer(d, loading){
     ["Type", d.type], ["Time", fmtTime(d.ts_ms)]];
   if(d.blocked_by) gen.push([d.kind==="tunnel" ? "Tunnel" : d.kind==="failed" ? "Error" : "Blocked by", d.blocked_by]);
   if(d.scriptlets) gen.push(["Scriptlets", d.scriptlets]);
+  if(d.injected) gen.push(["Blur injected", d.injected]);
   if(d.ech) gen.push(["SNI", "hidden — Encrypted Client Hello (ECH config from DNS)"]);
 
   cell.innerHTML =
@@ -2469,7 +2696,7 @@ async function loadDnsCfg(){
   try {
     const r = await fetch("/api/dns"); const d = await r.json();
     if(!d.enabled){
-      for(const id of ["rw-add","up-add","up-save","ca-save","ech-save","ech-probe","lv6-save","dnscfg-reset"]) $(id).disabled = true;
+      for(const id of ["rw-add","up-add","up-save","ca-save","ech-save","ech-probe","ipv6-save","lv6-save","dnscfg-reset"]) $(id).disabled = true;
       say($("up-status"), "DNS resolver disabled (set dns.enabled = true)");
       return;
     }
@@ -2483,6 +2710,7 @@ async function loadDnsCfg(){
     $("ech-domain").value = d.ech_probe_domain || "";
     $("ech-mins").value = d.ech_probe_mins;
     $("sech-strip").checked = !!d.strip_ech;
+    $("dns-ipv6").checked = !!d.enable_ipv6;
     $("lv6-log").checked = !!d.log_ipv6;
   } catch(e){}
 }
@@ -2603,11 +2831,14 @@ $("ech-save").addEventListener("click", ()=>{
 $("sech-save").addEventListener("click", ()=>{
   postDnsConfig({strip_ech: $("sech-strip").checked}, "sech-status", "applying…");
 });
+$("ipv6-save").addEventListener("click", ()=>{
+  postDnsConfig({enable_ipv6: $("dns-ipv6").checked}, "ipv6-status", "applying…");
+});
 $("lv6-save").addEventListener("click", ()=>{
   postDnsConfig({log_ipv6: $("lv6-log").checked}, "lv6-status", "applying…");
 });
 $("dnscfg-reset").addEventListener("click", ()=>{
-  if(!confirm("Drop every saved DNS override (upstream servers, mode, bootstrap, cache, ECH probing and stripping, query-log IPv6) and return to base config?")) return;
+  if(!confirm("Drop every saved DNS override (upstream servers, mode, bootstrap, cache, ECH probing and stripping, IPv6 resolution, query-log IPv6) and return to base config?")) return;
   postDnsConfig({reset:true}, "ca-status", "resetting…");
 });
 

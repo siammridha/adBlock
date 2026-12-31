@@ -7,7 +7,7 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
-hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"
@@ -18,8 +18,10 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 # aws-lc-rs is enabled alongside ring purely for its HPKE suites, which the
 # ring provider does not implement — they're what makes outbound Encrypted
 # Client Hello (ECH) possible. ring stays the process-wide default provider;
-# only the per-host ECH ClientConfig is built on the aws-lc-rs provider.
-rustls = { version = "0.23", default-features = false, features = ["ring", "aws-lc-rs", "std", "tls12", "logging"] }
+# the ECH ClientConfig and the normal upstream one are both built on the aws-lc-rs
+# provider, re-ordered to read like Chrome. `brotli` adds certificate
+# compression, which Chrome also offers.
+rustls = { version = "0.23", default-features = false, features = ["ring", "aws-lc-rs", "std", "tls12", "logging", "brotli"] }
 rustls-pemfile = "2"
 webpki-roots = "0.26"
 # Trust the OS/keychain root store for upstream verification (not just the
@@ -56,6 +58,16 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 hickory-proto = "0.26"
 lru = "0.18.0"
+
+# Server-side picture blur: runs the person detector on the way through
+# instead of in the visitor's browser. ort (ONNX Runtime bindings) with
+# load-dynamic loads Alpine's onnxruntime package (CPU only) when the model
+# first loads; $ORT_DYLIB_PATH can name an OpenVINO- or CoreML-capable build
+# instead, which turns on Intel or Apple GPU acceleration. `image` decodes
+# whatever format a picture arrives in and always re-encodes the result as
+# JPEG.
+ort = { version = "2.0.0-rc.13", default-features = false, features = ["load-dynamic", "coreml", "openvino"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "avif-native", "rayon"] }
 
 # Allocator: jemalloc returns freed memory to the OS far better than glibc
 # malloc, which spins up one arena per worker thread and retains each arena's

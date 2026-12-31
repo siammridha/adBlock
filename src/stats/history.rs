@@ -12,9 +12,10 @@ pub enum Metric {
     DnsQueries,
     DnsBlocked,
     DnsCached,
+    ImagesProcessed,
 }
 
-pub const METRIC_COUNT: usize = 6;
+pub const METRIC_COUNT: usize = 7;
 
 impl Metric {
     pub const ALL: [Metric; METRIC_COUNT] = [
@@ -24,6 +25,7 @@ impl Metric {
         Metric::DnsQueries,
         Metric::DnsBlocked,
         Metric::DnsCached,
+        Metric::ImagesProcessed,
     ];
 
     pub fn index(self) -> usize {
@@ -38,6 +40,7 @@ impl Metric {
             Metric::DnsQueries => "dns_queries",
             Metric::DnsBlocked => "dns_blocked",
             Metric::DnsCached => "dns_cached",
+            Metric::ImagesProcessed => "images_processed",
         }
     }
 
@@ -45,7 +48,7 @@ impl Metric {
         match self {
             Metric::Requests | Metric::DnsQueries => Some(Table::Queried),
             Metric::Blocked | Metric::DnsBlocked => Some(Table::Blocked),
-            Metric::Errors | Metric::DnsCached => None,
+            Metric::Errors | Metric::DnsCached | Metric::ImagesProcessed => None,
         }
     }
 }

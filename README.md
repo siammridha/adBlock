@@ -28,13 +28,16 @@ An intercepting HTTP/HTTPS proxy in Rust that blocks ads and trackers:
   Strips CSP so the injected script runs (a deliberate security tradeoff).
   Toggleable at runtime. See [Scriptlet injection](#scriptlet-injection).
 - **CONNECT-stage host blocking** so whole-host rules apply even to
-  certificate-pinned domains the proxy can't MITM.
+  certificate-pinned domains the proxy can't MITM. A CONNECT names a host and
+  nothing else, so it is judged both as a navigation and as a fetch for the page
+  the client is on, and refused only when both agree.
 - **Filtering DNS server** — its own resolver with a cache, UDP/TCP/DoT/DoH
   upstreams (failover or load-balance), local rewrites, and optional ECH
   stripping. The proxy resolves through it, so DNS-level blocking and rewrites
   apply to proxied traffic too.
 - **Streams** everything it doesn't need to touch; only HTML is buffered (and
-  only when there are cosmetic rules to apply).
+  only when there are cosmetic rules to apply). A buffered page is read whole,
+  edited, then sent back to the browser in 16 KiB chunks.
 - **Admin web dashboard** (separate port) with rolling 24 h stats (per-card
   sparklines, top queried / top blocked domains), searchable request and query
   logs kept on disk, an event log, a rule tester, runtime blocklist editing,
@@ -70,11 +73,11 @@ allowed dependency edges, and how they are enforced are in
 | Module    | Owns                                                                                |
 |-----------|-------------------------------------------------------------------------------------|
 | `adblock` | Filter engine and block decisions (including `$redirect` bodies, `$removeparam` URLs and `$csp` directives), rewriting the pages that pass through (cosmetic CSS, procedural rules, scriptlets, the live-DOM runtime), the uBO scriptlet library, blocklist storage/fetching/auto-update, custom filters, the rule tester. |
-| `proxy`   | The accept loop, plain-HTTP forwarding, CONNECT/MITM, the signing CA and managed cert store, MITM exclusions, its pooled upstream HTTP client, egress policy (resolver-only, IPv6). It changes no request and no response: every one goes past the adblock API and whatever comes back is what it forwards. |
+| `proxy`   | The accept loop, plain-HTTP forwarding, CONNECT/MITM, WebSocket upgrades (`ws://` and MITM'd `wss://`, spliced over a dedicated HTTP/1.1 upstream connection), the signing CA and managed cert store, MITM exclusions, its pooled upstream HTTP client (HTTP/1.1 or HTTP/2 by ALPN, with a Chrome-ordered TLS handshake and HTTP/2 settings, close to a browser's but not identical), egress policy (resolver-only, IPv6). Request header names go upstream with the case and order the client wrote (`Host`, not `host`), because some sites reset a connection that differs from a browser's. It changes no request and no response: every one goes past the adblock API and whatever comes back is what it forwards. |
 | `dns`     | The DNS listener, cache, upstream pool (UDP/TCP/DoT/DoH) and health, rewrites, ECH stripping and probing. |
 | `stats`   | Counters, the rolling 24 h window, the event log, the request/query logs and their rotating files on disk, body capture storage and decoding, retention. |
 | `tester`  | The rule-type test page at `/test`, the filter list it serves, its test assets, and the record of which of them arrived. Calls nothing — every verdict is reached in the browser, so the page reports on whichever blocker is running. |
-| `web`     | Nothing of its own. It instantiates the modules, calls their APIs, and renders the dashboard + JSON API on `admin_listen`. |
+| `web`     | Nothing of its own. It instantiates the modules, calls their APIs, and renders the dashboard + JSON API on `web_server_listen`. |
 
 `main.rs` is wiring only: it builds each module's config, constructs them, hands
 them to each other, and starts the listeners.
@@ -101,18 +104,23 @@ cargo build --release
 > | `active-ca.json`          | proxy | which managed CA signs leaves |
 > | `adblock.json`            | adblock | whether adblock filters at all (`enabled`), and which rules it may act on: `redirect`, `removeparam`, `csp`, `cosmetic`, `scriptlets`, `runtime` |
 > | `dns-server.json`         | dns   | DNS listener: `enabled`, `listen` |
-> | `dns-settings.json`       | dns   | upstreams, mode, bootstrap, cache size, TTL bounds, ECH |
+> | `dns-settings.json`       | dns   | upstreams, mode, bootstrap, cache size, TTL bounds, ECH, AAAA resolution |
 > | `dns-rewrites.conf`       | dns   | local DNS records (`!` prefix = switched off) |
 > | `stats-settings.json`     | stats | `retention_hours`, `log_rotate_hours` |
 > | `stats-excluded-domains.conf` | stats | domains kept out of the logs and counters |
 >
 > Each file is created on first run from that module's defaults. Deleting one
-> resets that module to its defaults. `admin_listen` is the one wiring-level knob
+> resets that module to its defaults. `web_server_listen` is the one wiring-level knob
 > the root owns, not a module: it defaults to `127.0.0.1:8081` and is overridden
-> with the `PROXY_ADMIN_LISTEN` environment variable (set it empty to turn the
+> with the `WEB_SERVER_LISTEN` environment variable (set it empty to turn the
 > dashboard off).
 
-No native dependencies. **You must supply a signing CA**: the proxy reads
+One native dependency: **libdav1d 1.3.0+** (AVIF picture decoding, via the
+`image` crate's avif-native feature). The devcontainer and the release
+Dockerfile both build a static copy from source automatically; building
+`cargo build --release` on bare metal needs it on the machine first — see the
+`libdav1d` step near the top of either `Dockerfile` or `.devcontainer/Dockerfile`
+for the exact commands. **You must supply a signing CA**: the proxy reads
 `data/certs/ca-cert.pem` / `data/certs/ca-key.pem` and refuses to start if
 they're missing — it never generates its own. (Once running, the dashboard's
 **Certificates** tab manages further CAs under `data/certs/` and picks which one
@@ -140,58 +148,80 @@ inspected like any other.
 
 ## Run with Docker
 
-Build the image (multi-stage; `.dockerignore` keeps `target/` and CA material out):
+Build the image (multi-stage; `.dockerignore` keeps `target/` etc. out of the
+build context):
 
 ```bash
-docker build -t proxy:latest .
+docker build -t adblock:latest .
 ```
 
-The image bakes the scriptlet library and two listener settings files
-(`proxy-server.json`, `dns-server.json`) that bind on `0.0.0.0`, and sets
-`PROXY_ADMIN_LISTEN=0.0.0.0:8081`, so published ports work. It does **not**
-contain a CA — bind-mount one at run time (the container exits immediately
-without it):
+In Lookout, the `release-build` task runs this on the Mac. It asks for a version
+and tags the image with that version and `latest`.
+
+The image bakes in this checkout's own `data/certs`, `data/settings`,
+`data/blocklists`, `data/scriptlets/scriptlets.json`, and `data/blur-model`, and
+sets `WEB_SERVER_LISTEN=0.0.0.0:8081`, so it comes up already configured and
+listening on all interfaces — no bind-mounts needed to start it:
+
+The release image and the dev container both run Alpine. The server-side blur
+loads its model with Alpine's `onnxruntime` package, from
+`/usr/lib/libonnxruntime.so.1`; that build runs on the CPU only. To use another
+build, such as one with Intel GPU (OpenVINO) support, set `ORT_DYLIB_PATH` to its
+path; on Alpine it must be built for musl. On macOS the library is
+`onnxruntime.dylib` in `data/blur-model`, and a CoreML build there turns on Apple
+GPU acceleration.
+
+Rust links statically on Alpine by default, and a static program can't load that
+library. Both images set `RUSTFLAGS="-C target-feature=-crt-static"` for this; set
+it too if you build on Alpine yourself.
+
+The server-side blur stops when the browser drops the request (a refresh, a
+closed tab or browser): the image download, the wait for the model, a model run
+already in progress, and the blur all end, and a cancelled picture is not
+counted as processed.
 
 ```bash
-docker run -d --name proxy \
+docker run -d --name adblock \
   -p 8080:8080 -p 8081:8081 \
-  -v "$(pwd)/ca-cert.pem:/app/data/certs/ca-cert.pem:ro" \
-  -v "$(pwd)/ca-key.pem:/app/data/certs/ca-key.pem:ro" \
-  -v proxy-data:/app/data \
-  proxy:latest
+  -v adblock-data:/app/data \
+  adblock:latest
 ```
 
-- **CA mounts** are required — point them at your step-ca intermediate in
-  production. Use absolute paths (`$(pwd)/…`); `-v` rejects bare relative paths.
+- **The baked-in CA is a dev/test key, not for production use.** For
+  production, bind-mount your own signer (e.g. a step-ca intermediate) over the
+  baked files so forged leaves chain to a root your devices already trust:
+  `-v ./ca-cert.pem:/app/data/certs/ca-cert.pem:ro -v ./ca-key.pem:/app/data/certs/ca-key.pem:ro`.
+  Use absolute paths (`$(pwd)/…`); `-v` rejects bare relative paths.
 - **`-p 8080`** proxy, **`-p 8081`** admin dashboard (drop `8081` to keep it
   private).
-- **`proxy-data`** named volume persists everything the proxy writes — blocklists,
-  settings, logs, and managed CAs — under `/app/data` (blocklists download on
-  first start).
+- **`adblock-data`** named volume persists everything the proxy writes —
+  blocklists, settings, logs, and managed CAs — under `/app/data`, inheriting
+  the baked-in files on first run.
 
 Verify:
 
 ```bash
-docker logs -f proxy    # want: "proxy listening 0.0.0.0:8080"
+docker logs -f adblock    # want: "proxy listening 0.0.0.0:8080"
 curl -x http://localhost:8080 --cacert data/certs/ca-cert.pem -I https://example.com
 ```
 
-If the container exits at once, `docker logs proxy` shows
-`CA cert/key not found … provide a signing CA` — the mounts didn't land.
+If the container exits at once, `docker logs adblock` shows
+`CA cert/key not found … provide a signing CA` — the CA files didn't land
+(e.g. a bind-mounted empty `/app/data` hid them).
 
 To change the baked settings, mount your own files over
 `/app/data/settings/proxy-server.json` (or `dns-server.json`), or mount a whole
 data dir at `/app/data` that already contains them — a bind-mounted empty dir
 hides the baked files, and the modules would then write loopback defaults. Move
-the dashboard with `-e PROXY_ADMIN_LISTEN=…`. Behind a reverse proxy (Traefik +
+the dashboard with `-e WEB_SERVER_LISTEN=…`. Behind a reverse proxy (Traefik +
 step-ca), don't publish ports — attach to its network and route a
-TCP-passthrough entrypoint to `proxy:8080`.
+TCP-passthrough entrypoint to `adblock:8080`.
 
 ---
 
 ## Admin web dashboard
 
-With `admin_listen` set (default `127.0.0.1:8081`), open
+With `web_server_listen` set (default `127.0.0.1:8081`), open
 `http://127.0.0.1:8081/`. Stats refresh every 2 s over SSE. Tabs:
 
 - **Traffic cards** — requests, blocked, errors, DNS queries/blocked/cached,
@@ -234,7 +264,7 @@ With `admin_listen` set (default `127.0.0.1:8081`), open
   link so a client can trust it.
 - **Setup** — the proxy address and the root-CA download.
 
-JSON API (all on `admin_listen`):
+JSON API (all on `web_server_listen`):
 
 | Endpoint                 | Method   | Purpose                                        |
 |--------------------------|----------|------------------------------------------------|
@@ -256,7 +286,6 @@ JSON API (all on `admin_listen`):
 | `/api/adblock`           | GET      | adblock settings: `enabled`, `redirect`, `removeparam`, `csp`, `cosmetic`, `scriptlets`, `runtime` |
 | `/api/adblock/config`    | POST     | set any of those seven switches                |
 | `/api/check`             | POST     | test a URL against rules (`{url,type?,source?}`)|
-| `/api/cosmetic`          | POST     | generic cosmetic CSS for class/id names a live page grew (`{url,classes,ids}`); CORS-open, called by the injected runtime, not the dashboard |
 | `/api/exclusions`        | GET/POST | domains that bypass MITM (add / delete / enable / disable) |
 | `/api/server`            | GET      | proxy + DNS listener status (enabled / listen / running) |
 | `/api/server/config`     | POST     | start/stop or rebind the proxy & DNS listeners live (persisted) |
@@ -274,12 +303,49 @@ JSON API (all on `admin_listen`):
 | `/ca-cert.pem`           | GET      | download the active CA                         |
 
 Bind it to `127.0.0.1` only (the default) — it exposes controls. Set
-`PROXY_ADMIN_LISTEN=""` to disable it entirely (which also turns off the
-live-DOM cosmetic runtime, since it has nothing left to ask).
+`WEB_SERVER_LISTEN=""` to disable it entirely.
 
-`/api/cosmetic` is the one endpoint that answers cross-origin, because the page
-calling it sits on someone else's domain. It only reads filter rules — it
-changes nothing and exposes no controls. Every other endpoint stays same-origin.
+Every endpoint here is same-origin, for the dashboard only. The questions a
+filtered page asks do not come here at all: they go to the page's own address,
+under a path adblock reserves, and adblock answers them as the request passes
+through the proxy. See [Adblock's own endpoints](#adblocks-own-endpoints).
+
+---
+
+## Adblock's own endpoints
+
+The scripts adblock puts into a page have questions it has to answer after the
+page was served. They ask the page's own address, under a reserved path:
+
+| Path                          | Method | What it answers                                        |
+| ----------------------------- | ------ | ------------------------------------------------------ |
+| `/__abx/cosmetic`             | POST   | generic cosmetic CSS for class/id names a live page grew (`{url,classes,ids}`) |
+| `/__abx/blur-model/<file>`    | GET    | one file of the picture detector's model (`model.json`, `*.bin`) |
+
+So on `https://example.com` the runtime fetches
+`https://example.com/__abx/cosmetic`. The request goes back through the proxy
+like any other, adblock recognises the path and answers it, and it never reaches
+the site.
+
+Why not the admin server, which is where these used to live:
+
+- **Safari and Firefox refused it.** An `https://` page fetching
+  `http://127.0.0.1:8081` is mixed content. Chromium allows it as a special case
+  for loopback; the others do not.
+- **CORS.** A cross-origin answer needs `access-control-allow-origin`. A
+  same-origin one needs nothing.
+- **Other machines.** The old URL was built from the configured admin address,
+  so a phone or laptop using the proxy asked *its own* loopback and found
+  nothing. The page's own address is right for whoever is browsing.
+
+Matching happens before any filter rule is consulted, so no blocklist can shadow
+one of these, and no `$redirect` can stand in for it. It happens whether adblock
+is switched on or off too: a page served while it was on can still ask
+afterwards, and that question carries the page's own class and id names, so it
+must not reach the site.
+
+`src/adblock/routes.rs` holds the prefix and the table. Adding an endpoint is a
+line in `ROUTES` and the function it names; the proxy does not change.
 
 ---
 
@@ -333,9 +399,14 @@ changes nothing and exposes no controls. Every other endpoint stays same-origin.
   page, or one with a single bad byte, is filtered like any other.
 - **Cert-pinned / bypassed hosts.** Some hosts (e.g. Apple's own `*.apple.com`)
   are pinned by the client, so MITM fails; `||host^` rules are enforced at the
-  CONNECT stage instead. Traffic that skips the proxy entirely (HTTP/3/QUIC, OS
-  proxy-bypass lists) can't be filtered here — block those via DNS, `/etc/hosts`,
-  or an app-layer firewall on the client.
+  CONNECT stage instead. A rule that answers differently depending on whether the
+  browser is navigating to the host or fetching from it — `$third-party` and
+  `$domain=` both do — is deliberately not enforced there, because refusing early
+  on a guess means a site that will not load at all. Such a host is only blocked
+  once it can be read inside the tunnel, so on a pinned host it gets through.
+  Traffic that skips the proxy entirely (HTTP/3/QUIC, OS proxy-bypass lists)
+  can't be filtered here — block those via DNS, `/etc/hosts`, or an app-layer
+  firewall on the client.
 
 ---
 
@@ -363,7 +434,7 @@ an element invisible, it cannot take it out of the document, and some
 anti-adblock code checks for presence rather than visibility.
 
 Both need a live page, so adblock puts a small evaluator
-(`src/adblock/procedural_runtime.js`) into the page with the page's own rules
+(`src/adblock/injected/procedural_runtime.js`) into the page with the page's own rules
 already in it — like the cosmetic CSS and the scriptlets, this happens inside
 adblock and the proxy only forwards the result. What a rule means is adblock's
 to decide. The evaluator walks each rule's operator chain against the real DOM, applies
@@ -392,8 +463,8 @@ arrives nearly empty and builds itself in JavaScript, which is most large sites
 now — by the time the ad container exists, the one chance to look has passed.
 
 So adblock also puts in a small script that watches for new elements, batches
-up any class or id name it hasn't asked about, posts them to `/api/cosmetic` on
-the admin server, and applies the CSS that comes back. Names are deduplicated,
+up any class or id name it hasn't asked about, posts them to `/__abx/cosmetic`
+on the page's own address, and applies the CSS that comes back. Names are deduplicated,
 sent at most 500 per request, and the whole thing stops after 20 rounds so a
 page that rewrites itself forever can't ask forever.
 
@@ -401,11 +472,7 @@ Two things to know about it:
 
 - It has its own switch, **Live-DOM runtime**, next to the cosmetic-CSS one and
   on by default — it costs a script tag and a request per page, so it is worth
-  turning off separately from the CSS. It goes in only when that switch is
-  on *and* the admin server is running (`PROXY_ADMIN_LISTEN` non-empty). The
-  endpoint URL is built from the configured admin address, with a wildcard bind
-  treated as loopback — so a browser on a *different machine* than the proxy
-  can't reach it, and only the one-shot scan applies there.
+  turning off separately from the CSS.
 - Because it is an inline script, it strips CSP on the pages it goes into, the
   same way scriptlet injection does. That means CSP can now be stripped with
   scriptlet injection switched off.
@@ -458,7 +525,7 @@ the binary ones survive. Two ways to run it:
   through its own HTTP client, extracts it with `tar`, and runs the converter.
   That last step needs a JS runtime: the proxy uses **[LLRT](https://github.com/awslabs/llrt)**
   (AWS's ~14 MB QuickJS runtime, shipped in the Docker image) if it's on `PATH`,
-  otherwise **Node**. Override the choice with `PROXY_JS_RUNTIME=/path/to/bin`.
+  otherwise **Node**.
 
   > uBO's scriptlets are self-registering ESM modules — the name→source→dependency
   > catalog only exists *after the JS runs* — so this conversion step is
@@ -660,10 +727,13 @@ Covers ad-block match/allow/disabled, `$redirect` body decoding and
 `$removeparam` URL rewriting, runtime list add/rebuild, list-store
 reconciliation (in-memory store), the blocklist fetch flow (canned downloader,
 no network), the request/response/CONNECT pipeline decisions (target, type,
-cosmetic injectability, deny/tunnel/MITM), the IO shell driven in-process through its seams (canned
+cosmetic injectability, deny/tunnel/MITM), which page a request is judged
+against (a navigation as its own source, the page a client was last on, and the
+stand-in used when there is none),
+the IO shell driven in-process through its seams (canned
 upstream/DNS/clock), request-log recording + capture (buffered and streaming),
 DNS upstream parsing/health and listener control, the admin API end-to-end
-in-process, the upstream HTTP client (loopback + redirects), cosmetic CSS
+in-process, the upstream HTTP client (loopback, redirects, HTTP/2 over TLS with connection reuse, WebSocket upgrades, header-name case), cosmetic CSS
 generation (hide, `:style()`, and splitting operator rules out to the
 procedural evaluator), `$csp` header application, beacon re-matching, injection
 into non-UTF-8 pages, the live-DOM runtime and its endpoint, scriptlet

@@ -9,15 +9,15 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use http_body_util::{combinators::BoxBody, BodyExt, Full};
-use hyper::body::Incoming;
+use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response};
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
-use crate::adblock::api::AdBlocker;
+use crate::adblock::api::{AdBlocker, Hangup, Waiting};
 use crate::proxy::error::{Error, Result};
 use crate::proxy::exclusions::ExclusionStore;
 use crate::stats::api::Metric;
@@ -31,6 +31,17 @@ use crate::stats::api::{CaptureSlot, EventKind, Exchange, RequestFacts, SharedSt
 /// name for it, carried on the decision — the proxy only reports it.
 fn request_facts<'a>(plan: &'a pipeline::RequestPlan, req_type: &'a str) -> RequestFacts<'a> {
     RequestFacts { method: &plan.method, req_type, url: &plan.url, host: &plan.host }
+}
+
+/// The address a request came from. It is on the connection, not in the
+/// request, so the proxy is the only one that can see it — Adblock needs it to
+/// tell one client's browsing from another's. Carried as an extension so that
+/// every path a request takes through here keeps it without a signature for it.
+#[derive(Clone, Copy)]
+struct ClientIp(std::net::IpAddr);
+
+fn client_of<B>(req: &Request<B>) -> Option<std::net::IpAddr> {
+    req.extensions().get::<ClientIp>().map(|c| c.0)
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -82,6 +93,88 @@ impl Upstream for HttpClient {
     }
 }
 
+/// The slice of Stats the proxy needs: counters, event log, and opening a
+/// record for a request (which hands back a live handle to attach captured
+/// artifacts to as they arrive). Kept as a trait so Proxy states exactly what
+/// it needs from Stats instead of depending on the whole of it.
+pub trait ProxyEventLog: Send + Sync {
+    fn count(&self, metric: Metric, domain: &str);
+    fn count_block(&self, metric: Metric, domain: &str);
+    fn log_actions(&self) -> bool;
+    fn log_event(&self, kind: EventKind, message: String);
+    fn record_forwarded(&self, facts: RequestFacts<'_>, status: u16, ech: bool) -> Box<dyn ExchangeHandle>;
+    fn record_blocked(&self, facts: RequestFacts<'_>, blocked_by: &str) -> Box<dyn ExchangeHandle>;
+    fn record_failed(&self, facts: RequestFacts<'_>, error: &str) -> Box<dyn ExchangeHandle>;
+    fn record_tunnel(&self, facts: RequestFacts<'_>, attribution: &str) -> Box<dyn ExchangeHandle>;
+}
+
+/// The live handle a `ProxyEventLog::record_*` call hands back: where the proxy
+/// attaches captured artifacts (headers, bodies, scriptlet names) as a
+/// request's response streams through.
+pub trait ExchangeHandle: Send + Sync {
+    fn response_body_cap(&self) -> usize;
+    fn capture_request_body(&self, prefix: &[u8], total: usize, content_encoding: &str);
+    fn capture_response_body(&self, prefix: &[u8], total: usize, content_encoding: &str);
+    fn attach(&self, slot: CaptureSlot, text: Box<dyn FnOnce() -> String + Send>);
+    fn closed(&self, ms: u64);
+}
+
+impl ProxyEventLog for Arc<SharedState> {
+    fn count(&self, metric: Metric, domain: &str) {
+        SharedState::count(self, metric, domain);
+    }
+
+    fn count_block(&self, metric: Metric, domain: &str) {
+        SharedState::count_block(self, metric, domain);
+    }
+
+    fn log_actions(&self) -> bool {
+        SharedState::log_actions(self)
+    }
+
+    fn log_event(&self, kind: EventKind, message: String) {
+        SharedState::log_event(self, kind, message);
+    }
+
+    fn record_forwarded(&self, facts: RequestFacts<'_>, status: u16, ech: bool) -> Box<dyn ExchangeHandle> {
+        Box::new(SharedState::record_forwarded(self, facts, status, ech))
+    }
+
+    fn record_blocked(&self, facts: RequestFacts<'_>, blocked_by: &str) -> Box<dyn ExchangeHandle> {
+        Box::new(SharedState::record_blocked(self, facts, blocked_by))
+    }
+
+    fn record_failed(&self, facts: RequestFacts<'_>, error: &str) -> Box<dyn ExchangeHandle> {
+        Box::new(SharedState::record_failed(self, facts, error))
+    }
+
+    fn record_tunnel(&self, facts: RequestFacts<'_>, attribution: &str) -> Box<dyn ExchangeHandle> {
+        Box::new(SharedState::record_tunnel(self, facts, attribution))
+    }
+}
+
+impl ExchangeHandle for Exchange {
+    fn response_body_cap(&self) -> usize {
+        Exchange::response_body_cap(self)
+    }
+
+    fn capture_request_body(&self, prefix: &[u8], total: usize, content_encoding: &str) {
+        Exchange::capture_request_body(self, prefix, total, content_encoding);
+    }
+
+    fn capture_response_body(&self, prefix: &[u8], total: usize, content_encoding: &str) {
+        Exchange::capture_response_body(self, prefix, total, content_encoding);
+    }
+
+    fn attach(&self, slot: CaptureSlot, text: Box<dyn FnOnce() -> String + Send>) {
+        Exchange::attach(self, slot, text);
+    }
+
+    fn closed(&self, ms: u64) {
+        Exchange::closed(self, ms);
+    }
+}
+
 // Concrete error type for the hyper services below. Using `BoxError` directly
 // trips rustc's "implementation of `From` is not general enough" higher-ranked
 // lifetime bug in `serve_connection`; the newtype sidesteps it.
@@ -115,7 +208,7 @@ struct Inner {
     adblock: Arc<AdBlocker>,
     exclusions: Arc<ExclusionStore>,
     ca: Arc<CertAuthority>,
-    state: Arc<SharedState>,
+    state: Box<dyn ProxyEventLog>,
     client: Arc<dyn Upstream>,
     blackhole: BlackholeProbe,
 }
@@ -130,14 +223,14 @@ impl Proxy {
         egress: Arc<crate::proxy::egress::EgressPolicy>,
     ) -> Self {
         let resolver = Arc::new(EgressResolver(egress));
-        Self::with_seams(adblock, exclusions, ca, state, client, resolver)
+        Self::with_seams(adblock, exclusions, ca, Box::new(state), client, resolver)
     }
 
     pub(crate) fn with_seams(
         adblock: Arc<AdBlocker>,
         exclusions: Arc<ExclusionStore>,
         ca: Arc<CertAuthority>,
-        state: Arc<SharedState>,
+        state: Box<dyn ProxyEventLog>,
         client: Arc<dyn Upstream>,
         resolver: Arc<dyn Resolver>,
     ) -> Self {
@@ -183,13 +276,15 @@ impl Proxy {
         let proxy = self.clone();
         let served = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = served.clone();
-        let service = service_fn(move |req| {
+        let service = service_fn(move |mut req: Request<Incoming>| {
             let proxy = proxy.clone();
             seen.store(true, std::sync::atomic::Ordering::Relaxed);
+            req.extensions_mut().insert(ClientIp(peer.ip()));
             async move { proxy.dispatch(req).await }
         });
         let mut blocked_drop = false;
         if let Err(e) = hyper::server::conn::http1::Builder::new()
+            .preserve_header_case(true)
             .serve_connection(io, service)
             .with_upgrades()
             .await
@@ -243,7 +338,8 @@ impl Proxy {
         if !req_body.is_empty() {
             exchange.capture_request_body(req_body, req_body.len(), enc);
         }
-        exchange.attach(CaptureSlot::ReqHeaders, || req_hdrs.to_string());
+        let req_hdrs = req_hdrs.to_string();
+        exchange.attach(CaptureSlot::ReqHeaders, Box::new(move || req_hdrs));
     }
 
     async fn handle_connect(
@@ -256,11 +352,12 @@ impl Proxy {
             .map(|a| a.to_string())
             .ok_or("CONNECT without authority")?;
         let state = &self.inner.state;
+        let client = client_of(&req);
 
         let plan = pipeline::plan_connect(
             &authority,
             |host| {
-                let decision = self.inner.adblock.check_host("https", host);
+                let decision = self.inner.adblock.check_host("https", host, client);
                 decision.blocked.then(|| decision.attribution.display())
             },
             |host| self.inner.exclusions.matching(host),
@@ -300,7 +397,7 @@ impl Proxy {
                     let io = TokioIo::new(upgraded);
                     if blind {
                         let _ = proxy.blind_tunnel(io, &authority).await;
-                    } else if let Err(e) = proxy.mitm(io, &host).await {
+                    } else if let Err(e) = proxy.mitm(io, &host, client).await {
                         tracing::warn!(%host, error = %e, "could not start MITM (certificate setup failed)");
                     }
                     let ms = opened.elapsed().as_millis() as u64;
@@ -319,7 +416,7 @@ impl Proxy {
         Ok(Response::new(empty_body()))
     }
 
-    async fn mitm<S>(&self, stream: S, host: &str) -> Result<()>
+    async fn mitm<S>(&self, stream: S, host: &str, client: Option<std::net::IpAddr>) -> Result<()>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
@@ -345,12 +442,17 @@ impl Proxy {
         let tls_io = TokioIo::new(tls);
 
         let proxy = self.clone();
-        let service = service_fn(move |req| {
+        let service = service_fn(move |mut req: Request<Incoming>| {
             let proxy = proxy.clone();
+            if let Some(client) = client {
+                req.extensions_mut().insert(ClientIp(client));
+            }
             async move { proxy.handle_forward(req, true).await.map_err(ProxyError::from) }
         });
         if let Err(e) = hyper::server::conn::http1::Builder::new()
+            .preserve_header_case(true)
             .serve_connection(tls_io, service)
+            .with_upgrades()
             .await
         {
             if !is_routine_close(&e) {
@@ -392,18 +494,26 @@ impl Proxy {
 
         // Adblock reads the request as it arrived and answers what happens to
         // it, including what kind of resource it decided this is.
-        let decision = self.inner.adblock.check_request(&plan.url, &req);
+        let decision = self.inner.adblock.check_request(&plan.url, &req, client_of(&req));
 
         // Collect the request up front so blocked and forwarded requests capture
         // their headers and body through the same path. A block happens before
         // the body would otherwise be read, so without this a blocked request
         // would have no stored body.
         let (mut parts, body) = req.into_parts();
+        let client_upgrade = parts.extensions.remove::<hyper::upgrade::OnUpgrade>();
         let req_bytes = body.collect().await.map_err(Into::into)?.to_bytes();
         parts.headers.remove(hyper::header::TRANSFER_ENCODING);
         parts.headers.remove(hyper::header::CONTENT_LENGTH);
         let req_enc = capture::content_encoding(&parts.headers);
         let req_hdrs = capture::headers_text(&parts.headers);
+
+        // Some requests are Adblock asking itself something — the scripts it put
+        // into the page calling home. It answers those; the proxy only sends the
+        // answer on, and never upstream.
+        if let Some(own) = self.inner.adblock.own_response(&decision, &req_bytes) {
+            return Ok(own.map(|b| full_body(Bytes::from(b))));
+        }
 
         if decision.blocked {
             let by = decision.attribution.display();
@@ -420,7 +530,7 @@ impl Proxy {
             // no stand-in to serve: a path-level block gets an answer so the
             // other requests sharing this connection keep working.
             let stand_in = decision.redirect.is_some();
-            if !stand_in && self.inner.adblock.check_host(&plan.scheme, &plan.host).blocked {
+            if !stand_in && decision.host_wide {
                 return Err(Box::new(BlockedDropped));
             }
             if stand_in {
@@ -470,7 +580,7 @@ impl Proxy {
                 if !req_bytes.is_empty() {
                     exchange.capture_request_body(&req_bytes, req_bytes.len(), &req_enc);
                 }
-                exchange.attach(CaptureSlot::ReqHeaders, || req_hdrs);
+                exchange.attach(CaptureSlot::ReqHeaders, Box::new(|| req_hdrs));
                 return Err(e);
             }
         };
@@ -482,16 +592,44 @@ impl Proxy {
         if !req_bytes.is_empty() {
             exchange.capture_request_body(&req_bytes, req_bytes.len(), &req_enc);
         }
-        exchange.attach(CaptureSlot::ReqHeaders, || req_hdrs);
-        exchange.attach(CaptureSlot::RespHeaders, || {
-            format!(
-                "{:?} {}\n{}",
-                upstream.version(),
-                upstream.status(),
-                capture::headers_text(upstream.headers())
-            )
-        });
+        exchange.attach(CaptureSlot::ReqHeaders, Box::new(|| req_hdrs));
+        let resp_version = upstream.version();
+        let resp_status = upstream.status();
+        let resp_headers = upstream.headers().clone();
+        exchange.attach(
+            CaptureSlot::RespHeaders,
+            Box::new(move || format!("{resp_version:?} {resp_status}\n{}", capture::headers_text(&resp_headers))),
+        );
+        if upstream.status() == hyper::StatusCode::SWITCHING_PROTOCOLS {
+            if let Some(client_upgrade) = client_upgrade {
+                return Ok(self.splice_upgraded(upstream, client_upgrade, &plan.url, &decision, exchange));
+            }
+        }
         self.filter_response(upstream, &plan.url, &decision, exchange).await
+    }
+
+    /// The server agreed to switch protocols (a WebSocket): send its `101` on,
+    /// then carry bytes both ways until either side closes. The response still
+    /// goes past Adblock; only its body is skipped, as a `101` has none.
+    fn splice_upgraded(
+        &self,
+        mut upstream: Response<ResBody>,
+        client: hyper::upgrade::OnUpgrade,
+        url: &str,
+        decision: &crate::adblock::api::BlockDecision,
+        exchange: Box<dyn ExchangeHandle>,
+    ) -> Response<ResBody> {
+        let server = hyper::upgrade::on(&mut upstream);
+        let (mut parts, _) = upstream.into_parts();
+        self.inner.adblock.filter_response(url, decision, &mut parts, None, &Hangup::default());
+        tokio::spawn(async move {
+            let opened = std::time::Instant::now();
+            if let (Ok(client), Ok(server)) = (client.await, server.await) {
+                let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(client), &mut TokioIo::new(server)).await;
+            }
+            exchange.closed(opened.elapsed().as_millis() as u64);
+        });
+        Response::from_parts(parts, empty_body())
     }
 
     /// Run the upstream response past Adblock and forward what it hands back.
@@ -502,7 +640,7 @@ impl Proxy {
         resp: Response<ResBody>,
         url: &str,
         decision: &crate::adblock::api::BlockDecision,
-        exchange: Exchange,
+        exchange: Box<dyn ExchangeHandle>,
     ) -> std::result::Result<Response<ResBody>, BoxError> {
         let adblock = &self.inner.adblock;
         let buffer = adblock.reads_body(decision, resp.status().as_u16(), resp.headers());
@@ -511,26 +649,51 @@ impl Proxy {
 
         if !buffer {
             // Header-only work — a `$csp` rule — still belongs to Adblock.
-            adblock.filter_response(url, decision, &mut parts, None);
+            adblock.filter_response(url, decision, &mut parts, None, &Hangup::default());
             let captured = capture::stream_response(exchange, body, resp_enc);
             return Ok(Response::from_parts(parts, captured.boxed()));
         }
 
         let collected = body.collect().await?.to_bytes();
         exchange.capture_response_body(&collected, collected.len(), &resp_enc);
-        let edit = adblock.filter_response(url, decision, &mut parts, Some(&collected));
+        // Held until the reply is built. If the client drops this request, the
+        // future is dropped with it and the hang-up stops Adblock's work.
+        let waiting = Waiting::new();
+        let hangup = waiting.hangup();
+        let (adblock, work_url, decision) = (adblock.clone(), url.to_string(), decision.clone());
+        let (edit, parts, collected) = tokio::task::spawn_blocking(move || {
+            let edit = adblock.filter_response(&work_url, &decision, &mut parts, Some(&collected), &hangup);
+            (edit, parts, collected)
+        })
+        .await?;
         if !edit.scriptlets.is_empty() {
             let names = edit.scriptlets.join(", ");
             tracing::info!(%url, scriptlets = %names, "scriptlets injected");
-            exchange.attach(CaptureSlot::Scriptlets, || names.clone());
+            exchange.attach(CaptureSlot::Scriptlets, Box::new(move || names));
+        }
+        if !edit.injected.is_empty() {
+            let names = edit.injected.join(", ");
+            tracing::info!(%url, injected = %names, "blur");
+            exchange.attach(CaptureSlot::Injected, Box::new(move || names));
         }
         let out = edit.body.map_or(collected, Bytes::from);
-        Ok(Response::from_parts(parts, full_body(out)))
+        Ok(Response::from_parts(parts, chunked_body(out)))
     }
 }
 
 fn empty_body() -> ResBody {
     Full::new(Bytes::new()).map_err(|e| match e {}).boxed()
+}
+
+/// A body already held in memory, sent on in pieces so the client gets a
+/// streamed reply rather than one block.
+fn chunked_body(bytes: Bytes) -> ResBody {
+    const CHUNK: usize = 16 * 1024;
+    let len = bytes.len();
+    let frames = (0..len)
+        .step_by(CHUNK)
+        .map(move |at| Ok::<_, BodyError>(Frame::data(bytes.slice(at..(at + CHUNK).min(len)))));
+    StreamBody::new(futures_util::stream::iter(frames)).boxed()
 }
 
 fn full_body(bytes: Bytes) -> ResBody {
@@ -694,9 +857,7 @@ mod tests {
         }
     }
 
-    /// An Adblock built for these tests. It has no admin endpoint, so no
-    /// live-DOM runtime goes into a page unless the test asks for one with
-    /// `set_admin_endpoint`.
+    /// An Adblock built for these tests.
     fn blocker(rules: &[&str], scriptlet_resources: std::path::PathBuf) -> Arc<AdBlocker> {
         let cfg = AdblockConfig {
             enabled: true,
@@ -719,6 +880,18 @@ mod tests {
         proxy_with_adblock(blocker(rules, std::path::PathBuf::new()), client, resolver)
     }
 
+    /// A proxy with the live-DOM runtime switched off, so cosmetic CSS is the
+    /// only thing that goes into a page and no script of ours does.
+    fn css_only_proxy(
+        rules: &[&str],
+        client: Arc<dyn Upstream>,
+        resolver: Arc<dyn Resolver>,
+    ) -> (Proxy, Arc<SharedState>) {
+        let adblock = blocker(rules, std::path::PathBuf::new());
+        adblock.set_decisions(br#"{"runtime": false}"#).unwrap();
+        proxy_with_adblock(adblock, client, resolver)
+    }
+
     fn proxy_with_adblock(
         adblock: Arc<AdBlocker>,
         client: Arc<dyn Upstream>,
@@ -726,9 +899,7 @@ mod tests {
     ) -> (Proxy, Arc<SharedState>) {
         let state = Arc::new(SharedState::new(
             StaticInfo {
-                version: "test".into(),
                 listen: String::new(),
-                admin_listen: String::new(),
                 started: std::time::Instant::now(),
             },
             &LoggingConfig {
@@ -742,7 +913,7 @@ mod tests {
         let exclusions = Arc::new(ExclusionStore::load(
             std::path::PathBuf::from("/nonexistent-for-tests/excluded-domains.conf"),
         ));
-        let proxy = Proxy::with_seams(adblock, exclusions, ca, state.clone(), client, resolver);
+        let proxy = Proxy::with_seams(adblock, exclusions, ca, Box::new(state.clone()), client, resolver);
         (proxy, state)
     }
 
@@ -852,6 +1023,39 @@ mod tests {
         assert!(recs[0].req_headers.contains("accept: */*"));
     }
 
+    /// The address a request came from only exists on the connection, so the
+    /// proxy has to carry it to Adblock for Adblock to tell one client's
+    /// browsing from another's. Here the exception only applies on
+    /// `news.example`, and the only thing that says this client is on it is the
+    /// page load that went past first.
+    #[tokio::test]
+    async fn the_client_address_reaches_adblock_and_names_the_page() {
+        let upstream = CannedUpstream::new(StatusCode::OK, vec![], b"");
+        let (proxy, _state) = test_proxy(
+            &["||ads.example.com^", "@@||ads.example.com^$domain=news.example"],
+            upstream,
+            FixedResolver::to(&["93.184.216.34:80"]),
+        );
+        let from = |url: &str, dest: &str| {
+            let mut req = get(url, &[("accept", "*/*"), ("sec-fetch-dest", dest)]);
+            req.extensions_mut().insert(ClientIp(std::net::IpAddr::from([10, 0, 0, 7])));
+            req
+        };
+
+        let unknown = get("http://ads.example.com/ad.js", &[("accept", "*/*")]);
+        assert!(
+            proxy.handle_forward(unknown, false).await.is_err(),
+            "a client we know nothing about is on no page the exception names"
+        );
+
+        proxy.handle_forward(from("http://news.example/", "document"), false).await.unwrap();
+        let resp = proxy
+            .handle_forward(from("http://ads.example.com/ad.js", "script"), false)
+            .await
+            .expect("on news.example the exception applies, so nothing is blocked");
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
     #[tokio::test]
     async fn host_block_still_drops_the_connection() {
         // The whole host is blocked, so the connection is dropped as before.
@@ -865,6 +1069,76 @@ mod tests {
         let req = get("http://blocked.example/ads/tracker.js", &[("accept", "*/*")]);
         let err = proxy.handle_forward(req, false).await.unwrap_err();
         assert!(err.is::<BlockedDropped>(), "a fully blocked host drops the connection: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_websocket_upgrade_is_spliced_through_the_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = origin.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(request.contains("upgrade: websocket"), "the upgrade must reach the origin: {request}");
+            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n")
+                .await
+                .unwrap();
+            let n = s.read(&mut buf).await.unwrap();
+            s.write_all(&buf[..n]).await.unwrap();
+        });
+
+        let (proxy, _state) = test_proxy(
+            &[],
+            Arc::new(HttpClient::new()),
+            FixedResolver::to(&["93.184.216.34:80"]),
+        );
+        let listener = Proxy::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(proxy.accept_loop(listener));
+
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{origin_port}/socket HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\
+                     Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(client.read_u8().await.unwrap());
+        }
+        assert!(head.starts_with(b"HTTP/1.1 101"), "{}", String::from_utf8_lossy(&head));
+
+        client.write_all(b"ping").await.unwrap();
+        let mut echoed = [0u8; 4];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping");
+    }
+
+    #[tokio::test]
+    async fn a_websocket_rule_blocks_the_upgrade_before_it_goes_upstream() {
+        let upstream = CannedUpstream::new(StatusCode::SWITCHING_PROTOCOLS, vec![], b"");
+        let (proxy, _state) = test_proxy(
+            &["||ws.example/socket$websocket"],
+            upstream.clone(),
+            FixedResolver::to(&["93.184.216.34:80"]),
+        );
+
+        let req = get(
+            "http://ws.example/socket",
+            &[("connection", "Upgrade"), ("upgrade", "websocket")],
+        );
+        if let Ok(resp) = proxy.handle_forward(req, false).await {
+            assert_ne!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        }
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
     }
 
     /// The close log is suppressed by finding `BlockedDropped` in the error hyper
@@ -1020,13 +1294,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_edited_page_is_sent_back_in_chunks() {
+        let page: &'static [u8] = Box::leak(
+            [b"<html><head></head><body>".as_slice(), &[b'x'; 40_000], b"</body></html>"]
+                .concat()
+                .into_boxed_slice(),
+        );
+        let upstream = CannedUpstream::new(StatusCode::OK, vec![("content-type", "text/html")], page);
+        let (proxy, _state) = test_proxy(
+            &["example.com##.ad-banner"],
+            upstream,
+            FixedResolver::to(&["93.184.216.34:80"]),
+        );
+
+        let req = get("http://example.com/", &[("accept", "text/html")]);
+        let mut body = proxy.handle_forward(req, false).await.unwrap().into_body();
+        let (mut chunks, mut all) = (0, Vec::new());
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                chunks += 1;
+                all.extend_from_slice(&data);
+            }
+        }
+        assert!(chunks > 1, "one block, not a stream: {chunks} chunk");
+        let html = String::from_utf8(all).unwrap();
+        assert!(html.contains(".ad-banner{display:none !important}"), "still edited");
+        assert!(html.ends_with("</body></html>"));
+    }
+
+    #[tokio::test]
     async fn a_page_without_procedural_rules_gets_no_evaluator() {
         let upstream = CannedUpstream::new(
             StatusCode::OK,
             vec![("content-type", "text/html")],
             b"<html><head></head><body>x</body></html>",
         );
-        let (proxy, _state) = test_proxy(
+        let (proxy, _state) = css_only_proxy(
             &["example.com##.ad-banner"],
             upstream,
             FixedResolver::to(&["93.184.216.34:80"]),
@@ -1050,7 +1353,7 @@ mod tests {
             ],
             b"<html><head></head><body>x</body></html>",
         );
-        let (proxy, _state) = test_proxy(
+        let (proxy, _state) = css_only_proxy(
             &["$csp=worker-src 'none',domain=example.com"],
             upstream,
             FixedResolver::to(&["93.184.216.34:80"]),
@@ -1071,6 +1374,68 @@ mod tests {
         );
     }
 
+    /// The question the injected runtime asks goes to the page's own address,
+    /// so it arrives here like any other request. Adblock recognises the path
+    /// and answers it; the site never sees it.
+    #[tokio::test]
+    async fn adblocks_own_endpoint_is_answered_and_never_forwarded() {
+        let upstream = CannedUpstream::new(
+            StatusCode::OK,
+            vec![("content-type", "text/html")],
+            b"the site's own 404",
+        );
+        let (proxy, _state) = test_proxy(
+            &["##.adsbox"],
+            upstream.clone(),
+            FixedResolver::to(&["93.184.216.34:80"]),
+        );
+
+        let req = post(
+            "http://example.com/__abx/cosmetic",
+            &[("content-type", "application/json")],
+            br#"{"url": "https://example.com/feed", "classes": ["adsbox"], "ids": []}"#,
+        );
+        let resp = proxy.handle_forward(req, false).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("content-type").unwrap(),
+            "application/json",
+            "the route names its own content type"
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(v["css"].as_str().unwrap().contains(".adsbox{display:none !important}"), "{v}");
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 0, "the site must never see it");
+
+        // A reserved path Adblock has no answer for is still Adblock's, and is
+        // refused here rather than passed on.
+        let req = get("http://example.com/__abx/blur-model/nope.txt", &[]);
+        let resp = proxy.handle_forward(req, false).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// A filter list must not be able to take one of Adblock's own endpoints
+    /// away from it, by blocking it or by standing in for it.
+    #[tokio::test]
+    async fn no_rule_can_shadow_adblocks_own_endpoint() {
+        let upstream = CannedUpstream::new(StatusCode::OK, vec![], b"");
+        let (proxy, _state) = test_proxy(
+            &["||example.com^", "/__abx/*$redirect=noopjs"],
+            upstream.clone(),
+            FixedResolver::to(&["93.184.216.34:80"]),
+        );
+
+        let req = post(
+            "http://example.com/__abx/cosmetic",
+            &[("content-type", "application/json")],
+            br#"{"url": "https://example.com/feed", "classes": ["adsbox"], "ids": []}"#,
+        );
+        let resp = proxy.handle_forward(req, false).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "not blocked and not stood in for");
+        assert_eq!(resp.headers().get("content-type").unwrap(), "application/json");
+    }
+
     #[tokio::test]
     async fn the_live_dom_runtime_is_injected_and_takes_the_csp_with_it() {
         let upstream = CannedUpstream::new(
@@ -1082,7 +1447,6 @@ mod tests {
             b"<html><head></head><body>x</body></html>",
         );
         let adblock = blocker(&["example.com##.ad-banner"], std::path::PathBuf::new());
-        adblock.set_admin_endpoint("127.0.0.1:8081");
         let (proxy, _state) =
             proxy_with_adblock(adblock, upstream, FixedResolver::to(&["93.184.216.34:80"]));
 
@@ -1094,33 +1458,8 @@ mod tests {
         );
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let html = std::str::from_utf8(&body).unwrap();
-        assert!(html.contains("http://127.0.0.1:8081/api/cosmetic"), "html: {html}");
+        assert!(html.contains("/__abx/cosmetic"), "html: {html}");
         assert!(html.contains("MutationObserver"), "html: {html}");
-        assert!(html.contains(".ad-banner{display:none !important}"), "html: {html}");
-    }
-
-    #[tokio::test]
-    async fn no_admin_server_means_no_live_dom_runtime() {
-        let upstream = CannedUpstream::new(
-            StatusCode::OK,
-            vec![("content-type", "text/html"), ("content-security-policy", "script-src 'self'")],
-            b"<html><head></head><body>x</body></html>",
-        );
-        let (proxy, _state) = test_proxy(
-            &["example.com##.ad-banner"],
-            upstream,
-            FixedResolver::to(&["93.184.216.34:80"]),
-        );
-
-        let req = get("http://example.com/", &[("accept", "text/html")]);
-        let resp = proxy.handle_forward(req, false).await.unwrap();
-        assert!(
-            resp.headers().get("content-security-policy").is_some(),
-            "CSS-only injection has no script and must leave the CSP alone"
-        );
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        let html = std::str::from_utf8(&body).unwrap();
-        assert!(!html.contains("/api/cosmetic"), "nothing to ask, nothing injected: {html}");
         assert!(html.contains(".ad-banner{display:none !important}"), "html: {html}");
     }
 
@@ -1132,7 +1471,6 @@ mod tests {
             b"<html><head></head><body>x</body></html>",
         );
         let adblock = blocker(&["example.com##.ad-banner"], std::path::PathBuf::new());
-        adblock.set_admin_endpoint("127.0.0.1:8081");
         adblock.set_decisions(br#"{"cosmetic": false}"#).unwrap();
         let (proxy, _state) =
             proxy_with_adblock(adblock, upstream, FixedResolver::to(&["93.184.216.34:80"]));
@@ -1143,7 +1481,7 @@ mod tests {
         let html = std::str::from_utf8(&body).unwrap();
         assert!(!html.contains("display:none"), "html: {html}");
         assert!(
-            html.contains("/api/cosmetic"),
+            html.contains("/__abx/cosmetic"),
             "the runtime has its own switch and stays on: {html}"
         );
     }
@@ -1156,7 +1494,6 @@ mod tests {
             b"<html><head></head><body><div class=\"ad-banner\">ad</div></body></html>",
         );
         let adblock = blocker(&["example.com##.ad-banner"], std::path::PathBuf::new());
-        adblock.set_admin_endpoint("127.0.0.1:8081");
         adblock.set_decisions(br#"{"runtime": false}"#).unwrap();
         let (proxy, _state) =
             proxy_with_adblock(adblock, upstream, FixedResolver::to(&["93.184.216.34:80"]));
@@ -1165,7 +1502,7 @@ mod tests {
         let resp = proxy.handle_forward(req, false).await.unwrap();
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let html = std::str::from_utf8(&body).unwrap();
-        assert!(!html.contains("/api/cosmetic"), "html: {html}");
+        assert!(!html.contains("/__abx/cosmetic"), "html: {html}");
         assert!(
             html.contains("display:none"),
             "the CSS has its own switch and stays on: {html}"
@@ -1253,7 +1590,7 @@ mod tests {
             ],
             b"<html><head></head><body>x</body></html>",
         );
-        let (proxy, _state) = test_proxy(
+        let (proxy, _state) = css_only_proxy(
             &["example.com##.ad-banner"],
             upstream,
             FixedResolver::to(&["93.184.216.34:80"]),

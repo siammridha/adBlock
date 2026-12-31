@@ -1,6 +1,7 @@
 //! Ad blocking: wraps the `adblock` crate engine and owns the filter lists
 //! behind it.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -11,16 +12,20 @@ use adblock::resources::Resource;
 use adblock::Engine;
 
 use error::Result;
+use hangup::Hangup;
 
 pub mod api;
+mod blur_detect;
 mod classify;
 pub mod commands;
 pub mod config;
 mod curation;
 pub mod error;
 pub mod fetch;
+mod hangup;
 pub mod maintenance;
 mod rewrite;
+mod routes;
 mod scriptlets;
 pub mod settings;
 mod store;
@@ -36,10 +41,15 @@ use scriptlets::ScriptletLibrary as Scriptlets;
 pub const CUSTOM_LIST: &str = "custom";
 const CUSTOM_SOURCE: &str = "config + ui";
 
+/// Stands in for the page a request came from when we could not work out which
+/// one that was. `.invalid` is reserved (RFC 2606) and can never appear in a
+/// `$domain=` list, so a rule scoped to named pages correctly does not apply.
+const UNKNOWN_SOURCE: &str = "http://unknown.invalid/";
+
 /// The in-page evaluator for procedural cosmetic rules. What `:has-text` or
 /// `:remove()` means is a filter-rule question, so the rules and the evaluator
 /// that reads them both belong here.
-const PROCEDURAL_RUNTIME: &str = include_str!("procedural_runtime.js");
+const PROCEDURAL_RUNTIME: &str = include_str!("injected/procedural_runtime.js");
 
 /// Loosen rule-tester input into a full URL: the tester accepts bare hosts,
 /// protocol-relative URLs, and bare paths. Owned by adblock because the rule
@@ -62,18 +72,17 @@ struct EngineCore {
     engine: RwLock<Arc<Engine>>,
     lists: Mutex<Vec<ListEntry>>,
     scriptlets: Scriptlets,
-    /// Where the compiled engine is cached, as the list store reports it.
-    engine_cache: Option<std::path::PathBuf>,
+    engine_cache: Option<Arc<EngineCache>>,
 }
 
 impl EngineCore {
     fn rebuild(&self, lists: &[ListEntry]) {
         let resources = self.scriptlets.resources();
-        let (engine, unsaved) = build_engine(lists, &resources, self.engine_cache.as_deref());
+        let (engine, unsaved) = build_engine(lists, &resources, self.engine_cache.as_ref().map(|c| c.path.as_path()));
         let engine = Arc::new(engine);
         *self.engine.write().expect("engine lock") = engine.clone();
-        if let (Some(path), Some(key)) = (self.engine_cache.clone(), unsaved) {
-            cache_engine_in_background(path, key, engine);
+        if let Some(cache) = &self.engine_cache {
+            cache.save_in_background(unsaved, engine);
         }
     }
 
@@ -95,11 +104,34 @@ pub struct AdBlocker {
     /// and what it puts into a page. Adblock's own switches — the caller hands
     /// over a request or a response and never asks for a rule to be applied.
     decisions: settings::DecisionPolicy,
-    /// The live-DOM cosmetic script, built once from the admin address the root
-    /// wiring hands over. Unset (or `None`) means no admin server for a page to
-    /// ask, so nothing is injected.
-    runtime: std::sync::OnceLock<Option<String>>,
+    /// Where the picture detector's weights live. Adblock's own directory,
+    /// because there is no CDN for this model — it is HaramBlur's, unpacked
+    /// from the extension.
+    blur_model_dir: std::path::PathBuf,
+    /// The server-side blur prototype's model, loaded on first use rather
+    /// than at startup — most installs never turn `blur_server` on. `None`
+    /// once loading has been tried and failed, so a broken or absent model
+    /// is not retried on every image.
+    blur_model: std::sync::OnceLock<Option<blur_detect::BlurModel>>,
+    /// Where Adblock reports the server-blur's throughput. Set once by the
+    /// root after construction (`set_stats`) — every call site that builds an
+    /// `AdBlocker` for a test never needs to supply one, and a count is
+    /// simply skipped until it is set.
+    stats: std::sync::OnceLock<Arc<dyn maintenance::AdblockEventLog>>,
+    /// The page each client is currently on, by the address it asked from.
+    /// uBO knows the tab a request belongs to; here the only thing that says so
+    /// is the page load that went past moments before, on the same connection.
+    /// Kept for a few minutes so a CONNECT — which carries no page of its own —
+    /// and a frame whose referer was withheld both have something to be judged
+    /// against.
+    pages: Mutex<HashMap<std::net::IpAddr, (String, std::time::Instant)>>,
 }
+
+/// How long a client's page stands in for the page a later request came from.
+const PAGE_TAG_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How many clients to remember before dropping the stale ones.
+const PAGE_TAG_CAP: usize = 256;
 
 #[derive(Clone, Debug)]
 pub struct ListEntry {
@@ -122,8 +154,14 @@ impl ListEntry {
     }
 }
 
+#[derive(Clone)]
 pub struct BlockDecision {
     pub blocked: bool,
+    /// The rules take the whole host, not just this one resource on it. The
+    /// caller uses it to choose between dropping the connection and answering
+    /// on it, so that a path-level block leaves the other requests sharing the
+    /// connection working. Only meaningful when `blocked`.
+    pub host_wide: bool,
     pub attribution: BlockAttribution,
     /// What to serve instead of the blocked resource, from a `$redirect` or
     /// `$redirect-rule` option. Only ever set when `blocked` is true: a
@@ -147,18 +185,31 @@ pub struct BlockDecision {
     /// The `$type` this request was matched as. Adblock names it; the caller
     /// only reports it.
     pub req_type: String,
+    /// One of Adblock's own page-facing endpoints, matched off the URL before
+    /// any rule was consulted. The caller hands the request body back to
+    /// `own_response` and forwards the answer.
+    route: Option<(routes::Handler, String)>,
+    /// Whether the browser is going to render this as a page — a document or
+    /// subdocument request. `wants_body` can be true for other reasons (the
+    /// server-side blur buffering a guessed image), so `filter_response` uses
+    /// this rather than `wants_body` to decide whether the full page-editing
+    /// path (cosmetic CSS, scriptlets, the runtime script) applies.
+    renders_a_page: bool,
 }
 
 impl BlockDecision {
     fn pass() -> Self {
         Self {
             blocked: false,
+            host_wide: false,
             attribution: BlockAttribution { rule: None, list: None },
             redirect: None,
             rewritten_url: None,
             csp: None,
             wants_body: false,
             req_type: String::new(),
+            route: None,
+            renders_a_page: false,
         }
     }
 }
@@ -171,16 +222,31 @@ pub struct ResponseEdit {
     /// Scriptlets that went into the page, for the caller's log. Empty unless
     /// the page was rewritten.
     pub scriptlets: Vec<String>,
+    /// Tags for the caller's log: on a page, which of the blur's two edits
+    /// went in (the runtime script, the blur-on-load stylesheet); on an
+    /// image, the server-side blur's own outcome (`processed`/`clear`/
+    /// `failed`) and its head count (`men:N`, `women:N`, `person:N`).
+    pub injected: Vec<String>,
+}
+
+/// A server-blur outcome tag plus the head counts that go with it, for
+/// `edit_image`'s three return paths.
+fn tagged(body: Option<Vec<u8>>, outcome: &str, counts: &[String]) -> ResponseEdit {
+    let mut injected = vec![outcome.to_string()];
+    injected.extend_from_slice(counts);
+    ResponseEdit { body, scriptlets: Vec::new(), injected }
 }
 
 /// A stand-in body for a blocked request: a neutered copy of the real resource
 /// (an analytics script that does nothing, an empty image) so the page's own
 /// code keeps running instead of tripping over a missing file.
+#[derive(Clone)]
 pub struct Redirect {
     pub mime: String,
     pub body: Vec<u8>,
 }
 
+#[derive(Clone)]
 pub struct BlockAttribution {
     pub rule: Option<String>,
     pub list: Option<String>,
@@ -250,13 +316,13 @@ pub fn with_store(
         text,
     });
 
-    let engine_cache = store.engine_cache();
+    let engine_cache = store.engine_cache().map(EngineCache::new);
     let started = std::time::Instant::now();
-    let (engine, unsaved) = build_engine(&lists, &scriptlets.resources(), engine_cache.as_deref());
+    let (engine, unsaved) = build_engine(&lists, &scriptlets.resources(), engine_cache.as_ref().map(|c| c.path.as_path()));
     tracing::info!(ms = started.elapsed().as_millis(), "engine ready");
     let engine = Arc::new(engine);
-    if let (Some(path), Some(key)) = (engine_cache.clone(), unsaved) {
-        cache_engine_in_background(path, key, engine.clone());
+    if let Some(cache) = &engine_cache {
+        cache.save_in_background(unsaved, engine.clone());
     }
     let core = Arc::new(EngineCore {
         enabled: cfg.enabled,
@@ -269,7 +335,10 @@ pub fn with_store(
         Arc::new(AdBlocker {
             core: core.clone(),
             decisions: settings::DecisionPolicy::load(cfg.settings_path()),
-            runtime: std::sync::OnceLock::new(),
+            blur_model_dir: cfg.blur_model_dir(),
+            blur_model: std::sync::OnceLock::new(),
+            stats: std::sync::OnceLock::new(),
+            pages: Mutex::new(HashMap::new()),
         }),
         Arc::new(ListCuration::new(core, store)),
     ))
@@ -283,13 +352,49 @@ impl AdBlocker {
         self.core.enabled && self.decisions.settings().enabled
     }
 
+    /// Where to report the server-blur's throughput. Called once, by the root,
+    /// after construction — every request path that runs before this is called
+    /// simply skips the count.
+    pub fn set_stats(&self, stats: Arc<dyn maintenance::AdblockEventLog>) {
+        let _ = self.stats.set(stats);
+    }
+
     /// What happens to this request, as it arrived. Adblock reads the resource
     /// type and the page it came from off the request itself — both are things
-    /// filter rules match on, so neither is the caller's to decide.
-    pub fn check_request<B>(&self, url: &str, req: &hyper::Request<B>) -> BlockDecision {
+    /// filter rules match on, so neither is the caller's to decide. `client` is
+    /// the address the request came from, which is not in the request and only
+    /// the caller can know; Adblock uses it to remember which page that client
+    /// is on, and works out the source page itself.
+    pub fn check_request<B>(
+        &self,
+        url: &str,
+        req: &hyper::Request<B>,
+        client: Option<std::net::IpAddr>,
+    ) -> BlockDecision {
+        // Adblock's own endpoints are recognised before anything else looks at
+        // the request, so no filter list can shadow one and none of them ever
+        // reaches the site.
+        if let Some((handler, rest)) = routes::match_url(url) {
+            return BlockDecision {
+                route: Some((handler, rest.to_string())),
+                ..BlockDecision::pass()
+            };
+        }
         let req_type = classify::request_type(req);
-        let source = classify::source_url(req, url, &req_type);
+        // A frame whose referer was withheld leaves `source_url` empty. The page
+        // this client is on is the nearest thing to the parent uBO would use.
+        let mut source = classify::source_url(req, url, &req_type);
+        if source.is_empty() {
+            source = self.page_for(client);
+        }
         let decision = self.check(url, &source, &req_type);
+        // Only a page that is actually going to load becomes the client's page,
+        // and only a top-level one — a frame has a parent, so letting one in
+        // here would make an ad frame the page every later request is judged
+        // against.
+        if req_type == "document" && !decision.blocked {
+            self.remember_page(client, url);
+        }
         // A `navigator.sendBeacon()` call arrives as an ordinary no-cors POST,
         // so it was matched above as a `fetch`. Most `$ping` rules name only
         // that type, and would miss it. Ask a second time as a `ping` — but
@@ -306,18 +411,73 @@ impl AdBlocker {
         decision
     }
 
+    /// The page this client is on, if we saw it load recently enough to still
+    /// believe it.
+    fn page_for(&self, client: Option<std::net::IpAddr>) -> String {
+        let Some(client) = client else {
+            return String::new();
+        };
+        let pages = self.pages.lock().expect("pages lock");
+        match pages.get(&client) {
+            Some((url, seen)) if seen.elapsed() < PAGE_TAG_TTL => url.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn remember_page(&self, client: Option<std::net::IpAddr>, url: &str) {
+        let Some(client) = client else { return };
+        let mut pages = self.pages.lock().expect("pages lock");
+        if pages.len() >= PAGE_TAG_CAP {
+            pages.retain(|_, (_, seen)| seen.elapsed() < PAGE_TAG_TTL);
+        }
+        pages.insert(client, (url.to_string(), std::time::Instant::now()));
+    }
+
     /// Whether a rule blocks the host outright — one like `||ads.example^`,
     /// which also matches the host's root document. A rule that only blocks a
     /// specific resource does not.
-    pub fn check_host(&self, scheme: &str, host: &str) -> BlockDecision {
-        self.check(&format!("{scheme}://{host}/"), "", "document")
+    ///
+    /// A CONNECT tunnel is the one place uBO's answer cannot be reproduced: it
+    /// names a host and nothing else, so there is no telling whether the browser
+    /// is about to navigate to it — first-party to itself — or fetch a
+    /// subresource for the page it is already on, which is third-party. A rule
+    /// like `||host^$third-party` says opposite things about the two.
+    ///
+    /// So ask both ways and refuse only when they agree. Anything else opens the
+    /// tunnel, where the per-request check reads the real type and the real
+    /// referer and answers exactly. Refusing early is a guess, and a wrong guess
+    /// here is a site that will not load at all.
+    pub fn check_host(
+        &self,
+        scheme: &str,
+        host: &str,
+        client: Option<std::net::IpAddr>,
+    ) -> BlockDecision {
+        let root = format!("{scheme}://{host}/");
+        let as_navigation = self.check(&root, &root, "document");
+        if !as_navigation.blocked {
+            return BlockDecision::pass();
+        }
+        let from_page = self.check(&root, &self.page_for(client), "document");
+        if from_page.blocked {
+            from_page
+        } else {
+            BlockDecision::pass()
+        }
     }
 
     pub fn check(&self, url: &str, source_url: &str, request_type: &str) -> BlockDecision {
-        BlockDecision {
-            req_type: request_type.to_string(),
-            ..self.match_request(url, source_url, request_type)
-        }
+        let decision = self.match_request(url, source_url, request_type);
+        // Whether the whole host is gone, or only this one resource on it. The
+        // caller drops the connection for the first and answers on it for the
+        // second, and this is the only point where the page the request came
+        // from is known for certain.
+        let host_wide = decision.blocked
+            && match host_root(url) {
+                Some(root) => root == url || self.match_request(&root, source_url, "document").blocked,
+                None => false,
+            };
+        BlockDecision { req_type: request_type.to_string(), host_wide, ..decision }
     }
 
     fn match_request(&self, url: &str, source_url: &str, request_type: &str) -> BlockDecision {
@@ -328,6 +488,15 @@ impl AdBlocker {
         // image has nothing to inject into.
         let renders_a_page = matches!(request_type, "document" | "subdocument");
         let request_type = filter_request_type(request_type);
+        // uBO always has a page to name. Where we have none, name one that
+        // exists but is nobody: an empty source makes the engine *skip* the
+        // `$domain=` check rather than fail it, so a rule written for five sites
+        // we have never visited applies here — including an exception, which
+        // then cancels a plain `||host^` for everyone. A reserved name no
+        // `$domain=` list can contain fails the check instead, leaving the
+        // unscoped rules to decide. `domain=~a.example`, which names no page at
+        // all, still applies, as it should.
+        let source_url = if source_url.is_empty() { UNKNOWN_SOURCE } else { source_url };
         let request = match Request::new(url, source_url, request_type) {
             Ok(r) => r,
             Err(_) => return BlockDecision::pass(),
@@ -337,6 +506,8 @@ impl AdBlocker {
         let allow = self.decisions.settings();
         BlockDecision {
             blocked: result.matched,
+            // Filled in by `check`, which is the only way in here.
+            host_wide: false,
             attribution: self.attribution(result.filter.as_deref()),
             redirect: (result.matched && allow.redirect)
                 .then(|| result.redirect.as_deref().and_then(decode_redirect))
@@ -348,9 +519,18 @@ impl AdBlocker {
             csp: (allow.csp && !result.matched)
                 .then(|| engine.get_csp_directives(&request))
                 .flatten(),
-            wants_body: renders_a_page && !result.matched && allow.injects(),
+            // The server-side blur prototype is the other reason to buffer a
+            // body: it wants a picture's bytes, not to inject into them. Which
+            // request looked like an image is a guess (a script can fetch one
+            // just as well); whether the response actually is one is decided
+            // for real once its headers arrive, in `reads_body`.
+            wants_body: !result.matched
+                && ((renders_a_page && allow.injects())
+                    || (!renders_a_page && allow.blurring_server())),
             // Filled in by `check`, which is the only way in here.
             req_type: String::new(),
+            route: None,
+            renders_a_page,
         }
     }
 
@@ -376,11 +556,56 @@ impl AdBlocker {
             .unwrap_or_else(|_| forbidden())
     }
 
-    /// Where a filtered page sends the questions it has after it was served.
-    /// Root wiring: Adblock embeds the address it is handed, once, at startup.
-    /// Never set means no admin server, so no live-DOM script goes out.
-    pub fn set_admin_endpoint(&self, admin_listen: &str) {
-        let _ = self.runtime.set(rewrite::cosmetic_runtime(admin_listen));
+    /// The answer to one of Adblock's own page-facing endpoints, or `None` for
+    /// an ordinary request. The caller asks once, with the request body it has
+    /// already collected, and forwards whatever comes back without going
+    /// upstream — the same shape as a block with a stand-in body, decided off
+    /// the path instead of off a rule.
+    pub fn own_response(
+        &self,
+        decision: &BlockDecision,
+        body: &[u8],
+    ) -> Option<hyper::Response<Vec<u8>>> {
+        let (handler, rest) = decision.route.as_ref()?;
+        // A reserved path Adblock cannot answer is still Adblock's, so it is
+        // refused here rather than passed on to the site.
+        let Some(served) = handler(self, rest, body) else {
+            return Some(
+                hyper::Response::builder()
+                    .status(hyper::StatusCode::NOT_FOUND)
+                    .body(Vec::new())
+                    .expect("static not-found response is always valid"),
+            );
+        };
+        Some(
+            hyper::Response::builder()
+                .status(hyper::StatusCode::OK)
+                .header(hyper::header::CONTENT_TYPE, served.mime)
+                .header(hyper::header::CACHE_CONTROL, served.cache)
+                .body(served.body)
+                .expect("a route's own headers are always valid"),
+        )
+    }
+
+    /// One file of the picture detector's model, for a filtered page to fetch.
+    /// `None` if the name is not one of the model's files or the file is not
+    /// there — a fresh checkout has no model until one is put in
+    /// `<data>/blur-model/`, and the runtime reports that as a detector that
+    /// would not load.
+    ///
+    /// The name comes off the URL of a request from a page, so it is checked
+    /// here: only the manifest and the weight shards beside it are reachable,
+    /// and a name carrying a path of its own reads nothing.
+    fn blur_model_file(&self, name: &str) -> Option<(Vec<u8>, &'static str)> {
+        let mime = match name {
+            "model.json" => "application/json",
+            n if n.ends_with(".bin") => "application/octet-stream",
+            _ => return None,
+        };
+        if name.contains(['/', '\\']) || name.starts_with('.') {
+            return None;
+        }
+        std::fs::read(self.blur_model_dir.join(name)).ok().map(|b| (b, mime))
     }
 
     /// Apply the request-side rules to the request the caller is about to send:
@@ -410,7 +635,9 @@ impl AdBlocker {
     /// Whether Adblock needs this response's body. The caller buffers the
     /// response only when the answer is yes, and streams it otherwise.
     pub fn reads_body(&self, decision: &BlockDecision, status: u16, headers: &hyper::HeaderMap) -> bool {
-        decision.wants_body && rewrite::response_is_editable(status, headers)
+        decision.wants_body
+            && (rewrite::response_is_editable(status, headers)
+                || rewrite::response_is_blurrable_image(status, headers))
     }
 
     /// Turn the response the server sent into the response to forward.
@@ -424,8 +651,28 @@ impl AdBlocker {
         decision: &BlockDecision,
         parts: &mut hyper::http::response::Parts,
         body: Option<&[u8]>,
+        hangup: &Hangup,
     ) -> ResponseEdit {
-        let edit = body.and_then(|b| self.edit_page(url, parts, b)).unwrap_or_default();
+        let edit = body
+            .and_then(|b| {
+                if rewrite::response_is_image(&parts.headers) {
+                    self.edit_image(parts, b, hangup)
+                } else if decision.renders_a_page {
+                    self.edit_page(url, parts, b)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+        // The blur runtime has to read a picture's pixels to judge it, which a
+        // cross-origin response forbids by default. This is the response side
+        // of that one feature and rides its switch.
+        // With the master switch off nothing is injected, so there is no
+        // runtime to read anything and no reason to loosen the response.
+        let on = self.decisions.settings();
+        if on.enabled && on.blurring() {
+            rewrite::allow_pixel_read(&mut parts.headers);
+        }
         // Appended rather than set, because two CSP headers are enforced
         // together and the site's own policy has to keep applying. This happens
         // after the page edit on purpose — injecting strips the site's CSP so
@@ -463,7 +710,7 @@ impl AdBlocker {
         // a script tag and a request per page, which is worth turning off
         // separately from the CSS.
         let runtime = match on.runtime {
-            true => self.runtime.get().and_then(Option::as_deref).unwrap_or(""),
+            true => rewrite::COSMETIC_RUNTIME_JS.as_str(),
             false => "",
         };
         // Procedural rules — `:has-text`, `:upward`, `:remove()` — are cosmetic
@@ -474,10 +721,17 @@ impl AdBlocker {
             .then(|| self.procedural_injection(url))
             .flatten()
             .unwrap_or_default();
+        // Not a filter rule but the same kind of edit: a script Adblock puts
+        // into the page, on Adblock's own switch. The caller never asks for it.
+        let blur = match on.blurring() {
+            true => rewrite::blur_runtime(&on),
+            false => String::new(),
+        };
         let script = [
             scriptlets.as_ref().map_or("", |i| i.js.as_str()),
             procedural.as_str(),
             runtime,
+            blur.as_str(),
         ]
         .into_iter()
         .filter(|part| !part.is_empty())
@@ -486,13 +740,21 @@ impl AdBlocker {
         // Only the class/id scan needs text, and it can be sloppy about bad
         // bytes: the names it finds are used to look up rules and never written
         // back into the page, so a mangled character just means one rule misses.
-        let css = match on.cosmetic {
+        let mut css = match on.cosmetic {
             true => {
                 let (classes, ids) = rewrite::html_classes_and_ids(&String::from_utf8_lossy(body));
                 self.cosmetic_css(url, &classes, &ids)
             }
             false => String::new(),
         };
+        // Blur media before the runtime has reached it, so nothing flashes
+        // unblurred while the model loads. Only when blur-on-load asks for it;
+        // held-hidden pages fall to the runtime's own class instead.
+        let blur_css = match on.blurring() && on.blur_on_load {
+            true => rewrite::blur_preload_css(&on),
+            false => String::new(),
+        };
+        css.push_str(&blur_css);
         let out = rewrite::inject_into_html(body, &css, &script)?;
         // Any inline script of ours needs the page's CSP out of the way,
         // scriptlet or runtime alike.
@@ -505,7 +767,94 @@ impl AdBlocker {
         Some(ResponseEdit {
             body: Some(out),
             scriptlets: scriptlets.map(|i| i.names).unwrap_or_default(),
+            injected: [("blur script", !blur.is_empty()), ("blur-on-load css", !blur_css.is_empty())]
+                .into_iter()
+                .filter_map(|(name, went_in)| went_in.then(|| name.to_string()))
+                .collect(),
         })
+    }
+
+    /// The server-side blur prototype: look at a picture's own bytes and, if
+    /// somebody the settings want blurred is in it, hand back a blurred copy —
+    /// the whole picture or just the boxes found, per `blur_regions`, grayscale
+    /// per `blur_gray`, same as the browser runtime. `None` before detection
+    /// ever runs — settings off, too big, no model — because there is nothing
+    /// for the caller's log to say yet. Once detection runs, always `Some`,
+    /// tagged with what it found, so a picture nobody was in can be told apart
+    /// from one detection failed on.
+    fn edit_image(
+        &self,
+        parts: &mut hyper::http::response::Parts,
+        body: &[u8],
+        hangup: &Hangup,
+    ) -> Option<ResponseEdit> {
+        let on = self.decisions.settings();
+        if !on.blurring_server() {
+            return None;
+        }
+        if body.len() > rewrite::MAX_IMAGE_BYTES {
+            return None;
+        }
+        if hangup.gone() {
+            return None;
+        }
+        let model = self.blur_model()?;
+        let threshold = blur_detect::score_threshold(on.blur_strictness);
+        let found = model.detect(body, threshold, hangup);
+        // The caller left, so nothing below would be read.
+        if hangup.gone() {
+            return None;
+        }
+        if let Some(stats) = self.stats.get() {
+            stats.count(crate::stats::api::Metric::ImagesProcessed, "");
+        }
+        let found = match found {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(error = %e, "server blur: detection failed, forwarding original");
+                return Some(tagged(None, "failed", &[]));
+            }
+        };
+        let mut counts = blur_detect::count_tags(&found);
+        counts.push(format!("gpu:{}", model.provider()));
+        let boxes = blur_detect::wanted_boxes(&found, on.blur_men, on.blur_women);
+        if boxes.is_empty() {
+            return Some(tagged(None, "clear", &counts));
+        }
+        let result = if on.blur_regions {
+            blur_detect::blur_regions(body, on.blur_amount as u32, on.blur_gray, &boxes, hangup)
+        } else {
+            blur_detect::blur_whole(body, on.blur_amount as u32, on.blur_gray, hangup)
+        };
+        let blurred = match result {
+            Ok(b) => b,
+            Err(_) if hangup.gone() => return None,
+            Err(e) => {
+                tracing::warn!(error = %e, "server blur: blurring failed, forwarding original");
+                return Some(tagged(None, "failed", &counts));
+            }
+        };
+        parts.headers.remove(hyper::header::CONTENT_LENGTH);
+        parts.headers.insert(
+            hyper::header::CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("image/jpeg"),
+        );
+        Some(tagged(Some(blurred), "processed", &counts))
+    }
+
+    /// The prototype's model, loaded the first time it is needed. `None` if
+    /// there is no model to load — a fresh checkout has none until one is put
+    /// in `<data>/blur-model/model.onnx` by hand, same as the browser
+    /// runtime's own weights.
+    fn blur_model(&self) -> Option<&blur_detect::BlurModel> {
+        self.blur_model
+            .get_or_init(|| {
+                let path = self.blur_model_dir.join("model.onnx");
+                blur_detect::BlurModel::load(&path)
+                    .map_err(|e| tracing::warn!(error = %e, path = %path.display(), "server blur: model did not load"))
+                    .ok()
+            })
+            .as_ref()
     }
 
     /// Adblock's own switches, for the settings UI.
@@ -575,7 +924,7 @@ impl AdBlocker {
     /// the page's names — the hostname-specific rules, the custom generic ones,
     /// the `:style()` unbreak rules — already went out with the page itself, so
     /// repeating it on every question would just re-send the whole stylesheet.
-    pub fn cosmetic_css_for_names(&self, url: &str, classes: &[String], ids: &[String]) -> String {
+    fn cosmetic_css_for_names(&self, url: &str, classes: &[String], ids: &[String]) -> String {
         if !self.enabled() || (classes.is_empty() && ids.is_empty()) {
             return String::new();
         }
@@ -688,6 +1037,14 @@ impl AdBlocker {
                 .map(|l| l.name.clone())
         })
     }
+}
+
+/// `https://host/path?q` → `https://host/`. The URL a rule that blocks the whole
+/// host would have to match as well.
+fn host_root(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    (!host.is_empty()).then(|| format!("{scheme}://{host}/"))
 }
 
 fn filter_request_type(req_type: &str) -> &str {
@@ -804,13 +1161,61 @@ fn load_cached_engine(path: &Path, key: u64) -> Option<Engine> {
 /// a list is added, removed, or switched over from the admin UI — so the write
 /// runs on its own thread and nobody waits for it. The engine is already in use
 /// by then; the cache only matters to the next start.
-fn cache_engine_in_background(path: std::path::PathBuf, key: u64, engine: Arc<Engine>) {
-    std::thread::spawn(move || save_cached_engine(&path, key, &engine));
+///
+/// One write runs at a time and only the newest engine waits its turn: each
+/// engine is hundreds of megabytes, and a start that updates several lists
+/// rebuilds it several times over.
+struct EngineCache {
+    /// Where the compiled engine is cached, as the list store reports it.
+    path: std::path::PathBuf,
+    waiting: Mutex<Option<(u64, Arc<Engine>)>>,
+    writing: Mutex<()>,
+}
+
+impl EngineCache {
+    fn new(path: std::path::PathBuf) -> Arc<Self> {
+        remove_unfinished_writes(&path);
+        Arc::new(Self { path, waiting: Mutex::new(None), writing: Mutex::new(()) })
+    }
+
+    /// `unsaved` is `build_engine`'s answer: `None` when the engine came from
+    /// the cache, which also drops an older engine still waiting to replace it.
+    fn save_in_background(self: &Arc<Self>, unsaved: Option<u64>, engine: Arc<Engine>) {
+        *self.waiting.lock().expect("engine cache lock") = unsaved.map(|key| (key, engine));
+        if unsaved.is_none() {
+            return;
+        }
+        let cache = self.clone();
+        std::thread::spawn(move || {
+            let _turn = cache.writing.lock().expect("engine cache write lock");
+            let newest = cache.waiting.lock().expect("engine cache lock").take();
+            if let Some((key, engine)) = newest {
+                save_cached_engine(&cache.path, key, engine);
+            }
+        });
+    }
+}
+
+/// A process killed mid-write leaves its `engine.<key>.tmp` behind, and the next
+/// write has another key, so nothing would ever replace it.
+fn remove_unfinished_writes(path: &Path) {
+    let Some(entries) = path.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("engine.") && name.ends_with(".tmp") {
+            if let Err(e) = std::fs::remove_file(entry.path()) {
+                tracing::warn!(path = %entry.path().display(), error = %e, "removing unfinished engine cache");
+            }
+        }
+    }
 }
 
 /// Best effort: a cache that cannot be written costs startup time and nothing
 /// else, so a failure is logged and the engine is used as built.
-fn save_cached_engine(path: &Path, key: u64, engine: &Engine) {
+fn save_cached_engine(path: &Path, key: u64, engine: Arc<Engine>) {
     // Scriptlet and `$redirect` resources are not part of the serialized form;
     // they are applied to the engine again on the way back in.
     let body = match engine.serialize_raw() {
@@ -820,13 +1225,13 @@ fn save_cached_engine(path: &Path, key: u64, engine: &Engine) {
             return;
         }
     };
+    // The write below is the slow part; a replaced engine need not outlive it.
+    drop(engine);
     let started = std::time::Instant::now();
     let mut buf = key.to_le_bytes().to_vec();
     buf.extend_from_slice(&body);
     // Write beside the target and rename, so an interrupted write leaves the
-    // previous cache in place instead of a half-written one. The name carries the
-    // key, so two rebuilds in quick succession cannot write over each other's
-    // half-finished file — the rename picks a winner instead.
+    // previous cache in place instead of a half-written one.
     let tmp = path.with_extension(format!("{key:x}.tmp"));
     let written = std::fs::write(&tmp, &buf).and_then(|()| std::fs::rename(&tmp, path));
     match written {
@@ -923,7 +1328,7 @@ mod tests {
         // background writer so the test does not race it.
         let (built, unsaved) = build_engine(&lists, &[], Some(&path));
         assert!(hits(&built));
-        save_cached_engine(&path, unsaved.expect("a fresh build must want saving"), &built);
+        save_cached_engine(&path, unsaved.expect("a fresh build must want saving"), Arc::new(built));
         assert!(path.exists(), "the cache should have been written");
         let cached = load_cached_engine(&path, engine_key(&lists)).expect("cache should load");
         assert!(hits(&cached));
@@ -959,6 +1364,43 @@ mod tests {
     }
 
     #[test]
+    fn only_the_newest_engine_is_saved_and_unfinished_writes_are_removed() {
+        let dir = std::env::temp_dir().join(format!("sp-engine-save-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("engine.dat");
+        std::fs::write(dir.join("engine.1a2b.tmp"), b"half").unwrap();
+        std::fs::write(dir.join("easylist.txt"), b"||ads.example.com^").unwrap();
+
+        let cache = EngineCache::new(path.clone());
+        assert!(!dir.join("engine.1a2b.tmp").exists());
+        assert!(dir.join("easylist.txt").exists(), "only unfinished writes go");
+
+        let engine = || Arc::new(Engine::new(false));
+        let replaced = engine();
+        let newest = engine();
+        let turn = cache.writing.lock().unwrap();
+        cache.save_in_background(Some(1), replaced.clone());
+        cache.save_in_background(Some(2), newest.clone());
+        assert_eq!(Arc::strong_count(&replaced), 1, "a replaced engine is let go at once");
+        drop(turn);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(load_cached_engine(&path, 2).is_some());
+
+        // An engine that came from the cache cancels an older one still waiting.
+        let turn = cache.writing.lock().unwrap();
+        cache.save_in_background(Some(3), replaced.clone());
+        cache.save_in_background(None, newest);
+        assert_eq!(Arc::strong_count(&replaced), 1);
+        drop(turn);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn blocks_matching_url() {
         let (b, _) = blocker_with(&["||ads.example.com^"]);
         let d = b.check(
@@ -967,6 +1409,169 @@ mod tests {
             "image",
         );
         assert!(d.blocked);
+    }
+
+    #[test]
+    fn check_host_blocks_a_plain_host_rule_but_not_a_domain_scoped_one() {
+        let (b, _) = blocker_with(&["||ads.example.com^", "||cdn.example.com^$domain=news.example.org"]);
+        assert!(
+            b.check_host("https", "ads.example.com", None).blocked,
+            "a rule with no options blocks a CONNECT outright"
+        );
+        assert!(
+            !b.check_host("https", "cdn.example.com", None).blocked,
+            "a rule scoped to a source page can't be judged with no source page, so a CONNECT must not block on it"
+        );
+    }
+
+    /// A page load, as it reaches `check_request`.
+    fn visit(b: &AdBlocker, url: &str, client: std::net::IpAddr) -> BlockDecision {
+        let req = hyper::Request::builder()
+            .uri(url)
+            .header("sec-fetch-dest", "document")
+            .body(())
+            .unwrap();
+        b.check_request(url, &req, Some(client))
+    }
+
+    fn a_client() -> std::net::IpAddr {
+        std::net::IpAddr::from([10, 0, 0, 7])
+    }
+
+    /// The reported bug. An exception written for five sites nobody here visits
+    /// used to cancel a plain host rule for everyone, because with no page to
+    /// check `$domain=` against the engine skipped the check instead of failing
+    /// it.
+    #[test]
+    fn an_exception_for_other_peoples_pages_does_not_cancel_a_plain_host_rule() {
+        let (b, _) = blocker_with(&[
+            "||ads.example.com^",
+            "@@||ads.example.com^$script,domain=a.example|b.example|c.example",
+        ]);
+
+        assert!(
+            b.check_host("https", "ads.example.com", None).blocked,
+            "with no page at all the scoped exception names nobody, so the plain rule decides"
+        );
+
+        let client = a_client();
+        visit(&b, "https://news.example.org/", client);
+        assert!(
+            b.check_host("https", "ads.example.com", Some(client)).blocked,
+            "and the page this client is actually on is not one the exception names either"
+        );
+
+        assert!(
+            !b.check("https://ads.example.com/x.js", "https://a.example/", "script").blocked,
+            "on a page it does name, the exception still applies"
+        );
+    }
+
+    #[test]
+    fn an_unscoped_exception_applies_even_with_no_page() {
+        let (b, _) = blocker_with(&["||ads.example.com^", "@@||ads.example.com^"]);
+        assert!(!b.check_host("https", "ads.example.com", None).blocked);
+        assert!(!b.check("https://ads.example.com/x.js", "", "script").blocked);
+    }
+
+    /// The stand-in source has to be a URL the engine accepts. If it were not,
+    /// every source-less request would fall out of `match_request` as a pass and
+    /// nothing would be blocked at all.
+    #[test]
+    fn a_request_with_no_page_is_still_matched() {
+        let (b, _) = blocker_with(&["||ads.example.com^"]);
+        assert!(b.check("https://ads.example.com/x.js", "", "script").blocked);
+    }
+
+    #[test]
+    fn a_rule_that_excludes_pages_by_name_still_applies_when_we_know_of_none() {
+        let (b, _) = blocker_with(&["||ads.example.com^$domain=~safe.example"]);
+        assert!(b.check("https://ads.example.com/x.js", "", "script").blocked);
+        assert!(!b.check("https://ads.example.com/x.js", "https://safe.example/", "script").blocked);
+    }
+
+    /// A CONNECT names a host and nothing else, so it could be a navigation to
+    /// that host or a fetch for the page we are already on. `$third-party` says
+    /// opposite things about the two, so the tunnel opens — and the request
+    /// inside it is still blocked, and still takes the whole host with it.
+    #[test]
+    fn a_connect_is_only_refused_when_both_readings_agree() {
+        let (b, _) = blocker_with(&["||track.example^$third-party"]);
+        let client = a_client();
+        visit(&b, "https://news.example.org/", client);
+
+        assert!(
+            !b.check_host("https", "track.example", Some(client)).blocked,
+            "navigating there would be first-party, and uBO would allow it"
+        );
+
+        let inside = b.check("https://track.example/beacon.js", "https://news.example.org/", "script");
+        assert!(inside.blocked, "but a request for the page we are on is third-party");
+        assert!(inside.host_wide, "and the whole host goes, not just this one script");
+    }
+
+    #[test]
+    fn a_path_level_block_does_not_take_the_host_with_it() {
+        let (b, _) = blocker_with(&["||cdn.example.com/ads/"]);
+        let d = b.check("https://cdn.example.com/ads/banner.png", "https://news.example.org/", "image");
+        assert!(d.blocked);
+        assert!(!d.host_wide, "the rest of the host still works, so the connection must stay open");
+    }
+
+    /// A host blocked everywhere except on one page. Whether the tunnel opens
+    /// depends on which page the client is on, and that is the only thing the
+    /// remembered page is for.
+    fn blocked_except_on_news() -> Arc<AdBlocker> {
+        blocker_with(&["||ads.example.com^", "@@||ads.example.com^$domain=news.example.org"]).0
+    }
+
+    #[test]
+    fn the_page_a_client_is_on_is_remembered_but_a_frame_is_not() {
+        let b = blocked_except_on_news();
+        let client = a_client();
+
+        assert!(b.check_host("https", "ads.example.com", Some(client)).blocked);
+
+        let frame = hyper::Request::builder()
+            .uri("https://news.example.org/f")
+            .header("sec-fetch-dest", "iframe")
+            .body(())
+            .unwrap();
+        b.check_request("https://news.example.org/f", &frame, Some(client));
+        assert!(
+            b.check_host("https", "ads.example.com", Some(client)).blocked,
+            "a frame has a parent of its own, so it never becomes the client's page"
+        );
+
+        visit(&b, "https://news.example.org/", client);
+        assert!(
+            !b.check_host("https", "ads.example.com", Some(client)).blocked,
+            "on the page the exception names, the tunnel has to open"
+        );
+    }
+
+    #[test]
+    fn a_blocked_page_never_becomes_the_page_a_client_is_on() {
+        let (b, _) = blocker_with(&[
+            "||news.example.org^",
+            "||ads.example.com^",
+            "@@||ads.example.com^$domain=news.example.org",
+        ]);
+        let client = a_client();
+        assert!(visit(&b, "https://news.example.org/", client).blocked);
+        assert!(b.check_host("https", "ads.example.com", Some(client)).blocked);
+    }
+
+    #[test]
+    fn a_page_we_saw_too_long_ago_is_no_longer_the_page_a_client_is_on() {
+        let b = blocked_except_on_news();
+        let client = a_client();
+        visit(&b, "https://news.example.org/", client);
+        assert!(!b.check_host("https", "ads.example.com", Some(client)).blocked);
+
+        let stale = std::time::Instant::now() - PAGE_TAG_TTL;
+        b.pages.lock().unwrap().insert(client, ("https://news.example.org/".into(), stale));
+        assert!(b.check_host("https", "ads.example.com", Some(client)).blocked);
     }
 
     #[test]
@@ -979,7 +1584,7 @@ mod tests {
         b.set_decisions(br#"{"enabled":false}"#).unwrap();
         assert!(!b.enabled());
         assert!(!b.check(url, "", "image").blocked, "nothing matches with blocking off");
-        assert!(!b.check_host("https", "ads.example.com").blocked);
+        assert!(!b.check_host("https", "ads.example.com", None).blocked);
         assert!(!b.check_dns("ads.example.com").blocked);
         assert!(b.cosmetic_css("https://example.com/", &["ad-slot".into()], &[]).is_empty());
 
@@ -1345,6 +1950,214 @@ mod tests {
         }
     }
 
+    /// The model files are served to whichever page asked, so the name in the
+    /// URL decides which file is read. Only the manifest and the shards beside
+    /// it are reachable, and a name carrying a path of its own reads nothing.
+    #[test]
+    fn only_the_model_files_are_readable_by_name() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sp-blur-model-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(dir.join("blur-model")).unwrap();
+        std::fs::write(dir.join("blur-model").join("model.json"), b"{}").unwrap();
+        std::fs::write(dir.join("blur-model").join("w.bin"), b"weights").unwrap();
+        std::fs::write(dir.join("secret.txt"), b"not yours").unwrap();
+
+        let mut c = cfg(&[]);
+        c.data_dir = dir.clone();
+        let (b, _) = with_store(&c, Arc::new(MemoryListStore::new())).unwrap();
+
+        assert_eq!(b.blur_model_file("model.json").unwrap().1, "application/json");
+        assert_eq!(b.blur_model_file("w.bin").unwrap().0, b"weights");
+        for bad in [
+            "../secret.txt",
+            "../../etc/passwd",
+            "..\\secret.txt",
+            ".hidden.bin",
+            "secret.txt",
+            "",
+            "missing.bin",
+        ] {
+            assert!(b.blur_model_file(bad).is_none(), "{bad} must not be readable");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The blur is one feature made of two edits — a script into the page and a
+    /// permission onto the picture responses — and both hang off one switch.
+    #[test]
+    fn the_blur_switch_puts_the_script_in_and_opens_the_pictures_up() {
+        fn parts(content_type: &str) -> hyper::http::response::Parts {
+            hyper::Response::builder()
+                .header(hyper::header::CONTENT_TYPE, content_type)
+                .body(())
+                .unwrap()
+                .into_parts()
+                .0
+        }
+        let page = b"<html><head></head><body><img src=x></body></html>";
+        let (b, _) = blocker_with(&[]);
+        for (setting, want) in [(r#"{"blur":false}"#, false), (r#"{"blur":true}"#, true)] {
+            b.set_decisions(setting.as_bytes()).unwrap();
+
+            let mut html = parts("text/html");
+            let d = b.check("https://news.test/", "https://news.test/", "document");
+            let edit = b.filter_response("https://news.test/", &d, &mut html, Some(page), &Hangup::default());
+            let out = String::from_utf8(edit.body.unwrap_or_else(|| page.to_vec())).unwrap();
+            assert_eq!(out.contains("abx-blur"), want, "blur={want}, page: {out}");
+
+            let mut img = parts("image/png");
+            let d = b.check("https://news.test/p.png", "https://news.test/", "image");
+            b.filter_response("https://news.test/p.png", &d, &mut img, None, &Hangup::default());
+            assert_eq!(
+                img.headers.contains_key("access-control-allow-origin"),
+                want,
+                "blur={want}: a picture is only opened up while the detector needs it"
+            );
+        }
+    }
+
+    /// The log tag names the blur edits that actually went into the page, so a
+    /// page that came back unblurred can be told apart from one that was never
+    /// touched. The stylesheet only goes in when blur-on-load asks for it.
+    #[test]
+    fn the_log_tag_names_the_blur_edits_that_went_in() {
+        let page = b"<html><head></head><body><img src=x></body></html>";
+        let (b, _) = blocker_with(&[]);
+        for (setting, want) in [
+            (r#"{"blur":false}"#, vec![]),
+            (r#"{"blur":true,"blur_on_load":false}"#, vec!["blur script"]),
+            (r#"{"blur":true,"blur_on_load":true}"#, vec!["blur script", "blur-on-load css"]),
+        ] {
+            b.set_decisions(setting.as_bytes()).unwrap();
+            let mut html = hyper::Response::builder()
+                .header(hyper::header::CONTENT_TYPE, "text/html")
+                .body(())
+                .unwrap()
+                .into_parts()
+                .0;
+            let d = b.check("https://news.test/", "https://news.test/", "document");
+            let edit = b.filter_response("https://news.test/", &d, &mut html, Some(page), &Hangup::default());
+            assert_eq!(edit.injected.iter().map(String::as_str).collect::<Vec<_>>(), want, "settings: {setting}");
+        }
+    }
+
+    /// The server-side blur tags every picture it actually runs detection on
+    /// with its outcome and head count, so a blurred picture, a clear one and
+    /// a failed one all read differently in the log. Skips like the
+    /// blur_detect test when there's no local model to detect with.
+    #[test]
+    fn the_server_blur_tags_its_outcome_and_head_count() {
+        let real_data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
+        let model_path = real_data_dir.join("blur-model/model.onnx");
+        let dylib = blur_detect::dylib_path(&model_path);
+        if !model_path.exists() || !dylib.exists() {
+            eprintln!("skipping: needs {} and {}", model_path.display(), dylib.display());
+            return;
+        }
+
+        // A real data_dir points settings_path() at the real, live
+        // data/settings/adblock.json too — this test only needs the model
+        // files that live there, so it copies those into an isolated data
+        // dir rather than pointing at the real one, or every run of this
+        // test would overwrite whatever the dashboard has saved.
+        let data_dir = std::env::temp_dir().join(format!(
+            "sp-server-blur-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let model_dir = data_dir.join("blur-model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        for entry in std::fs::read_dir(real_data_dir.join("blur-model")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                std::fs::copy(entry.path(), model_dir.join(entry.file_name())).unwrap();
+            }
+        }
+
+        let (b, _) =
+            with_store(&AdblockConfig { data_dir: data_dir.clone(), ..cfg(&[]) }, Arc::new(MemoryListStore::new())).unwrap();
+        b.set_decisions(br#"{"blur_server":true,"blur_men":true,"blur_women":true}"#).unwrap();
+
+        let fixture = |name: &str| std::fs::read(real_data_dir.join("blur-model").join(name)).unwrap();
+        let parts = || {
+            hyper::Response::builder()
+                .header(hyper::header::CONTENT_TYPE, "image/jpeg")
+                .body(())
+                .unwrap()
+                .into_parts()
+                .0
+        };
+
+        let person = fixture("test-person.jpg");
+        let d = b.check("https://news.test/p.jpg", "https://news.test/", "image");
+        let mut p = parts();
+        let edit = b.filter_response("https://news.test/p.jpg", &d, &mut p, Some(&person), &Hangup::default());
+        assert_eq!(edit.injected[0], "processed", "person picture: {:?}", edit.injected);
+        assert!(edit.body.is_some(), "a processed picture comes back blurred");
+
+        let empty = fixture("test-empty.jpg");
+        let d = b.check("https://news.test/e.jpg", "https://news.test/", "image");
+        let mut p = parts();
+        let edit = b.filter_response("https://news.test/e.jpg", &d, &mut p, Some(&empty), &Hangup::default());
+        assert_eq!(edit.injected[0], "clear", "empty picture: {:?}", edit.injected);
+        assert!(edit.body.is_none(), "a clear picture is forwarded untouched");
+        assert_eq!(
+            edit.injected[1..],
+            ["men:0".to_string(), "women:0".to_string(), "person:0".to_string(), format!("gpu:{}", b.blur_model().unwrap().provider())],
+            "empty picture: {:?}",
+            edit.injected
+        );
+
+        let waiting = hangup::Waiting::new();
+        let gone = waiting.hangup();
+        drop(waiting);
+        let d = b.check("https://news.test/p.jpg", "https://news.test/", "image");
+        let mut p = parts();
+        let edit = b.filter_response("https://news.test/p.jpg", &d, &mut p, Some(&person), &gone);
+        assert!(edit.body.is_none() && edit.injected.is_empty(), "a hung-up caller gets no work done: {:?}", edit.injected);
+
+        std::fs::remove_dir_all(&data_dir).ok();
+    }
+
+    /// `blur_server` only means "buffer this in case it's a picture" — it must
+    /// not make a background `fetch()`/XHR for an HTML template get the
+    /// page-editing treatment (cosmetic CSS, scriptlets, the runtime script)
+    /// meant for an actual page load. Regression test: turning `blur_server` on
+    /// used to break Azure B2C's `selfAsserted.html` template fetch by splicing
+    /// the cosmetic runtime script into it.
+    #[test]
+    fn blur_server_does_not_edit_a_non_page_fetch_of_html() {
+        let (b, _) = blocker_with(&[]);
+        b.set_decisions(br#"{"blur_server":true,"blur_women":true}"#).unwrap();
+
+        let url = "https://login.example.com/selfAsserted.html";
+        let req = hyper::Request::builder()
+            .uri(url)
+            .header("sec-fetch-dest", "empty")
+            .header("x-requested-with", "XMLHttpRequest")
+            .body(())
+            .unwrap();
+        let d = b.check_request(url, &req, None);
+        assert!(d.wants_body, "blur_server's image guess still buffers a fetch");
+
+        let mut html = hyper::Response::builder()
+            .header(hyper::header::CONTENT_TYPE, "text/html")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let page = b"<html><body><script>buildForm()</script></body></html>";
+        let edit = b.filter_response(url, &d, &mut html, Some(page), &Hangup::default());
+        assert!(
+            edit.body.is_none(),
+            "a non-page fetch's HTML must pass through untouched, not get the page-editing treatment"
+        );
+    }
+
     #[test]
     fn a_stand_in_can_be_a_binary_file_and_is_never_injectable() {
         // 1x1.gif, uBO's transparent pixel, as raw bytes rather than text.
@@ -1560,8 +2373,10 @@ mod tests {
         }
         let (b, _) = blocker_with(&["example.com##.promo:has-text(</b>)"]);
         let js = b.procedural_injection("https://example.com/").unwrap();
-        let path =
-            std::env::temp_dir().join(format!("adblock-js-check-{}.js", std::process::id()));
+        // Named for this test alone: the tests run in one process, so two of
+        // them sharing a scratch file would delete each other's mid-check.
+        let path = std::env::temp_dir()
+            .join(format!("adblock-evaluator-check-{}.js", std::process::id()));
         std::fs::write(&path, &js).unwrap();
         let out = std::process::Command::new("node").arg("--check").arg(&path).output().unwrap();
         assert!(

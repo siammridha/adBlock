@@ -205,9 +205,7 @@ mod tests {
         let (adblock, _) = with_store(&adblock_cfg, Arc::new(MemoryListStore::new())).unwrap();
         let state = Arc::new(SharedState::new(
             StaticInfo {
-                version: "test".into(),
                 listen: String::new(),
-                admin_listen: String::new(),
                 started: Instant::now(),
             },
             &LoggingConfig {

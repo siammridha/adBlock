@@ -5,14 +5,14 @@ use std::sync::Arc;
 use hyper::StatusCode;
 use serde_json::{json, Value};
 
-use crate::adblock::api::{BlocklistCommand, CosmeticQuery, RuleTest};
+use crate::adblock::api::{BlocklistCommand, RuleTest};
 use crate::adblock::api::{ScriptletUpdater, UBO_TARBALL_PAGE};
 use crate::adblock::api::{AdBlocker, ListCuration, ListEntry};
 use crate::adblock::api::Result;
 use crate::adblock::api::{event_list_change, event_scriptlets, RefreshError};
 use crate::stats::api::{EventKind, SharedState};
 
-use super::respond::{command, json_cors, json_ok, json_status, parse_query, percent_decode};
+use super::respond::{command, json_ok, json_status, parse_query, percent_decode};
 use super::{Admin, AdminResponse};
 
 pub(super) async fn update_scriptlets(
@@ -130,23 +130,31 @@ pub(super) fn edit_adblock_config(
         EventKind::Info,
         format!(
             "adblock: redirect={} removeparam={} csp={}; \
-             page injection: cosmetic={} scriptlets={} runtime={}",
-            s.redirect, s.removeparam, s.csp, s.cosmetic, s.scriptlets, s.runtime
+             page injection: cosmetic={} scriptlets={} runtime={}; \
+             blur={} (men={} women={} images={} videos={} regions={} gray={} on_load={} \
+             hover_images={} hover_videos={} marks={} amount={} strictness={})",
+            s.redirect,
+            s.removeparam,
+            s.csp,
+            s.cosmetic,
+            s.scriptlets,
+            s.runtime,
+            s.blur,
+            s.blur_men,
+            s.blur_women,
+            s.blur_images,
+            s.blur_videos,
+            s.blur_regions,
+            s.blur_gray,
+            s.blur_on_load,
+            s.blur_hover_images,
+            s.blur_hover_videos,
+            s.blur_marks,
+            s.blur_amount,
+            s.blur_strictness
         ),
     );
     json_ok(adblock_settings_json(adblock))
-}
-
-/// Answer a filtered page asking about class and id names it grew after it was
-/// served. The page sends raw bytes; Adblock decides what is valid and what the
-/// answer is, and this only renders it.
-pub(super) fn cosmetic_for_page(adblock: &AdBlocker, body: &[u8]) -> AdminResponse {
-    let q = match CosmeticQuery::parse(body) {
-        Ok(q) => q,
-        Err(e) => return json_cors(StatusCode::BAD_REQUEST, json!({ "error": e })),
-    };
-    let css = adblock.cosmetic_css_for_names(&q.url, &q.classes, &q.ids);
-    json_cors(StatusCode::OK, json!({ "css": css }))
 }
 
 impl Admin {
@@ -214,7 +222,7 @@ impl Admin {
             }
 
             BlocklistCommand::AddUrl { url: given } => {
-                match self.fetcher.install_from_url(&self.state, &given, "added").await {
+                match self.fetcher.install_from_url(self.state.as_ref(), &given, "added").await {
                     Ok(_) => json_ok(blocklists_json(&self.curation)),
                     Err(e @ RefreshError::Fetch { .. }) => {
                         json_status(StatusCode::BAD_GATEWAY, json!({"error": e.to_string()}))
@@ -248,7 +256,7 @@ fn list_change_response(
 ) -> AdminResponse {
     match result {
         Ok(Ok(entry)) => {
-            event_list_change(state, &entry, "added");
+            event_list_change(state.as_ref(), &entry, "added");
             json_ok(blocklists_json(curation))
         }
         Ok(Err(e)) => json_status(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),

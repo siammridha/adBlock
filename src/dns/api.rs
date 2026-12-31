@@ -8,4 +8,4 @@
 pub use super::commands::{DnsConfigCommand, RewriteCommand, UpstreamCommand};
 pub use super::control::DnsRuntime;
 pub use super::error::{Error, Result};
-pub use super::{BlockingMode, DnsConfig, DnsService, DnsStatus};
+pub use super::{BlockingMode, DnsConfig, DnsEventLog, DnsService, DnsStatus};

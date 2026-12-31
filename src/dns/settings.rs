@@ -57,6 +57,7 @@ dns_tunables! {
     ech_probe_mins: u32,
     strip_ech: bool,
     log_ipv6: bool,
+    enable_ipv6: bool,
 }
 
 pub type SettingsStore = crate::dns::persist::OverrideStore<DnsOverrides>;

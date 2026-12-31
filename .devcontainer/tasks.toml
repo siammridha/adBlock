@@ -1,0 +1,20 @@
+# icon: sparkle, server, cog, flask, check, database, globe, terminal
+
+[tasks.claude]
+cmd  = "claude"
+icon = "sparkle"
+
+# Kills any running adBlock proxy first.
+[tasks.start-server]
+cmd  = "pkill -x adBlock 2>/dev/null; pkill -x cargo 2>/dev/null; sleep 1; cargo run"
+icon = "play"
+
+[tasks.cargo-build]
+cmd  = "cargo build"
+icon = "hammer"
+
+# Runs on the Mac, because the container has no Docker.
+[tasks.release-build]
+cmd  = 'printf "Version: "; read -r v; docker build -t "adblock:$v" -t adblock:latest .'
+icon = "hammer"
+host = true

@@ -1,0 +1,132 @@
+Ads/ad.doubleclick.net	blocked
+Ads/adc3-launch.adcolony.com	blocked
+Ads/ads30.adcolony.com	timeout
+Ads/adservetx.media.net	timeout
+Ads/adservice.google.com	timeout
+Ads/adtago.s3.amazonaws.com	blocked
+Ads/advice-ads.s3.amazonaws.com	blocked
+Ads/afs.googlesyndication.com	blocked
+Ads/analytics.s3.amazonaws.com	blocked
+Ads/analyticsengine.s3.amazonaws.com	blocked
+Ads/events3alt.adcolony.com	blocked
+Ads/m.doubleclick.net	blocked
+Ads/media.net	timeout
+Ads/mediavisor.doubleclick.net	blocked
+Ads/pagead2.googleadservices.com	blocked
+Ads/pagead2.googlesyndication.com	blocked
+Ads/static.doubleclick.net	blocked
+Ads/static.media.net	blocked
+Ads/stats.g.doubleclick.net	blocked
+Ads/wd.adcolony.com	blocked
+Analytics/adm.hotjar.com	blocked
+Analytics/analytics.google.com	timeout
+Analytics/api.luckyorange.com	timeout
+Analytics/api.mouseflow.com	timeout
+Analytics/careers.hotjar.com	timeout
+Analytics/cdn-test.mouseflow.com	timeout
+Analytics/cdn.luckyorange.com	timeout
+Analytics/cdn.mouseflow.com	timeout
+Analytics/claritybt.freshmarketer.com	timeout
+Analytics/click.googleanalytics.com	timeout
+Analytics/cs.luckyorange.net	timeout
+Analytics/events.hotjar.io	timeout
+Analytics/freshmarketer.com	timeout
+Analytics/fwtracks.freshmarketer.com	timeout
+Analytics/google-analytics.com	timeout
+Analytics/gtm.mouseflow.com	timeout
+Analytics/identify.hotjar.com	timeout
+Analytics/insights.hotjar.com	timeout
+Analytics/luckyorange.com	timeout
+Analytics/mouseflow.com	blocked
+Analytics/o2.mouseflow.com	timeout
+Analytics/realtime.luckyorange.com	timeout
+Analytics/script.hotjar.com	timeout
+Analytics/settings.luckyorange.net	timeout
+Analytics/ssl.google-analytics.com	timeout
+Analytics/stats.wp.com	timeout
+Analytics/surveys.hotjar.com	timeout
+Analytics/tools.mouseflow.com	timeout
+Analytics/upload.luckyorange.net	timeout
+Analytics/w1.luckyorange.com	timeout
+Cosmetic/Dynamic Ad	blocked
+Cosmetic/Static Ad	blocked
+Error Trackers/api.bugsnag.com	timeout
+Error Trackers/app.bugsnag.com	timeout
+Error Trackers/app.getsentry.com	timeout
+Error Trackers/browser.sentry-cdn.com	timeout
+Error Trackers/notify.bugsnag.com	timeout
+Error Trackers/sessions.bugsnag.com	timeout
+Mix/adfox.yandex.ru	timeout
+Mix/adfstat.yandex.ru	timeout
+Mix/ads.yahoo.com	timeout
+Mix/adserver.unityads.unity3d.com	timeout
+Mix/adtech.yahooinc.com	timeout
+Mix/analytics.query.yahoo.com	timeout
+Mix/analytics.yahoo.com	timeout
+Mix/appmetrica.yandex.ru	timeout
+Mix/auction.unityads.unity3d.com	blocked
+Mix/config.unityads.unity3d.com	timeout
+Mix/extmaps-api.yandex.net	blocked
+Mix/gemini.yahoo.com	timeout
+Mix/geo.yahoo.com	timeout
+Mix/log.fc.yahoo.com	timeout
+Mix/metrika.yandex.ru	timeout
+Mix/offerwall.yandex.net	timeout
+Mix/partnerads.ysm.yahoo.com	timeout
+Mix/udcm.yahoo.com	timeout
+Mix/webview.unityads.unity3d.com	timeout
+OEMs/adsfs.oppomobile.com	timeout
+OEMs/adx.ads.oppomobile.com	timeout
+OEMs/analytics-api.samsunghealthcn.com	blocked
+OEMs/api-adservices.apple.com	blocked
+OEMs/api.ad.xiaomi.com	timeout
+OEMs/bdapi-ads.realmemobile.com	timeout
+OEMs/bdapi-in-ads.realmemobile.com	timeout
+OEMs/books-analytics-events.apple.com	blocked
+OEMs/ck.ads.oppomobile.com	timeout
+OEMs/click.oneplus.cn	timeout
+OEMs/data.ads.oppomobile.com	timeout
+OEMs/data.mistat.india.xiaomi.com	timeout
+OEMs/data.mistat.rus.xiaomi.com	timeout
+OEMs/data.mistat.xiaomi.com	timeout
+OEMs/grs.hicloud.com	timeout
+OEMs/iadsdk.apple.com	blocked
+OEMs/iot-eu-logser.realme.com	timeout
+OEMs/iot-logser.realme.com	timeout
+OEMs/logbak.hicloud.com	blocked
+OEMs/logservice.hicloud.com	blocked
+OEMs/logservice1.hicloud.com	timeout
+OEMs/metrics.data.hicloud.com	timeout
+OEMs/metrics.icloud.com	timeout
+OEMs/metrics.mzstatic.com	timeout
+OEMs/metrics2.data.hicloud.com	timeout
+OEMs/nmetrics.samsung.com	timeout
+OEMs/notes-analytics-events.apple.com	timeout
+OEMs/samsung-com.112.2o7.net	blocked
+OEMs/samsungads.com	timeout
+OEMs/sdkconfig.ad.intl.xiaomi.com	timeout
+OEMs/sdkconfig.ad.xiaomi.com	timeout
+OEMs/smetrics.samsung.com	timeout
+OEMs/tracking.rus.miui.com	timeout
+OEMs/weather-analytics-events.apple.com	timeout
+Scripts/ads.js	blocked
+Scripts/pagead.js	blocked
+Social Trackers/ads-api.tiktok.com	timeout
+Social Trackers/ads-api.twitter.com	timeout
+Social Trackers/ads-sg.tiktok.com	timeout
+Social Trackers/ads.linkedin.com	timeout
+Social Trackers/ads.pinterest.com	timeout
+Social Trackers/ads.tiktok.com	timeout
+Social Trackers/ads.youtube.com	timeout
+Social Trackers/an.facebook.com	timeout
+Social Trackers/analytics-sg.tiktok.com	timeout
+Social Trackers/analytics.pointdrive.linkedin.com	blocked
+Social Trackers/analytics.tiktok.com	timeout
+Social Trackers/business-api.tiktok.com	timeout
+Social Trackers/events.reddit.com	blocked
+Social Trackers/events.redditmedia.com	timeout
+Social Trackers/log.byteoversea.com	timeout
+Social Trackers/log.pinterest.com	timeout
+Social Trackers/pixel.facebook.com	timeout
+Social Trackers/static.ads-twitter.com	timeout
+Social Trackers/trk.pinterest.com	timeout

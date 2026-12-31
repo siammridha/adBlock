@@ -17,6 +17,10 @@ jobs:
       - name: Install Rust toolchain
         run: rustup show
 
+      # dav1d-sys (AVIF pictures) links the system library.
+      - name: Install libdav1d
+        run: sudo apt-get update && sudo apt-get install -y libdav1d-dev
+
       - name: Cache cargo
         uses: actions/cache@v4
         with:

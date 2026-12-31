@@ -12,6 +12,11 @@
 	// stops. Only the mounts persist; VS Code creates a fresh container from
 	// the existing image on next open.
 	"runArgs": ["--rm"],
+	// Rust links statically on Alpine by default, and a static program can't load
+	// onnxruntime (the server-side blur's library) at runtime.
+	"containerEnv": {
+		"RUSTFLAGS": "-C target-feature=-crt-static"
+	},
 	"mounts": [
 		// The Mac's root certificates. /etc is a symlink to /private/etc and only
 		// /private is shared with Docker Desktop, so the source uses the real path.

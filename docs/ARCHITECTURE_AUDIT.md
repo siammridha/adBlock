@@ -46,8 +46,8 @@ first if the rules seem to be bending:
 - **The data root.** `main.rs` picks `data/` and hands it to every module. Each
   module then derives and creates its own subdirectories and names its own
   files. The root chooses where the tree starts; it does not define the layout.
-- **`admin_listen`.** It belongs to the web app, which owns no settings, so the
-  root holds it: built-in default plus the `PROXY_ADMIN_LISTEN` environment
+- **`web_server_listen`.** It belongs to the web app, which owns no settings, so the
+  root holds it: built-in default plus the `WEB_SERVER_LISTEN` environment
   variable, validated in `main.rs`.
 - **`web` has no `api` facade.** It implements nothing and nothing imports it,
   so there is nothing to hide.

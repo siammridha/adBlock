@@ -7,11 +7,30 @@ use crate::adblock::updater::ScriptletUpdater;
 use crate::adblock::{ListCuration, ListEntry};
 use crate::adblock::error::Error;
 use super::fetch::HttpClient;
-use crate::stats::api::{EventKind, SharedState};
+use crate::stats::api::{EventKind, Metric, SharedState};
 
 type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
-pub fn event_list_change(state: &SharedState, entry: &ListEntry, verb: &str) {
+/// The slice of Stats that Adblock needs outside of a request's own filter
+/// decision: reporting a maintenance event, and counting a server-blur run.
+/// Kept as a trait so Adblock states exactly what it needs from Stats instead
+/// of depending on the whole of it.
+pub trait AdblockEventLog: Send + Sync {
+    fn log_event(&self, kind: EventKind, message: String);
+    fn count(&self, metric: Metric, domain: &str);
+}
+
+impl AdblockEventLog for SharedState {
+    fn log_event(&self, kind: EventKind, message: String) {
+        SharedState::log_event(self, kind, message);
+    }
+
+    fn count(&self, metric: Metric, domain: &str) {
+        SharedState::count(self, metric, domain);
+    }
+}
+
+pub fn event_list_change(state: &dyn AdblockEventLog, entry: &ListEntry, verb: &str) {
     state.log_event(
         EventKind::Info,
         format!(
@@ -21,7 +40,7 @@ pub fn event_list_change(state: &SharedState, entry: &ListEntry, verb: &str) {
     );
 }
 
-pub fn event_scriptlets(state: &SharedState, count: usize, verb: &str) {
+pub fn event_scriptlets(state: &dyn AdblockEventLog, count: usize, verb: &str) {
     state.log_event(
         EventKind::Info,
         format!("scriptlet library {verb}: {count} resources"),
@@ -68,7 +87,7 @@ impl BlocklistFetcher {
 
     pub async fn install_from_url(
         &self,
-        state: &SharedState,
+        state: &dyn AdblockEventLog,
         given: &str,
         verb: &str,
     ) -> std::result::Result<ListEntry, RefreshError> {
@@ -91,7 +110,7 @@ impl BlocklistFetcher {
 }
 
 pub fn spawn_blocklist_updater(
-    state: Arc<SharedState>,
+    state: Arc<dyn AdblockEventLog>,
     curation: Arc<ListCuration>,
     fetcher: Arc<BlocklistFetcher>,
     updater: Arc<ScriptletUpdater>,
@@ -105,7 +124,7 @@ pub fn spawn_blocklist_updater(
     tokio::spawn(async move {
         loop {
             for (name, url) in curation.stale_url_lists(max_age) {
-                if let Err(e) = fetcher.install_from_url(&state, &url, "auto-updated").await {
+                if let Err(e) = fetcher.install_from_url(state.as_ref(), &url, "auto-updated").await {
                     state.log_event(
                         EventKind::Error,
                         format!("blocklist auto-update {name}: {e}"),
@@ -114,7 +133,7 @@ pub fn spawn_blocklist_updater(
             }
             if updater.file_stale(&curation, max_age) {
                 match updater.refresh(&curation).await {
-                    Ok(count) => event_scriptlets(&state, count, "auto-updated from uBO master"),
+                    Ok(count) => event_scriptlets(state.as_ref(), count, "auto-updated from uBO master"),
                     Err(e) => state
                         .log_event(EventKind::Error, format!("scriptlet library auto-update: {e}")),
                 }
@@ -158,9 +177,7 @@ mod tests {
     fn state() -> Arc<SharedState> {
         Arc::new(SharedState::new(
             StaticInfo {
-                version: "test".into(),
                 listen: String::new(),
-                admin_listen: String::new(),
                 started: std::time::Instant::now(),
             },
             &LoggingConfig {
@@ -183,7 +200,7 @@ mod tests {
         let mut obs = state.observe();
 
         let entry = fetcher
-            .install_from_url(&state, "https://x.example/list.txt", "added")
+            .install_from_url(state.as_ref(), "https://x.example/list.txt", "added")
             .await
             .unwrap();
         assert_eq!(entry.name, "Canned-List");
@@ -204,7 +221,7 @@ mod tests {
         let state = state();
 
         let err = fetcher
-            .install_from_url(&state, "https://x.example/list.txt", "added")
+            .install_from_url(state.as_ref(), "https://x.example/list.txt", "added")
             .await
             .unwrap_err();
         assert!(matches!(err, RefreshError::Fetch { .. }), "got: {err}");
@@ -219,7 +236,7 @@ mod tests {
             Arc::new(CannedDownloader(Ok("<html>not a list</html>"))),
         );
         let err = fetcher
-            .install_from_url(&state(), "https://x.example/list.txt", "added")
+            .install_from_url(state().as_ref(), "https://x.example/list.txt", "added")
             .await
             .unwrap_err();
         assert!(matches!(err, RefreshError::Install(_)), "got: {err}");
