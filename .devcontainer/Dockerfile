@@ -1,12 +1,13 @@
 # Everything shared by all projects (Rust, nextest, bacon, agent-browser,
-# Chromium, gh, Claude Code) comes from devbase; see base/Dockerfile in
+# Chromium, gh, Claude Code, and the shared mounts and env vars) comes from
+# devbase; see base/Dockerfile in
 # github.com/siammridha/devcontainer-template. Only this project's extras are
 # added here.
 FROM ghcr.io/siammridha/devbase:latest
 
 # nodejs: runs the scriptlet converter and the tests that check our JavaScript.
 # onnxruntime: the library the server-side blur loads its model with.
-RUN apk add --no-cache nodejs onnxruntime
+RUN apk add --no-cache nodejs npm onnxruntime
 
 # The `image` crate's avif-native feature needs libdav1d >= 1.3.0 (via
 # dav1d-sys), which Alpine doesn't carry. Built static so it links straight
