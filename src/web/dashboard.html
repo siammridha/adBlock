@@ -767,25 +767,6 @@
       <button id="lg-save">Save login</button>
     </div>
     <p class="hint" id="lg-status" role="status"></p>
-    <h2>Examples</h2>
-    <div class="log">
-      <table>
-        <thead><tr><th>App</th><th>Where the real token comes from</th><th>How the app gets the fake one</th><th style="width:90px"></th></tr></thead>
-        <tbody>
-          <tr><td>GitHub (<code>gh</code> and git)</td>
-            <td>GitHub → Settings → Developer settings → Personal access tokens. It starts with
-              <code>github_pat_</code> or <code>ghp_</code>.</td>
-            <td><code>GH_TOKEN=</code>fake token. For git, also run <code>gh auth setup-git</code> once.</td>
-            <td><button class="ghost mini lg-example" data-name="github"
-              data-sites="github.com, api.github.com, uploads.github.com" aria-label="Fill in the GitHub example">fill in</button></td></tr>
-          <tr><td>Claude Code</td>
-            <td>Run <code>claude setup-token</code>. It starts with <code>sk-ant-oat01-</code>.</td>
-            <td><code>CLAUDE_CODE_OAUTH_TOKEN=</code>fake token</td>
-            <td><button class="ghost mini lg-example" data-name="claude-code"
-              data-sites="api.anthropic.com, platform.claude.com" aria-label="Fill in the Claude Code example">fill in</button></td></tr>
-        </tbody>
-      </table>
-    </div>
     <p class="hint">Give the fake token to an app or container. When it is sent in the login
       (<code>Authorization</code>) header to one of these sites over HTTPS, the proxy puts the real
       token in its place. Sent to any other site, the request is blocked. Each site must be listed
@@ -1973,12 +1954,6 @@ async function postLogin(body){
 }
 $("lg-save").addEventListener("click", ()=>
   postLogin({name:$("lg-name").value, token:$("lg-token").value, sites:$("lg-sites").value}));
-for(const b of document.querySelectorAll(".lg-example"))
-  b.addEventListener("click", ()=>{
-    $("lg-name").value = b.dataset.name;
-    $("lg-sites").value = b.dataset.sites;
-    $("lg-token").focus();
-  });
 
 // ---- pictures the server side blur skips ----------------------------------
 async function refreshBlurSkips(){

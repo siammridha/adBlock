@@ -164,8 +164,6 @@ sent anywhere else, the request gets a `403` and is logged as blocked.
 Each login has an on/off switch. While it is off, requests with its fake token get a
 `403` too. Turning it back on keeps the same fake token.
 
-The tab has an example for each of these, with a button that fills in the name and sites:
-
 | App         | Give it the fake token as  | Sites |
 |-------------|----------------------------|-------|
 | `gh`, git   | `GH_TOKEN`                 | `github.com`, `api.github.com`, `uploads.github.com` |
