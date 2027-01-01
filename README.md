@@ -161,6 +161,11 @@ The real token only goes out over HTTPS, and only to the sites listed for it.
 Sites are exact: `github.com` does not cover `api.github.com`. If the fake token is
 sent anywhere else, the request gets a `403` and is logged as blocked.
 
+Each login has an on/off switch. While it is off, requests with its fake token get a
+`403` too. Turning it back on keeps the same fake token.
+
+The tab has an example for each of these, with a button that fills in the name and sites:
+
 | App         | Give it the fake token as  | Sites |
 |-------------|----------------------------|-------|
 | `gh`, git   | `GH_TOKEN`                 | `github.com`, `api.github.com`, `uploads.github.com` |
@@ -335,7 +340,7 @@ JSON API (all on `web_server_listen`):
 | `/api/adblock/blur-skip` | GET/POST | picture addresses the server-side blur skips (add / delete / enable / disable) |
 | `/api/check`             | POST     | test a URL against rules (`{url,type?,source?}`)|
 | `/api/exclusions`        | GET/POST | domains that bypass MITM (add / delete / enable / disable) |
-| `/api/credentials`       | GET/POST | logins: list without the real tokens / add, change, delete |
+| `/api/credentials`       | GET/POST | logins: list without the real tokens / add, change, switch on or off, delete |
 | `/api/server`            | GET      | proxy + DNS listener status (enabled / listen / running) |
 | `/api/server/config`     | POST     | start/stop or rebind the proxy & DNS listeners live (persisted) |
 | `/api/proxy`             | GET      | proxy settings: egress policy                  |

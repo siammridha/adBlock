@@ -16,6 +16,13 @@ struct Login {
     token: String,
     placeholder: String,
     sites: Vec<String>,
+    #[serde(default = "on")]
+    enabled: bool,
+}
+
+/// Logins saved before the switch existed stay on.
+fn on() -> bool {
+    true
 }
 
 /// A login as it may be shown: everything but the real token.
@@ -24,6 +31,7 @@ pub struct LoginView {
     pub name: String,
     pub placeholder: String,
     pub sites: Vec<String>,
+    pub enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -33,6 +41,7 @@ struct Edit {
     token: String,
     #[serde(default)]
     sites: String,
+    enabled: Option<bool>,
     #[serde(default)]
     delete: bool,
 }
@@ -65,11 +74,12 @@ impl Credentials {
                 name: l.name.clone(),
                 placeholder: l.placeholder.clone(),
                 sites: l.sites.clone(),
+                enabled: l.enabled,
             })
             .collect()
     }
 
-    /// Add, change or delete one login. Errors never repeat the token.
+    /// Add, change, switch on or off, or delete one login. Errors never repeat the token.
     pub fn edit(&self, body: &[u8]) -> Result<(), String> {
         let edit: Edit =
             serde_json::from_slice(body).map_err(|_| "send a name, a token and its sites".to_string())?;
@@ -84,6 +94,8 @@ impl Credentials {
 
         if edit.delete {
             next.remove(at.ok_or_else(|| format!("no login named '{name}'"))?);
+        } else if let Some(enabled) = edit.enabled {
+            next[at.ok_or_else(|| format!("no login named '{name}'"))?].enabled = enabled;
         } else {
             let sites = parse_sites(&edit.sites)?;
             let token = edit.token.trim();
@@ -114,6 +126,7 @@ impl Credentials {
                     token: token.into(),
                     placeholder: new_placeholder()?,
                     sites,
+                    enabled: true,
                 }),
             }
         }
@@ -139,6 +152,9 @@ impl Credentials {
                 continue;
             }
             let Some((login, real)) = swapped(value, &logins) else { continue };
+            if !login.enabled {
+                return Err(format!("login '{}' is turned off", login.name));
+            }
             if !same_host || !login.sites.iter().any(|s| s.eq_ignore_ascii_case(host)) {
                 return Err(format!("login '{}' is not for this site", login.name));
             }
@@ -322,6 +338,32 @@ mod tests {
 
         c.edit(br#"{"name":"github","delete":true}"#).unwrap();
         assert!(c.list().is_empty());
+    }
+
+    #[test]
+    fn a_login_turned_off_is_refused_until_it_is_turned_on_again() {
+        let dir = TempDir::new("switch");
+        let (c, fake) = with_github(&dir);
+        let sent = format!("Bearer {fake}");
+
+        c.edit(br#"{"name":"github","enabled":false}"#).unwrap();
+        let c = Credentials::load(&dir.0).unwrap();
+        assert!(!c.list()[0].enabled, "still off after a restart");
+        let mut h = auth(&sent);
+        assert!(c.swap("github.com", true, &mut h).unwrap_err().contains("turned off"));
+        assert_eq!(h[AUTHORIZATION], sent.as_str());
+
+        c.edit(br#"{"name":"github","token":"new"}"#).unwrap();
+        assert!(!c.list()[0].enabled, "a new token does not turn it on");
+
+        c.edit(br#"{"name":"github","enabled":true}"#).unwrap();
+        c.swap("github.com", true, &mut h).unwrap();
+        assert_eq!(h[AUTHORIZATION], "Bearer new");
+        assert!(c.edit(br#"{"name":"nobody","enabled":true}"#).is_err());
+
+        let old = r#"[{"name":"a","token":"t","placeholder":"p","sites":["example.com"]}]"#;
+        std::fs::write(dir.0.join("settings/credentials.json"), old).unwrap();
+        assert!(Credentials::load(&dir.0).unwrap().list()[0].enabled, "saved before the switch");
     }
 
     #[test]

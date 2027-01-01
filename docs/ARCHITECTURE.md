@@ -219,7 +219,7 @@ headers is taken before the call, so it shows the fake token. Credentials also n
 the one path whose request body must not be logged, because the dashboard posts real
 tokens there.
 
-**Exposes to the Web App:** APIs to list, add, change and delete logins. A list never
+**Exposes to the Web App:** APIs to list, add, change, switch on or off, and delete logins. A list never
 includes a real token.
 
 **Calls:** nothing.
