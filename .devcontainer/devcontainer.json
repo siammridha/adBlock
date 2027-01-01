@@ -29,10 +29,5 @@
 	],
 	// rustls-native-certs reads /etc/ssl/certs, so the Mac's roots must be
 	// folded into it for upstream TLS behind a MITM'ing corporate/VPN network.
-	"postCreateCommand": "sudo cp /usr/local/share/mac-roots.pem /usr/local/share/ca-certificates/mac-roots.crt && sudo update-ca-certificates",
-	// DNS needs UDP, which forwardPorts can't do (TCP only).
-	"appPort": [
-		"127.0.0.1:53:53/udp",
-		"127.0.0.1:53:53/tcp"
-	]
+	"postCreateCommand": "sudo cp /usr/local/share/mac-roots.pem /usr/local/share/ca-certificates/mac-roots.crt && sudo update-ca-certificates"
 }
