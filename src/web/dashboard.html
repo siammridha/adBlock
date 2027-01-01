@@ -124,6 +124,14 @@
   fieldset.group legend { font-weight:600; padding:0 6px; }
   fieldset.group h4 { margin:12px 0 6px; font-size:12px; color:var(--muted);
     text-transform:uppercase; letter-spacing:.06em; }
+  #pane-logins td { vertical-align:middle; }
+  .lg-btns { display:flex; gap:6px; align-items:center; }
+  .lg-btns button { flex:1; text-align:center; }
+  /* the code's end padding reserves the button's space, so it never wraps alone */
+  .lg-fake { font-size:12px; word-break:break-all; user-select:all; padding-right:24px; }
+  td:has(> .lg-fake) { text-wrap:balance; }
+  button.mini.lg-copy { width:18px; height:18px; margin-left:-18px; border-radius:5px; padding:0; vertical-align:middle; display:inline-flex; align-items:center; justify-content:center; }
+  .lg-copy svg { width:10px; height:10px; }
   .switches { display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
   /* A slider with its value beside it, the way HaramBlur shows blur amount and
      strictness. */
@@ -765,7 +773,7 @@
             <td><input type="text" class="lg-sites" aria-label="Sites for the new login" placeholder="github.com, api.github.com" autocomplete="off"></td>
             <td><input type="password" class="lg-token" aria-label="Real token of the new login" placeholder="real token" autocomplete="off"></td>
             <td class="hint">made when you add it</td>
-            <td><button class="mini lg-save">add</button></td>
+            <td><div class="lg-btns"><button class="mini lg-save">add</button></div></td>
           </tr>
         </tfoot>
       </table>
@@ -1930,18 +1938,18 @@ async function refreshLogins(){
     $("logins").innerHTML = d.logins.map(x=>{
       const n = esc(x.name).replaceAll('"', "&quot;");
       return `<tr data-name="${n}"><td><input type="checkbox" class="lg-on"${x.enabled?" checked":""} aria-label="Use ${n}"></td>`+
-        `<td>${n}</td><td>${esc(x.sites.join(", "))}</td><td class="hint">saved, not shown</td>`+
-        `<td><div style="display:flex;gap:8px;align-items:center"><code style="word-break:break-all;user-select:all">${esc(x.placeholder)}</code> `+
-        `<button class="ghost mini lg-copy" aria-label="Copy the fake token of ${n}">copy</button></div></td>`+
-        `<td style="white-space:nowrap"><button class="ghost mini lg-edit" aria-label="Edit ${n}">edit</button> `+
-        `<button class="ghost mini lg-del" aria-label="Delete ${n}">del</button></td></tr>`;
+        `<td>${n}</td><td>${esc(x.sites.join(", "))}</td><td class="hint" aria-label="saved, not shown">********</td>`+
+        `<td><code class="lg-fake">${esc(x.placeholder)}</code>`+
+        `<button class="ghost mini lg-copy" title="Copy" aria-label="Copy the fake token of ${n}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg></button></td>`+
+        `<td><div class="lg-btns"><button class="ghost mini lg-edit" aria-label="Edit ${n}">edit</button>`+
+        `<button class="ghost mini lg-del" aria-label="Delete ${n}">del</button></div></td></tr>`;
     }).join("") || `<tr><td colspan="6" class="hint">no logins</td></tr>`;
     $("lg-count").textContent = `(${d.logins.length})`;
     for(const row of document.querySelectorAll("#logins tr[data-name]")){
       const name = row.dataset.name;
       row.querySelector(".lg-on").addEventListener("change", e=>postLogin({name, enabled:e.target.checked}));
       row.querySelector(".lg-copy").addEventListener("click", e=>
-        copyToClipboard(row.querySelector("code").textContent, e.currentTarget));
+        copyToClipboard(row.querySelector("code").textContent, e.currentTarget, "✓", "✗"));
       row.querySelector(".lg-edit").addEventListener("click", ()=>editLogin(row));
       row.querySelector(".lg-del").addEventListener("click", ()=>{
         if(confirm(`Delete the login "${name}"? Its fake token stops working.`)) postLogin({name, delete:true});
@@ -1961,7 +1969,7 @@ function editLogin(row){
   sites.innerHTML = `<input type="text" class="lg-sites" aria-label="Sites" autocomplete="off">`;
   sites.firstChild.value = saved;
   token.innerHTML = `<input type="password" class="lg-token" aria-label="Real token" placeholder="empty = keep" autocomplete="off">`;
-  buttons.innerHTML = `<button class="mini lg-save">save</button> <button class="ghost mini lg-cancel">cancel</button>`;
+  buttons.firstChild.innerHTML = `<button class="mini lg-save">save</button><button class="ghost mini lg-cancel">cancel</button>`;
   loginEdit = row;
   wireLoginRow(row, async ()=>{
     if(await postLogin({editing:row.dataset.name, ...loginFields(row)})) stopLoginEdit();
@@ -2417,8 +2425,8 @@ function drawerText(){
   return out.join("\n");
 }
 // Copy `text`, flashing the result on the button that asked for it.
-async function copyToClipboard(text, btn){
-  const label = btn.textContent;
+async function copyToClipboard(text, btn, done = "copied", failed = "copy failed"){
+  btn.label ??= [...btn.childNodes];
   let ok = true;
   try { await navigator.clipboard.writeText(text); }
   catch { // no clipboard API (page served over plain http on a LAN address)
@@ -2428,8 +2436,8 @@ async function copyToClipboard(text, btn){
     try { ok = document.execCommand("copy"); } catch { ok = false; }
     ta.remove();
   }
-  btn.textContent = ok ? "copied" : "copy failed";
-  setTimeout(()=>{ btn.textContent = label; }, 1200);
+  btn.textContent = ok ? done : failed;
+  setTimeout(()=>btn.replaceChildren(...btn.label), 1200);
 }
 $("drawer-copy").addEventListener("click", e=>copyToClipboard(drawerText(), e.currentTarget));
 
