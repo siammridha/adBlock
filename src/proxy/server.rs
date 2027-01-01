@@ -91,7 +91,7 @@ impl Upstream for HttpClient {
         port: u16,
     ) -> BoxFuture<'_, std::result::Result<TcpStream, BoxError>> {
         let host = host.to_string();
-        Box::pin(async move { self.connect_tcp(&host, port).await })
+        Box::pin(async move { self.connect_tcp(&host, port, true).await })
     }
 }
 
@@ -521,8 +521,8 @@ impl Proxy {
             return Ok(own.map(|b| full_body(Bytes::from(b))));
         }
 
-        // The dashboard may be open through this proxy; a token saved there must
-        // not end up in the request log.
+        // A login sent to the dashboard through this proxy is refused, but the
+        // refused request is logged too, and its real token must not be.
         let logged_body =
             if parts.uri.path() == EDIT_PATH { Bytes::new() } else { req_bytes.clone() };
 

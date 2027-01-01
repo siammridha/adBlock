@@ -179,9 +179,10 @@ Things to know:
 - git uses `GH_TOKEN` only after `gh auth setup-git`.
 - Tokens are stored unencrypted in `data/settings/credentials.json`. Keep `data/`
   out of any folder a container can read. The file is left out of the Docker image.
-- Anything that can use the proxy can also open the dashboard through it, even when
-  the dashboard's port is closed. It can't read a real token there, but it can read
-  the logs, change settings and delete logins.
+- Keep the dashboard's port closed to containers. Whoever opens the dashboard can't
+  read a real token, but can read the logs, change settings and delete logins. The
+  proxy itself refuses to open the dashboard for anyone, so open it directly; only
+  the rule-type tester under `/test` works through the proxy.
 
 ---
 

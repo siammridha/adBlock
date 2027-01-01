@@ -197,6 +197,8 @@ reach into DNS internals, and DNS never calls back into Proxy.
 **Owns internally:**
 
 - Connection handling, TLS termination, and forwarding
+- Refusing connections to this program's own dashboard, so a client of the proxy
+  can't control it. The tester's pages on the same port are let through
 - The excluded-hosts list and its persistence
 - Certificate generation, storage, and rotation — Proxy is currently the only module
   that needs TLS for HTTPS, and certificate handling stays here even if that changes
