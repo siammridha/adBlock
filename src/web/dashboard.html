@@ -756,16 +756,19 @@
     <h2>Logins <span class="hint" id="lg-count"></span></h2>
     <div class="log">
       <table>
-        <thead><tr><th style="width:40px">On</th><th>Name</th><th>Sites</th><th>Fake token</th><th style="width:110px"></th></tr></thead>
+        <thead><tr><th style="width:40px">On</th><th style="width:15%">Name</th><th>Sites</th><th style="width:20%">Real token</th><th>Fake token</th><th style="width:130px"></th></tr></thead>
         <tbody id="logins"></tbody>
+        <tfoot>
+          <tr id="lg-add">
+            <td></td>
+            <td><input type="text" class="lg-name" aria-label="Name of the new login" placeholder="github" autocomplete="off"></td>
+            <td><input type="text" class="lg-sites" aria-label="Sites for the new login" placeholder="github.com, api.github.com" autocomplete="off"></td>
+            <td><input type="password" class="lg-token" aria-label="Real token of the new login" placeholder="real token" autocomplete="off"></td>
+            <td class="hint">made when you add it</td>
+            <td><button class="mini lg-save">add</button></td>
+          </tr>
+        </tfoot>
       </table>
-    </div>
-    <div class="actions">
-      <input type="text" id="lg-name" aria-label="Login name" placeholder="name, like github" autocomplete="off" style="width:150px">
-      <input type="password" id="lg-token" aria-label="Real token" placeholder="real token" autocomplete="off" style="flex:1;min-width:160px">
-      <input type="text" id="lg-sites" aria-label="Sites for this login" placeholder="github.com, api.github.com" autocomplete="off" style="flex:1;min-width:180px">
-      <button id="lg-save">Save login</button>
-      <button class="ghost" id="lg-cancel" hidden>Cancel</button>
     </div>
     <p class="hint" id="lg-status" role="status"></p>
     <p class="hint">Give the fake token to an app or container. When it is sent in the login
@@ -1919,58 +1922,85 @@ $("ex-add").addEventListener("click", ()=>{
 $("ex-domain").addEventListener("keydown", e=>{ if(e.key==="Enter") $("ex-add").click(); });
 
 // ---- logins ---------------------------------------------------------------
+let loginEdit = null;  // the row being edited; kept across refreshes with what was typed in it
+
 async function refreshLogins(){
   try {
     const r = await fetch("/api/credentials"); const d = await r.json();
     $("logins").innerHTML = d.logins.map(x=>{
-      const n = esc(x.name);
-      return `<tr><td><input type="checkbox" class="lg-on" data-name="${n}"${x.enabled?" checked":""} aria-label="Use ${n}"></td>`+
-        `<td>${n}</td><td>${esc(x.sites.join(", "))}</td>`+
-        `<td><code style="word-break:break-all;user-select:all">${esc(x.placeholder)}</code></td>`+
-        `<td style="white-space:nowrap"><button class="ghost mini lg-edit" data-name="${n}" data-sites="${esc(x.sites.join(", "))}" aria-label="Edit ${n}">edit</button> `+
-        `<button class="ghost mini lg-del" data-name="${n}" aria-label="Delete ${n}">del</button></td></tr>`;
-    }).join("") || `<tr><td colspan="5" class="hint">no logins</td></tr>`;
+      const n = esc(x.name).replaceAll('"', "&quot;");
+      return `<tr data-name="${n}"><td><input type="checkbox" class="lg-on"${x.enabled?" checked":""} aria-label="Use ${n}"></td>`+
+        `<td>${n}</td><td>${esc(x.sites.join(", "))}</td><td class="hint">saved, not shown</td>`+
+        `<td><div style="display:flex;gap:8px;align-items:center"><code style="word-break:break-all;user-select:all">${esc(x.placeholder)}</code> `+
+        `<button class="ghost mini lg-copy" aria-label="Copy the fake token of ${n}">copy</button></div></td>`+
+        `<td style="white-space:nowrap"><button class="ghost mini lg-edit" aria-label="Edit ${n}">edit</button> `+
+        `<button class="ghost mini lg-del" aria-label="Delete ${n}">del</button></td></tr>`;
+    }).join("") || `<tr><td colspan="6" class="hint">no logins</td></tr>`;
     $("lg-count").textContent = `(${d.logins.length})`;
-    for(const b of document.querySelectorAll(".lg-del"))
-      b.addEventListener("click", ()=>{
-        if(confirm(`Delete the login "${b.dataset.name}"? Its fake token stops working.`))
-          postLogin({name:b.dataset.name, delete:true});
+    for(const row of document.querySelectorAll("#logins tr[data-name]")){
+      const name = row.dataset.name;
+      row.querySelector(".lg-on").addEventListener("change", e=>postLogin({name, enabled:e.target.checked}));
+      row.querySelector(".lg-copy").addEventListener("click", e=>
+        copyToClipboard(row.querySelector("code").textContent, e.currentTarget));
+      row.querySelector(".lg-edit").addEventListener("click", ()=>editLogin(row));
+      row.querySelector(".lg-del").addEventListener("click", ()=>{
+        if(confirm(`Delete the login "${name}"? Its fake token stops working.`)) postLogin({name, delete:true});
       });
-    for(const b of document.querySelectorAll(".lg-edit"))
-      b.addEventListener("click", ()=>loginForm(b.dataset.name, b.dataset.sites));
-    for(const c of document.querySelectorAll(".lg-on"))
-      c.addEventListener("change", ()=>postLogin({name:c.dataset.name, enabled:c.checked}));
+      if(loginEdit && loginEdit.dataset.name === name) row.replaceWith(loginEdit);
+    }
   } catch(e){}
 }
 
-let editingLogin;  // name of the login in the form, or undefined when adding one
-function loginForm(name, sites){
-  editingLogin = name;
-  $("lg-name").value = name || "";
-  $("lg-sites").value = sites || "";
-  $("lg-token").value = "";
-  $("lg-token").placeholder = name ? "leave empty to keep the saved token" : "real token";
-  $("lg-save").textContent = name ? "Save changes" : "Save login";
-  $("lg-cancel").hidden = !name;
-  if(name) $("lg-name").focus();
+function editLogin(row){
+  if(loginEdit) stopLoginEdit();
+  const [on, name, sites, token, , buttons] = row.cells;
+  on.firstChild.disabled = true;
+  name.innerHTML = `<input type="text" class="lg-name" aria-label="Name" autocomplete="off">`;
+  name.firstChild.value = row.dataset.name;
+  const saved = sites.textContent;
+  sites.innerHTML = `<input type="text" class="lg-sites" aria-label="Sites" autocomplete="off">`;
+  sites.firstChild.value = saved;
+  token.innerHTML = `<input type="password" class="lg-token" aria-label="Real token" placeholder="empty = keep" autocomplete="off">`;
+  buttons.innerHTML = `<button class="mini lg-save">save</button> <button class="ghost mini lg-cancel">cancel</button>`;
+  loginEdit = row;
+  wireLoginRow(row, async ()=>{
+    if(await postLogin({editing:row.dataset.name, ...loginFields(row)})) stopLoginEdit();
+  });
+  row.querySelector(".lg-cancel").addEventListener("click", stopLoginEdit);
+  row.addEventListener("keydown", e=>{ if(e.key==="Escape") stopLoginEdit(); });
+  row.querySelector(".lg-name").focus();
 }
-$("lg-cancel").addEventListener("click", ()=>loginForm());
+function stopLoginEdit(){
+  loginEdit = null;
+  refreshLogins();
+}
+const loginFields = row => ({name:row.querySelector(".lg-name").value,
+  sites:row.querySelector(".lg-sites").value, token:row.querySelector(".lg-token").value});
+function wireLoginRow(row, save){
+  row.querySelector(".lg-save").addEventListener("click", save);
+  for(const i of row.querySelectorAll("input:not([type=checkbox])")){
+    i.style.cssText = "width:100%;min-width:0;box-sizing:border-box";
+    i.addEventListener("keydown", e=>{ if(e.key==="Enter") save(); });
+  }
+}
 
 async function postLogin(body){
-  $("lg-save").disabled = true;
+  let ok = false;
   try {
     const r = await fetch("/api/credentials",{method:"POST",
       headers:{"content-type":"application/json"}, body:JSON.stringify(body)});
     const d = await r.json();
     if(!r.ok) throw new Error(d.error || r.status);
     say($("lg-status"), "saved ✓");
-    if("token" in body || body.name === editingLogin && body.delete) loginForm();
+    ok = true;
   } catch(e){ say($("lg-status"), "failed: " + e.message); }
   refreshLogins();
-  $("lg-save").disabled = false;
+  return ok;
 }
-$("lg-save").addEventListener("click", ()=>
-  postLogin({editing:editingLogin, name:$("lg-name").value, token:$("lg-token").value, sites:$("lg-sites").value}));
+wireLoginRow($("lg-add"), async ()=>{
+  if(await postLogin(loginFields($("lg-add"))))
+    for(const i of $("lg-add").querySelectorAll("input")) i.value = "";
+});
 
 // ---- pictures the server side blur skips ----------------------------------
 async function refreshBlurSkips(){
