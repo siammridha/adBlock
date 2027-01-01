@@ -26,6 +26,7 @@ going forward so the direction is clear.
 | ----------- | ------------------------------------------------------------- |
 | **Adblock** | Filtering decisions, blocklists, custom filters, rule testing |
 | **Proxy**   | HTTP(S) proxying, excluded hosts, TLS certificates            |
+| **Credentials** | Saved logins, and the swap of a fake token for the real one |
 | **DNS**     | DNS resolution, rewrite list                                  |
 | **Stats**   | Logs, log files, aggregated metrics                           |
 | **Tester**  | The rule-type test page, its filter list, test assets and switch |
@@ -86,6 +87,10 @@ Proxy never injects.
 Headers the Proxy sets to do its own job — hop-by-hop headers, connection handling,
 `Host` for the upstream request, TLS termination — are not filtering and are fine.
 The line is simple: if the reason for the change is a filter rule, Adblock makes it.
+
+Logins are a feature of their own, not a filter rule. The Proxy hands the headers to
+Credentials just before sending, and Credentials puts the real token in. The Proxy
+does not read or write a token itself.
 
 ---
 
@@ -175,12 +180,14 @@ is invalid. The Web App renders that response.
 **Exposes to the Web App:** APIs to read and update excluded hosts, proxy settings,
 and certificate state.
 
-**Calls:** the Adblock API for request decisions and for response rewriting; the DNS
-API to resolve hostnames; the Stats API to report traffic and blocking events.
+**Calls:** the Adblock API for request decisions and for response rewriting; the
+Credentials API to put the real token in a login header; the DNS API
+to resolve hostnames; the Stats API to report traffic and blocking events.
 
 The Proxy changes nothing itself. It carries bytes between the client and the upstream
 server, and it runs every request and every response past Adblock on the way. Whatever
-Adblock returns is what the Proxy sends. See core principle 6.
+Adblock returns is what the Proxy sends, after Credentials has filled in the login
+header. See core principle 6.
 
 Proxy resolves through the DNS module rather than implementing its own resolver, so
 that rewrites, upstream configuration, and DNS-level blocking apply consistently to
@@ -190,10 +197,43 @@ reach into DNS internals, and DNS never calls back into Proxy.
 **Owns internally:**
 
 - Connection handling, TLS termination, and forwarding
+- Refusing connections to this program's own dashboard, so a client of the proxy
+  can't control it. The tester's pages on the same port are let through
 - The excluded-hosts list and its persistence
 - Certificate generation, storage, and rotation — Proxy is currently the only module
   that needs TLS for HTTPS, and certificate handling stays here even if that changes
 - Its own settings and their persistence
+
+---
+
+## Credentials
+
+Lets a client use a login without holding its real token. The client gets a random
+fake token. Credentials swaps it for the real one on the way out.
+
+**Exposes to the Proxy:** one call, made last before a request is sent: here are the
+site, whether the connection is HTTPS, and the headers. Credentials changes the
+`Authorization` header, leaves it alone, or answers that the request must not be sent.
+The Proxy then refuses it with a `403` and logs the reason. The log copy of the
+headers is taken before the call, so it shows the fake token. Credentials also names
+the one path whose request body must not be logged, because the dashboard posts real
+tokens there.
+
+**Exposes to the Web App:** APIs to list, add, change, switch on or off, and delete logins. A list never
+includes a real token.
+
+**Calls:** nothing.
+
+**Owns internally:**
+
+- The saved logins and their persistence, in a file only its owner can read
+- Making the fake tokens
+- Validating names, tokens and sites. Changing a login's sites needs the token again
+- Deciding whether a token may go to a site: an exact name on the login's list, the
+  same name in the `Host` header, and HTTPS
+
+It never changes a URL or a body. A client could post its fake token into a page and
+read the real one back.
 
 ---
 
@@ -280,12 +320,13 @@ owns it.
 ## Allowed dependency directions
 
 ```
-Web App  ──────►  Adblock, Proxy, DNS, Stats, Tester
+Web App  ──────►  Adblock, Credentials, Proxy, DNS, Stats, Tester
 
 Proxy    ──────►  Adblock (request decisions, response rewriting)
 DNS      ──────►  Adblock (block decisions)
 
 Proxy    ──────►  DNS     (hostname resolution)
+Proxy    ──────►  Credentials (real token in a login header)
 
 Adblock  ──────►  Stats
 Proxy    ──────►  Stats
@@ -298,6 +339,7 @@ Anything not listed above is not allowed. In particular:
 
 - Nothing imports the Web App.
 - The Tester imports nothing. Only the Web App imports it.
+- Credentials imports nothing. Only the Proxy and the Web App import it.
 - Adblock does not import Proxy or DNS.
 - DNS does not import Proxy. The Proxy → DNS dependency is one-directional.
 - Nothing touches another module's internals — only its exposed API.
@@ -327,6 +369,7 @@ Before merging, confirm:
 - [ ] Validation lives with the module that owns the data, not the caller.
 - [ ] The Proxy does not edit any request or response. No URL rewriting, no header
       changes for filtering, no HTML editing, no injection, no stand-in bodies.
-      Adblock returns the changed version; the Proxy forwards it.
+      Adblock returns the changed version; the Proxy forwards it. Login tokens are
+      swapped by Credentials only.
 - [ ] The Web App changes are limited to API calls and rendering.
 - [ ] Any new network access, storage, or settings live inside the owning module.

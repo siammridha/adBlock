@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use adBlock::adblock::api::{spawn_blocklist_updater, BlocklistFetcher, ScriptletUpdater};
+use adBlock::credentials::api::Credentials;
 use adBlock::dns::api::{DnsConfig, DnsRuntime, DnsService};
 use adBlock::proxy::api::{
     CertAuthority, CertStore, EgressPolicy, ExclusionStore, HttpClient, Proxy, ProxyBaseConfig,
@@ -45,11 +46,10 @@ async fn main() -> Result<()> {
     // is how a container binds the dashboard somewhere other than loopback.
     let web_server_listen = std::env::var("WEB_SERVER_LISTEN")
         .unwrap_or_else(|_| proxy_base.server.web_server_listen.clone());
-    if !web_server_listen.is_empty() {
-        web_server_listen.parse::<std::net::SocketAddr>().map_err(|e| {
-            adBlock::Error::Config(format!("invalid web_server_listen '{web_server_listen}': {e}"))
-        })?;
-    }
+    let web_addr = match web_server_listen.as_str() {
+        "" => None,
+        listen => Some(web::parse_addr(listen)?),
+    };
 
     init_logging(&logging_cfg.level);
 
@@ -69,6 +69,9 @@ async fn main() -> Result<()> {
     let ca = Arc::new(CertAuthority::load(&ca_cert_path, &ca_key_path)?);
 
     let exclusions = Arc::new(ExclusionStore::load(proxy_base.server.exclusions_path()));
+
+    let credentials =
+        Arc::new(Credentials::load(&data_dir).map_err(adBlock::Error::Config)?);
 
     let info = StaticInfo {
         listen: proxy_base.server.listen.clone(),
@@ -101,7 +104,8 @@ async fn main() -> Result<()> {
     let client = Arc::new(
         HttpClient::with_extra_roots(&proxy_base.server.certs_dir())
             .with_connect_timeout(proxy_base.performance.upstream_timeout_ms)
-            .with_egress(egress.clone()),
+            .with_egress(egress.clone())
+            .with_dashboard_port(web_addr.map(|a| a.port())),
     );
     let fetch_client = Arc::new(
         adBlock::adblock::api::HttpClient::new()
@@ -113,6 +117,7 @@ async fn main() -> Result<()> {
     let proxy = Proxy::new(
         adblock.clone(),
         exclusions.clone(),
+        credentials.clone(),
         ca,
         state.clone(),
         client,
@@ -136,13 +141,13 @@ async fn main() -> Result<()> {
         dns_cfg.enabled,
     )?;
 
-    if !web_server_listen.is_empty() {
-        let addr = web::parse_addr(&web_server_listen)?;
+    if let Some(addr) = web_addr {
         let admin = web::Admin::new(
             state.clone(),
             adblock.clone(),
             curation.clone(),
             exclusions.clone(),
+            credentials,
             updater.clone(),
             fetcher.clone(),
             proxy_runtime.clone(),

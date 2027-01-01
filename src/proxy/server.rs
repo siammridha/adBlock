@@ -3,7 +3,8 @@
 //!
 //! It never edits a request or a response. Every request and every response
 //! goes past the Adblock API on the way through, and whatever Adblock hands
-//! back is what gets forwarded.
+//! back is what gets forwarded. Last thing before a request goes upstream,
+//! Credentials puts the real token in its login header.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
 use crate::adblock::api::{AdBlocker, Hangup, Waiting};
+use crate::credentials::api::{Credentials, EDIT_PATH};
 use crate::proxy::error::{Error, Result};
 use crate::proxy::exclusions::ExclusionStore;
 use crate::stats::api::Metric;
@@ -89,7 +91,7 @@ impl Upstream for HttpClient {
         port: u16,
     ) -> BoxFuture<'_, std::result::Result<TcpStream, BoxError>> {
         let host = host.to_string();
-        Box::pin(async move { self.connect_tcp(&host, port).await })
+        Box::pin(async move { self.connect_tcp(&host, port, true).await })
     }
 }
 
@@ -207,6 +209,7 @@ pub struct Proxy {
 struct Inner {
     adblock: Arc<AdBlocker>,
     exclusions: Arc<ExclusionStore>,
+    credentials: Arc<Credentials>,
     ca: Arc<CertAuthority>,
     state: Box<dyn ProxyEventLog>,
     client: Arc<dyn Upstream>,
@@ -217,18 +220,20 @@ impl Proxy {
     pub fn new(
         adblock: Arc<AdBlocker>,
         exclusions: Arc<ExclusionStore>,
+        credentials: Arc<Credentials>,
         ca: Arc<CertAuthority>,
         state: Arc<SharedState>,
         client: Arc<HttpClient>,
         egress: Arc<crate::proxy::egress::EgressPolicy>,
     ) -> Self {
         let resolver = Arc::new(EgressResolver(egress));
-        Self::with_seams(adblock, exclusions, ca, Box::new(state), client, resolver)
+        Self::with_seams(adblock, exclusions, credentials, ca, Box::new(state), client, resolver)
     }
 
     pub(crate) fn with_seams(
         adblock: Arc<AdBlocker>,
         exclusions: Arc<ExclusionStore>,
+        credentials: Arc<Credentials>,
         ca: Arc<CertAuthority>,
         state: Box<dyn ProxyEventLog>,
         client: Arc<dyn Upstream>,
@@ -238,6 +243,7 @@ impl Proxy {
             inner: Arc::new(Inner {
                 adblock,
                 exclusions,
+                credentials,
                 ca,
                 state,
                 client,
@@ -515,6 +521,11 @@ impl Proxy {
             return Ok(own.map(|b| full_body(Bytes::from(b))));
         }
 
+        // A login sent to the dashboard through this proxy is refused, but the
+        // refused request is logged too, and its real token must not be.
+        let logged_body =
+            if parts.uri.path() == EDIT_PATH { Bytes::new() } else { req_bytes.clone() };
+
         if decision.blocked {
             let by = decision.attribution.display();
             self.record_block(
@@ -522,7 +533,7 @@ impl Proxy {
                 &plan.host,
                 &by,
                 &req_hdrs,
-                &req_bytes,
+                &logged_body,
                 &req_enc,
             );
             // Dropping the connection or answering on it is the proxy's call,
@@ -549,25 +560,43 @@ impl Proxy {
                 &plan.host,
                 "DNS blackhole",
                 &req_hdrs,
-                &req_bytes,
+                &logged_body,
                 &req_enc,
             );
             return Err(Box::new(BlockedDropped));
         }
-
-        state.count(Metric::Requests, &plan.host);
 
         // Adblock decides what the request going upstream looks like — a
         // `$removeparam` cleaned URL, and asking for a body it can read. The
         // proxy hands over the request and forwards what comes back.
         self.inner.adblock.filter_request(&decision, &mut parts);
 
-        let fwd = Request::from_parts(parts, Full::new(req_bytes.clone()));
+        // After the headers were copied for the log and after Adblock, so neither
+        // sees the real token.
+        let https = plan.scheme == "https";
+        if let Err(why) = self.inner.credentials.swap(&plan.host, https, &mut parts.headers) {
+            self.record_block(
+                request_facts(&plan, &decision.req_type),
+                &plan.host,
+                &why,
+                &req_hdrs,
+                &logged_body,
+                &req_enc,
+            );
+            return Ok(Response::builder()
+                .status(hyper::StatusCode::FORBIDDEN)
+                .header("content-type", "text/plain")
+                .body(full_body(Bytes::from(format!("blocked by the proxy: {why}\n"))))?);
+        }
+
+        state.count(Metric::Requests, &plan.host);
+
+        let fwd = Request::from_parts(parts, Full::new(req_bytes));
 
         let (upstream, ech) = match self
             .inner
             .client
-            .send(fwd, &plan.host, plan.port, plan.scheme == "https")
+            .send(fwd, &plan.host, plan.port, https)
             .await
         {
             Ok(r) => r,
@@ -577,8 +606,8 @@ impl Proxy {
                 tracing::warn!(url = %plan.url, error = %cause, "upstream send failed");
                 let exchange =
                     state.record_failed(request_facts(&plan, &decision.req_type), &cause);
-                if !req_bytes.is_empty() {
-                    exchange.capture_request_body(&req_bytes, req_bytes.len(), &req_enc);
+                if !logged_body.is_empty() {
+                    exchange.capture_request_body(&logged_body, logged_body.len(), &req_enc);
                 }
                 exchange.attach(CaptureSlot::ReqHeaders, Box::new(|| req_hdrs));
                 return Err(e);
@@ -589,8 +618,8 @@ impl Proxy {
             upstream.status().as_u16(),
             ech,
         );
-        if !req_bytes.is_empty() {
-            exchange.capture_request_body(&req_bytes, req_bytes.len(), &req_enc);
+        if !logged_body.is_empty() {
+            exchange.capture_request_body(&logged_body, logged_body.len(), &req_enc);
         }
         exchange.attach(CaptureSlot::ReqHeaders, Box::new(|| req_hdrs));
         let resp_version = upstream.version();
@@ -782,6 +811,7 @@ mod tests {
         headers: Vec<(&'static str, &'static str)>,
         body: &'static [u8],
         calls: AtomicUsize,
+        auth: std::sync::Mutex<Option<hyper::header::HeaderValue>>,
     }
 
     impl CannedUpstream {
@@ -795,6 +825,7 @@ mod tests {
                 headers,
                 body,
                 calls: AtomicUsize::new(0),
+                auth: std::sync::Mutex::new(None),
             })
         }
     }
@@ -802,12 +833,13 @@ mod tests {
     impl Upstream for CannedUpstream {
         fn send(
             &self,
-            _req: Request<Full<Bytes>>,
+            req: Request<Full<Bytes>>,
             _host: &str,
             _port: u16,
             _tls: bool,
         ) -> BoxFuture<'_, std::result::Result<(Response<ResBody>, bool), BoxError>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            *self.auth.lock().unwrap() = req.headers().get(hyper::header::AUTHORIZATION).cloned();
             let mut b = Response::builder().status(self.status);
             for (k, v) in &self.headers {
                 b = b.header(*k, *v);
@@ -897,6 +929,16 @@ mod tests {
         client: Arc<dyn Upstream>,
         resolver: Arc<dyn Resolver>,
     ) -> (Proxy, Arc<SharedState>) {
+        let none = Credentials::load(std::path::Path::new("/nonexistent-for-tests")).unwrap();
+        proxy_with_credentials(adblock, Arc::new(none), client, resolver)
+    }
+
+    fn proxy_with_credentials(
+        adblock: Arc<AdBlocker>,
+        credentials: Arc<Credentials>,
+        client: Arc<dyn Upstream>,
+        resolver: Arc<dyn Resolver>,
+    ) -> (Proxy, Arc<SharedState>) {
         let state = Arc::new(SharedState::new(
             StaticInfo {
                 listen: String::new(),
@@ -913,7 +955,7 @@ mod tests {
         let exclusions = Arc::new(ExclusionStore::load(
             std::path::PathBuf::from("/nonexistent-for-tests/excluded-domains.conf"),
         ));
-        let proxy = Proxy::with_seams(adblock, exclusions, ca, Box::new(state.clone()), client, resolver);
+        let proxy = Proxy::with_seams(adblock, exclusions, credentials, ca, Box::new(state.clone()), client, resolver);
         (proxy, state)
     }
 
@@ -959,6 +1001,45 @@ mod tests {
         assert_eq!(recs[0].blocked_by, "||ads.example.com^ — custom");
         assert!(recs[0].req_headers.contains("accept: */*"));
         assert!(obs.events().iter().any(|e| e.kind == EventKind::Blocked));
+    }
+
+    #[tokio::test]
+    async fn a_login_reaches_its_own_site_only_and_never_the_log() {
+        let dir = std::env::temp_dir().join(format!("proxy-logins-{}", std::process::id()));
+        let credentials = Arc::new(Credentials::load(&dir).unwrap());
+        credentials.edit(br#"{"name":"gh","token":"REALTOKEN","sites":"api.github.com"}"#).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let sent = format!("Bearer {}", credentials.list()[0].placeholder);
+
+        let upstream = CannedUpstream::new(StatusCode::OK, vec![], b"ok");
+        let (proxy, state) = proxy_with_credentials(
+            blocker(&[], std::path::PathBuf::new()),
+            credentials,
+            upstream.clone(),
+            FixedResolver::to(&["93.184.216.34:443"]),
+        );
+        let mut obs = state.observe();
+
+        let auth = [("authorization", sent.as_str())];
+        let resp = proxy.handle_forward(get("https://api.github.com/user", &auth), true).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(upstream.auth.lock().unwrap().as_ref().unwrap(), "Bearer REALTOKEN");
+
+        let resp = proxy.handle_forward(get("https://evil.example/", &auth), true).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 1, "the refused request must not go upstream");
+
+        let body = br#"{"name":"gh","token":"REALTOKEN"}"#;
+        proxy.handle_forward(post("http://dashboard.example/api/credentials", &[], body), false).await.unwrap();
+
+        let recs = obs.records();
+        assert_eq!(recs.len(), 3);
+        assert_eq!(recs[1].blocked_by, "login 'gh' is not for this site");
+        for r in &recs {
+            assert!(!r.req_headers.contains("REALTOKEN"));
+            assert!(r.req_body.is_empty());
+        }
+        assert!(recs[0].req_headers.contains(&sent));
     }
 
     #[tokio::test]

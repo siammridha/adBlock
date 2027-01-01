@@ -53,7 +53,7 @@
   /* One shared look for every text/number/url input, textarea, and select:
      the dark field the proxy-service listener uses — thin border, small radius,
      monospace. Width/layout stays on the individual elements. */
-  input[type=text], input[type=number], input[type=url], input[type=search],
+  input[type=text], input[type=password], input[type=number], input[type=url], input[type=search],
   textarea, select {
     background:var(--bg); border:1px solid var(--border); color:var(--fg);
     border-radius:6px; padding:6px 9px;
@@ -124,6 +124,14 @@
   fieldset.group legend { font-weight:600; padding:0 6px; }
   fieldset.group h4 { margin:12px 0 6px; font-size:12px; color:var(--muted);
     text-transform:uppercase; letter-spacing:.06em; }
+  #pane-logins td { vertical-align:middle; }
+  .lg-btns { display:flex; gap:6px; align-items:center; }
+  .lg-btns button { flex:1; text-align:center; }
+  /* the code's end padding reserves the button's space, so it never wraps alone */
+  .lg-fake { font-size:12px; word-break:break-all; user-select:all; padding-right:24px; }
+  td:has(> .lg-fake) { text-wrap:balance; }
+  button.mini.lg-copy { width:18px; height:18px; margin-left:-18px; border-radius:5px; padding:0; vertical-align:middle; display:inline-flex; align-items:center; justify-content:center; }
+  .lg-copy svg { width:10px; height:10px; }
   .switches { display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
   /* A slider with its value beside it, the way HaramBlur shows blur amount and
      strictness. */
@@ -332,6 +340,7 @@
     <button class="tab" data-pane="pane-custom"><span class="ticon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg></span>Custom filters</button>
     <button class="tab" data-pane="pane-blocklists"><span class="ticon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span>Blocklists</button>
     <button class="tab" data-pane="pane-exclusions"><span class="ticon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="4.9" y1="4.9" x2="19.1" y2="19.1"/></svg></span>Excluded</button>
+    <button class="tab" data-pane="pane-logins"><span class="ticon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.7 12.3L21 2"/><path d="M16 7l3 3"/></svg></span>Logins</button>
     <button class="tab" data-pane="pane-proxycfg"><span class="ticon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg></span>Settings</button>
     <button class="tab" data-pane="pane-scriptlets"><span class="ticon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></span>Scriptlets</button>
     <button class="tab" data-pane="pane-tester"><span class="ticon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2v7.5L4.7 20.6a1 1 0 0 0 .9 1.4h12.8a1 1 0 0 0 .9-1.4L14 9.5V2"/><path d="M8.5 2h7"/><path d="M7 16h10"/></svg></span>Rule tester</button>
@@ -749,6 +758,34 @@
       reject the forged leaf. A bare domain matches it and all subdomains;
       <code>*.domain</code> matches subdomains only, not the domain itself. Persisted.</p>
     <p class="hint" id="ex-status"></p>
+  </section>
+
+  <section class="panel tabpane" id="pane-logins">
+    <h2>Logins <span class="hint" id="lg-count"></span></h2>
+    <div class="log">
+      <table>
+        <thead><tr><th style="width:40px">On</th><th style="width:15%">Name</th><th>Sites</th><th style="width:20%">Real token</th><th>Fake token</th><th style="width:130px"></th></tr></thead>
+        <tbody id="logins"></tbody>
+        <tfoot>
+          <tr id="lg-add">
+            <td></td>
+            <td><input type="text" class="lg-name" aria-label="Name of the new login" placeholder="github" autocomplete="off"></td>
+            <td><input type="text" class="lg-sites" aria-label="Sites for the new login" placeholder="github.com, api.github.com" autocomplete="off"></td>
+            <td><input type="password" class="lg-token" aria-label="Real token of the new login" placeholder="real token" autocomplete="off"></td>
+            <td class="hint">made when you add it</td>
+            <td><div class="lg-btns"><button class="mini lg-save">add</button></div></td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+    <p class="hint" id="lg-status" role="status"></p>
+    <p class="hint">Give the fake token to an app or container. When it is sent in the login
+      (<code>Authorization</code>) header to one of these sites over HTTPS, the proxy puts the real
+      token in its place. Sent to any other site, the request is blocked. Each site must be listed
+      in full; subdomains are not included.</p>
+    <p class="hint">The real token is never shown again. Use <b>edit</b> to change a login; its fake
+      token stays the same. Changing the sites needs the real token typed in again. A site on the Excluded
+      list does not work here. While a login is off, requests with its fake token are blocked.</p>
   </section>
 
   <section class="panel tabpane" id="pane-scriptlets">
@@ -1704,7 +1741,8 @@ $("err-clear").addEventListener("click", ()=>{
 // Last selection survives reloads, per section.
 const SECTIONS = {
   "sec-dashboard": ["pane-overview"],
-  "sec-proxy":     ["pane-requests", "pane-errors", "pane-exclusions", "pane-proxycfg"],
+  "sec-proxy":     ["pane-requests", "pane-errors", "pane-exclusions", "pane-logins",
+                    "pane-proxycfg"],
   "sec-dns":       ["pane-dns", "pane-dnsrw", "pane-dnscfg"],
   "sec-adblock":   ["pane-custom", "pane-blocklists", "pane-scriptlets", "pane-tester",
                     "pane-adblockcfg", "pane-blur"],
@@ -1733,6 +1771,7 @@ function showTab(pane){
   if(pane === "pane-proxycfg"){ refreshProxyCfg(); refreshAdblockEnabled(); }
   if(pane === "pane-adblockcfg" || pane === "pane-blur"){ refreshAdblockCfg(); }
   if(pane === "pane-blur") refreshBlurSkips();
+  if(pane === "pane-logins") refreshLogins();
   // The rule-type tester's own on/off switch.
   if(pane === "pane-setup") refreshTester();
   // The managed CA list.
@@ -1889,6 +1928,87 @@ $("ex-add").addEventListener("click", ()=>{
   if(domain) postExclusion({domain}, "adding " + domain + "…");
 });
 $("ex-domain").addEventListener("keydown", e=>{ if(e.key==="Enter") $("ex-add").click(); });
+
+// ---- logins ---------------------------------------------------------------
+let loginEdit = null;  // the row being edited; kept across refreshes with what was typed in it
+
+async function refreshLogins(){
+  try {
+    const r = await fetch("/api/credentials"); const d = await r.json();
+    $("logins").innerHTML = d.logins.map(x=>{
+      const n = esc(x.name).replaceAll('"', "&quot;");
+      return `<tr data-name="${n}"><td><input type="checkbox" class="lg-on"${x.enabled?" checked":""} aria-label="Use ${n}"></td>`+
+        `<td>${n}</td><td>${esc(x.sites.join(", "))}</td><td class="hint" aria-label="saved, not shown">********</td>`+
+        `<td><code class="lg-fake">${esc(x.placeholder)}</code>`+
+        `<button class="ghost mini lg-copy" title="Copy" aria-label="Copy the fake token of ${n}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg></button></td>`+
+        `<td><div class="lg-btns"><button class="ghost mini lg-edit" aria-label="Edit ${n}">edit</button>`+
+        `<button class="ghost mini lg-del" aria-label="Delete ${n}">del</button></div></td></tr>`;
+    }).join("") || `<tr><td colspan="6" class="hint">no logins</td></tr>`;
+    $("lg-count").textContent = `(${d.logins.length})`;
+    for(const row of document.querySelectorAll("#logins tr[data-name]")){
+      const name = row.dataset.name;
+      row.querySelector(".lg-on").addEventListener("change", e=>postLogin({name, enabled:e.target.checked}));
+      row.querySelector(".lg-copy").addEventListener("click", e=>
+        copyToClipboard(row.querySelector("code").textContent, e.currentTarget, "✓", "✗"));
+      row.querySelector(".lg-edit").addEventListener("click", ()=>editLogin(row));
+      row.querySelector(".lg-del").addEventListener("click", ()=>{
+        if(confirm(`Delete the login "${name}"? Its fake token stops working.`)) postLogin({name, delete:true});
+      });
+      if(loginEdit && loginEdit.dataset.name === name) row.replaceWith(loginEdit);
+    }
+  } catch(e){}
+}
+
+function editLogin(row){
+  if(loginEdit) stopLoginEdit();
+  const [on, name, sites, token, , buttons] = row.cells;
+  on.firstChild.disabled = true;
+  name.innerHTML = `<input type="text" class="lg-name" aria-label="Name" autocomplete="off">`;
+  name.firstChild.value = row.dataset.name;
+  const saved = sites.textContent;
+  sites.innerHTML = `<input type="text" class="lg-sites" aria-label="Sites" autocomplete="off">`;
+  sites.firstChild.value = saved;
+  token.innerHTML = `<input type="password" class="lg-token" aria-label="Real token" placeholder="empty = keep" autocomplete="off">`;
+  buttons.firstChild.innerHTML = `<button class="mini lg-save">save</button><button class="ghost mini lg-cancel">cancel</button>`;
+  loginEdit = row;
+  wireLoginRow(row, async ()=>{
+    if(await postLogin({editing:row.dataset.name, ...loginFields(row)})) stopLoginEdit();
+  });
+  row.querySelector(".lg-cancel").addEventListener("click", stopLoginEdit);
+  row.addEventListener("keydown", e=>{ if(e.key==="Escape") stopLoginEdit(); });
+  row.querySelector(".lg-name").focus();
+}
+function stopLoginEdit(){
+  loginEdit = null;
+  refreshLogins();
+}
+const loginFields = row => ({name:row.querySelector(".lg-name").value,
+  sites:row.querySelector(".lg-sites").value, token:row.querySelector(".lg-token").value});
+function wireLoginRow(row, save){
+  row.querySelector(".lg-save").addEventListener("click", save);
+  for(const i of row.querySelectorAll("input:not([type=checkbox])")){
+    i.style.cssText = "width:100%;min-width:0;box-sizing:border-box";
+    i.addEventListener("keydown", e=>{ if(e.key==="Enter") save(); });
+  }
+}
+
+async function postLogin(body){
+  let ok = false;
+  try {
+    const r = await fetch("/api/credentials",{method:"POST",
+      headers:{"content-type":"application/json"}, body:JSON.stringify(body)});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.error || r.status);
+    say($("lg-status"), "saved ✓");
+    ok = true;
+  } catch(e){ say($("lg-status"), "failed: " + e.message); }
+  refreshLogins();
+  return ok;
+}
+wireLoginRow($("lg-add"), async ()=>{
+  if(await postLogin(loginFields($("lg-add"))))
+    for(const i of $("lg-add").querySelectorAll("input")) i.value = "";
+});
 
 // ---- pictures the server side blur skips ----------------------------------
 async function refreshBlurSkips(){
@@ -2305,8 +2425,8 @@ function drawerText(){
   return out.join("\n");
 }
 // Copy `text`, flashing the result on the button that asked for it.
-async function copyToClipboard(text, btn){
-  const label = btn.textContent;
+async function copyToClipboard(text, btn, done = "copied", failed = "copy failed"){
+  btn.label ??= [...btn.childNodes];
   let ok = true;
   try { await navigator.clipboard.writeText(text); }
   catch { // no clipboard API (page served over plain http on a LAN address)
@@ -2316,8 +2436,8 @@ async function copyToClipboard(text, btn){
     try { ok = document.execCommand("copy"); } catch { ok = false; }
     ta.remove();
   }
-  btn.textContent = ok ? "copied" : "copy failed";
-  setTimeout(()=>{ btn.textContent = label; }, 1200);
+  btn.textContent = ok ? done : failed;
+  setTimeout(()=>btn.replaceChildren(...btn.label), 1200);
 }
 $("drawer-copy").addEventListener("click", e=>copyToClipboard(drawerText(), e.currentTarget));
 

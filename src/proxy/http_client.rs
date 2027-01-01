@@ -130,6 +130,7 @@ pub struct HttpClient {
     h2: Arc<Mutex<HashMap<PoolKey, (H2Sender, bool)>>>,
     connect_timeout: Option<std::time::Duration>,
     egress: Option<Arc<EgressPolicy>>,
+    dashboard_port: Option<u16>,
 }
 
 impl Default for HttpClient {
@@ -159,6 +160,7 @@ impl HttpClient {
             h2: Arc::default(),
             connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
             egress: None,
+            dashboard_port: None,
         }
     }
 
@@ -170,6 +172,13 @@ impl HttpClient {
 
     pub fn with_egress(mut self, egress: Arc<EgressPolicy>) -> Self {
         self.egress = Some(egress);
+        self
+    }
+
+    /// The port of this program's own dashboard. Requests to it are refused, so
+    /// that being able to use the proxy is not being able to control it.
+    pub fn with_dashboard_port(mut self, port: Option<u16>) -> Self {
+        self.dashboard_port = port;
         self
     }
 
@@ -190,10 +199,17 @@ impl HttpClient {
         };
         let mut req = to_origin_form(req);
 
+        // The rule-type tester shares the dashboard's port and has to stay
+        // reachable, or it could not test this proxy. Anything else there gets a
+        // fresh, checked connection: a pooled one may be the tester's.
+        let path = req.uri().path();
+        let tester = path == "/test" || path.starts_with("/test/");
+        let check = self.dashboard_port == Some(port) && !tester;
+
         // An upgrade uses its connection up, and only HTTP/1.1 can carry one:
         // it gets a fresh connection that is never pooled.
-        if is_websocket_upgrade(&req) {
-            return match self.dial(host, port, tls, true).await? {
+        if check || is_websocket_upgrade(&req) {
+            return match self.dial(host, port, tls, true, check).await? {
                 (Dialed::H1(mut sender), ech) => Ok((sender.send_request(req).await?, ech)),
                 (Dialed::H2(_), _) => Err("server chose h2 though only http/1.1 was offered".into()),
             };
@@ -219,7 +235,7 @@ impl HttpClient {
             }
         }
 
-        match self.dial(host, port, tls, false).await? {
+        match self.dial(host, port, tls, false, false).await? {
             (Dialed::H1(mut sender), ech) => {
                 let resp = sender.send_request(req).await?;
                 self.pool.park_when_ready(key, sender, ech);
@@ -251,8 +267,9 @@ impl HttpClient {
         port: u16,
         tls: bool,
         h1_only: bool,
+        check: bool,
     ) -> std::result::Result<(Dialed, bool), BoxError> {
-        let tcp = self.connect_tcp(host, port).await?;
+        let tcp = self.connect_tcp(host, port, check).await?;
         if !tls {
             return Ok((Dialed::H1(handshake(TokioIo::new(tcp)).await?), false));
         }
@@ -263,7 +280,7 @@ impl HttpClient {
                     Ok((stream, ech_used)) => return Ok((negotiated(stream).await?, ech_used)),
                     Err(e) => {
                         tracing::debug!(%host, error = %e, "ECH connect failed; retrying without ECH");
-                        let tcp = self.connect_tcp(host, port).await?;
+                        let tcp = self.connect_tcp(host, port, check).await?;
                         let stream = self.plain_tls_connect(host, tcp, h1_only).await?;
                         return Ok((negotiated(stream).await?, false));
                     }
@@ -279,14 +296,27 @@ impl HttpClient {
         &self,
         host: &str,
         port: u16,
+        check: bool,
     ) -> std::result::Result<TcpStream, BoxError> {
         let addrs = self.egress_addrs(host, port).await?;
         let tcp = match addrs {
             Some(addrs) => self.connect_first(host, port, &addrs).await?,
             None => self.connect_timed(host, (host, port)).await?,
         };
+        if check && self.is_own_dashboard(&tcp)? {
+            return Err("the dashboard can't be opened through the proxy".into());
+        }
         tcp.set_nodelay(true)?;
         Ok(tcp)
+    }
+
+    /// Judged by the address reached, not the name asked for: any name can be
+    /// made to point at this machine.
+    fn is_own_dashboard(&self, tcp: &TcpStream) -> std::io::Result<bool> {
+        let peer = tcp.peer_addr()?;
+        let ip = peer.ip().to_canonical();
+        Ok(self.dashboard_port == Some(peer.port())
+            && (ip.is_loopback() || ip == tcp.local_addr()?.ip().to_canonical()))
     }
 
     async fn egress_addrs(
@@ -1072,6 +1102,47 @@ mod tests {
             s.write_all(response).await.unwrap();
         });
         addr
+    }
+
+    #[tokio::test]
+    async fn the_dashboard_is_refused_but_its_tester_is_not() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let answer = hyper::service::service_fn(|_| async {
+                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::new())))
+                });
+                tokio::spawn(
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), answer),
+                );
+            }
+        });
+        let client = HttpClient::new().with_dashboard_port(Some(port));
+        for (host, path, allowed) in [
+            ("127.0.0.1", "/test/rules.txt", true),
+            ("127.0.0.1", "/api/requests", false),
+            ("127.0.0.1", "/", false),
+            ("127.0.0.1", "/testing", false),
+            ("localhost", "/api/requests", false),
+            ("0.0.0.0", "/api/requests", false),
+            ("127.0.0.1", "/test", true),
+        ] {
+            let req = Request::builder()
+                .uri(path)
+                .header(hyper::header::HOST, host)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let sent = client.send(req, host, port, false).await;
+            assert_eq!(sent.is_ok(), allowed, "{host}{path}");
+            if let Ok((resp, _)) = sent {
+                // Read to the end, so the connection is free to be reused.
+                resp.into_body().collect().await.unwrap();
+            }
+        }
+        assert!(client.connect_tcp("127.0.0.1", port, true).await.is_err(), "a raw tunnel");
     }
 
     #[tokio::test]
