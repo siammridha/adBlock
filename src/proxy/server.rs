@@ -27,7 +27,9 @@ use super::http_client::HttpClient;
 use crate::proxy::blackhole::{BlackholeProbe, EgressResolver, Resolver};
 use crate::proxy::ca::CertAuthority;
 use crate::proxy::{capture, pipeline};
-use crate::stats::api::{CaptureSlot, EventKind, Exchange, RequestFacts, SharedState};
+use crate::stats::api::{
+    CaptureFacts, CaptureSlot, EventKind, Exchange, Outcome, Recording, RequestFacts, SharedState,
+};
 
 /// What the record shows for this request. The resource type is Adblock's
 /// name for it, carried on the decision — the proxy only reports it.
@@ -97,8 +99,9 @@ impl Upstream for HttpClient {
 
 /// The slice of Stats the proxy needs: counters, event log, and opening a
 /// record for a request (which hands back a live handle to attach captured
-/// artifacts to as they arrive). Kept as a trait so Proxy states exactly what
-/// it needs from Stats instead of depending on the whole of it.
+/// artifacts to as they arrive), and handing a request to a capture. Kept as a
+/// trait so Proxy states exactly what it needs from Stats instead of depending on
+/// the whole of it.
 pub trait ProxyEventLog: Send + Sync {
     fn count(&self, metric: Metric, domain: &str);
     fn count_block(&self, metric: Metric, domain: &str);
@@ -108,6 +111,7 @@ pub trait ProxyEventLog: Send + Sync {
     fn record_blocked(&self, facts: RequestFacts<'_>, blocked_by: &str) -> Box<dyn ExchangeHandle>;
     fn record_failed(&self, facts: RequestFacts<'_>, error: &str) -> Box<dyn ExchangeHandle>;
     fn record_tunnel(&self, facts: RequestFacts<'_>, attribution: &str) -> Box<dyn ExchangeHandle>;
+    fn capture(&self, facts: &CaptureFacts<'_>) -> Recording;
 }
 
 /// The live handle a `ProxyEventLog::record_*` call hands back: where the proxy
@@ -152,6 +156,10 @@ impl ProxyEventLog for Arc<SharedState> {
 
     fn record_tunnel(&self, facts: RequestFacts<'_>, attribution: &str) -> Box<dyn ExchangeHandle> {
         Box::new(SharedState::record_tunnel(self, facts, attribution))
+    }
+
+    fn capture(&self, facts: &CaptureFacts<'_>) -> Recording {
+        SharedState::capture(self, facts)
     }
 }
 
@@ -360,14 +368,25 @@ impl Proxy {
         let state = &self.inner.state;
         let client = client_of(&req);
 
+        let mut page = String::new();
         let plan = pipeline::plan_connect(
             &authority,
             |host| {
                 let decision = self.inner.adblock.check_host("https", host, client);
+                page = decision.page;
                 decision.blocked.then(|| decision.attribution.display())
             },
             |host| self.inner.exclusions.matching(host),
         );
+        let capture = |request| {
+            state.capture(&CaptureFacts {
+                request,
+                page: &page,
+                version: req.version(),
+                headers: req.headers(),
+                body_hidden: false,
+            })
+        };
         if let pipeline::ConnectVerdict::Deny { blocked_by } = &plan.verdict {
             let facts = RequestFacts {
                 method: "CONNECT",
@@ -379,20 +398,21 @@ impl Proxy {
             // CONNECT request's headers are available — capture what we have.
             let hdrs = capture::headers_text(req.headers());
             self.record_block(facts, &plan.host, blocked_by, &hdrs, &[], "");
+            capture(facts).finish(Outcome::Blocked, blocked_by);
             return Err(Box::new(BlockedDropped));
         }
 
+        let facts = RequestFacts {
+            method: "CONNECT",
+            req_type: plan.record_label(),
+            url: &plan.url,
+            host: &plan.host,
+        };
         // Held for the tunnel's life so its close can be reported to the UI.
-        let exchange = state.record_tunnel(
-            RequestFacts {
-                method: "CONNECT",
-                req_type: plan.record_label(),
-                url: &plan.url,
-                host: &plan.host,
-            },
-            &plan.record_tag(),
-        );
+        let exchange = state.record_tunnel(facts, &plan.record_tag());
         let blind = matches!(plan.verdict, pipeline::ConnectVerdict::BlindTunnel { .. });
+        // The requests inside any other tunnel are captured one by one.
+        let recording = if blind { capture(facts) } else { Recording::default() };
         let host = plan.host;
         let proxy = self.clone();
 
@@ -402,7 +422,7 @@ impl Proxy {
                     let opened = std::time::Instant::now();
                     let io = TokioIo::new(upgraded);
                     if blind {
-                        let _ = proxy.blind_tunnel(io, &authority).await;
+                        let _ = proxy.blind_tunnel(io, &authority, recording).await;
                     } else if let Err(e) = proxy.mitm(io, &host, client).await {
                         tracing::warn!(%host, error = %e, "could not start MITM (certificate setup failed)");
                     }
@@ -468,21 +488,17 @@ impl Proxy {
         Ok(())
     }
 
-    async fn blind_tunnel<S>(&self, mut stream: S, authority: &str) -> Result<()>
+    async fn blind_tunnel<S>(&self, stream: S, authority: &str, recording: Recording) -> Result<()>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let (host, port) = crate::proxy::target::split_host_port(authority, 443);
-        let mut upstream = self
-            .inner
-            .client
-            .connect_raw(&host, port)
-            .await
-            .map_err(|e| Error::Other(format!("blind tunnel dial: {e}")))?;
-        tokio::io::copy_bidirectional(&mut stream, &mut upstream)
-            .await
-            .map(|_| ())
-            .map_err(Error::Io)
+        let upstream = self.inner.client.connect_raw(&host, port).await.map_err(|e| {
+            recording.finish(Outcome::Failed, &error_chain(e.as_ref()));
+            Error::Other(format!("blind tunnel dial: {e}"))
+        })?;
+        recording.tunnel_opened();
+        capture::carry(stream, upstream, recording).await.map_err(Error::Io)
     }
 
     async fn handle_forward<B>(
@@ -502,6 +518,17 @@ impl Proxy {
         // it, including what kind of resource it decided this is.
         let decision = self.inner.adblock.check_request(&plan.url, &req, client_of(&req));
 
+        // A login sent to the dashboard through this proxy is refused, but the
+        // refused request is logged too, and its real token must not be.
+        let body_hidden = req.uri().path() == EDIT_PATH;
+        let recording = state.capture(&CaptureFacts {
+            request: request_facts(&plan, &decision.req_type),
+            page: &decision.page,
+            version: req.version(),
+            headers: req.headers(),
+            body_hidden,
+        });
+
         // Collect the request up front so blocked and forwarded requests capture
         // their headers and body through the same path. A block happens before
         // the body would otherwise be read, so without this a blocked request
@@ -513,18 +540,15 @@ impl Proxy {
         parts.headers.remove(hyper::header::CONTENT_LENGTH);
         let req_enc = capture::content_encoding(&parts.headers);
         let req_hdrs = capture::headers_text(&parts.headers);
+        let logged_body = if body_hidden { Bytes::new() } else { req_bytes.clone() };
+        recording.request_body(&logged_body);
 
         // Some requests are Adblock asking itself something — the scripts it put
         // into the page calling home. It answers those; the proxy only sends the
         // answer on, and never upstream.
         if let Some(own) = self.inner.adblock.own_response(&decision, &req_bytes) {
-            return Ok(own.map(|b| full_body(Bytes::from(b))));
+            return Ok(answer(own, &recording, Outcome::Adblock, ""));
         }
-
-        // A login sent to the dashboard through this proxy is refused, but the
-        // refused request is logged too, and its real token must not be.
-        let logged_body =
-            if parts.uri.path() == EDIT_PATH { Bytes::new() } else { req_bytes.clone() };
 
         if decision.blocked {
             let by = decision.attribution.display();
@@ -542,6 +566,7 @@ impl Proxy {
             // other requests sharing this connection keep working.
             let stand_in = decision.redirect.is_some();
             if !stand_in && decision.host_wide {
+                recording.finish(Outcome::Blocked, &by);
                 return Err(Box::new(BlockedDropped));
             }
             if stand_in {
@@ -549,7 +574,7 @@ impl Proxy {
             }
             // What a block looks like is Adblock's; the proxy only sends it.
             let blocked = self.inner.adblock.blocked_response(decision);
-            return Ok(blocked.map(|b| full_body(Bytes::from(b))));
+            return Ok(answer(blocked, &recording, Outcome::Blocked, &by));
         }
 
         if self.inner.blackhole.is_blackholed(&plan.host, plan.port).await {
@@ -563,6 +588,7 @@ impl Proxy {
                 &logged_body,
                 &req_enc,
             );
+            recording.finish(Outcome::Blocked, "DNS blackhole");
             return Err(Box::new(BlockedDropped));
         }
 
@@ -571,22 +597,30 @@ impl Proxy {
         // proxy hands over the request and forwards what comes back.
         self.inner.adblock.filter_request(&decision, &mut parts);
 
-        // After the headers were copied for the log and after Adblock, so neither
-        // sees the real token.
+        // After the headers were copied for the log and the capture and after
+        // Adblock, so none of them sees the real token.
+        let shown_headers = capture::headers_sent(&parts, req_bytes.len());
         let https = plan.scheme == "https";
-        if let Err(why) = self.inner.credentials.swap(&plan.host, https, &mut parts.headers) {
-            self.record_block(
-                request_facts(&plan, &decision.req_type),
-                &plan.host,
-                &why,
-                &req_hdrs,
-                &logged_body,
-                &req_enc,
-            );
-            return Ok(Response::builder()
-                .status(hyper::StatusCode::FORBIDDEN)
-                .header("content-type", "text/plain")
-                .body(full_body(Bytes::from(format!("blocked by the proxy: {why}\n"))))?);
+        match self.inner.credentials.swap(&plan.host, https, &mut parts.headers) {
+            Ok(swapped) => {
+                let url = plan.url_sent(&parts.uri);
+                recording.sent(parts.method.as_str(), &url, &shown_headers, swapped);
+            }
+            Err(why) => {
+                self.record_block(
+                    request_facts(&plan, &decision.req_type),
+                    &plan.host,
+                    &why,
+                    &req_hdrs,
+                    &logged_body,
+                    &req_enc,
+                );
+                let refusal = Response::builder()
+                    .status(hyper::StatusCode::FORBIDDEN)
+                    .header("content-type", "text/plain")
+                    .body(format!("blocked by the proxy: {why}\n").into_bytes())?;
+                return Ok(answer(refusal, &recording, Outcome::Blocked, &why));
+            }
         }
 
         state.count(Metric::Requests, &plan.host);
@@ -610,6 +644,7 @@ impl Proxy {
                     exchange.capture_request_body(&logged_body, logged_body.len(), &req_enc);
                 }
                 exchange.attach(CaptureSlot::ReqHeaders, Box::new(|| req_hdrs));
+                recording.finish(Outcome::Failed, &cause);
                 return Err(e);
             }
         };
@@ -629,12 +664,20 @@ impl Proxy {
             CaptureSlot::RespHeaders,
             Box::new(move || format!("{resp_version:?} {resp_status}\n{}", capture::headers_text(&resp_headers))),
         );
+        recording.server_response(resp_status, resp_version, upstream.headers());
         if upstream.status() == hyper::StatusCode::SWITCHING_PROTOCOLS {
             if let Some(client_upgrade) = client_upgrade {
-                return Ok(self.splice_upgraded(upstream, client_upgrade, &plan.url, &decision, exchange));
+                return Ok(self.splice_upgraded(
+                    upstream,
+                    client_upgrade,
+                    &plan.url,
+                    &decision,
+                    exchange,
+                    recording,
+                ));
             }
         }
-        self.filter_response(upstream, &plan.url, &decision, exchange).await
+        self.filter_response(upstream, &plan.url, &decision, exchange, recording).await
     }
 
     /// The server agreed to switch protocols (a WebSocket): send its `101` on,
@@ -647,14 +690,17 @@ impl Proxy {
         url: &str,
         decision: &crate::adblock::api::BlockDecision,
         exchange: Box<dyn ExchangeHandle>,
+        recording: Recording,
     ) -> Response<ResBody> {
         let server = hyper::upgrade::on(&mut upstream);
         let (mut parts, _) = upstream.into_parts();
+        recording.switched(&parts.headers);
         self.inner.adblock.filter_response(url, decision, &mut parts, None, &Hangup::default());
+        recording.client_response(parts.status, &parts.headers, None);
         tokio::spawn(async move {
             let opened = std::time::Instant::now();
             if let (Ok(client), Ok(server)) = (client.await, server.await) {
-                let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(client), &mut TokioIo::new(server)).await;
+                let _ = capture::carry(TokioIo::new(client), TokioIo::new(server), recording).await;
             }
             exchange.closed(opened.elapsed().as_millis() as u64);
         });
@@ -670,6 +716,7 @@ impl Proxy {
         url: &str,
         decision: &crate::adblock::api::BlockDecision,
         exchange: Box<dyn ExchangeHandle>,
+        recording: Recording,
     ) -> std::result::Result<Response<ResBody>, BoxError> {
         let adblock = &self.inner.adblock;
         let buffer = adblock.reads_body(decision, resp.status().as_u16(), resp.headers());
@@ -679,11 +726,17 @@ impl Proxy {
         if !buffer {
             // Header-only work — a `$csp` rule — still belongs to Adblock.
             adblock.filter_response(url, decision, &mut parts, None, &Hangup::default());
-            let captured = capture::stream_response(exchange, body, resp_enc);
+            recording.client_response(parts.status, &parts.headers, None);
+            let captured = capture::stream_response(exchange, recording, body, resp_enc);
             return Ok(Response::from_parts(parts, captured.boxed()));
         }
 
-        let collected = body.collect().await?.to_bytes();
+        let collected = body
+            .collect()
+            .await
+            .inspect_err(|e| recording.finish(Outcome::Failed, &error_chain(e)))?
+            .to_bytes();
+        recording.server_body(&collected);
         exchange.capture_response_body(&collected, collected.len(), &resp_enc);
         // Held until the reply is built. If the client drops this request, the
         // future is dropped with it and the hang-up stops Adblock's work.
@@ -705,7 +758,10 @@ impl Proxy {
             tracing::info!(%url, injected = %names, "blur");
             exchange.attach(CaptureSlot::Injected, Box::new(move || names));
         }
-        let out = edit.body.map_or(collected, Bytes::from);
+        let edited = edit.body.map(Bytes::from).filter(|b| *b != collected);
+        recording.client_response(parts.status, &parts.headers, edited.as_ref());
+        recording.finish(Outcome::Forwarded, "");
+        let out = edited.unwrap_or(collected);
         Ok(Response::from_parts(parts, chunked_body(out)))
     }
 }
@@ -727,6 +783,19 @@ fn chunked_body(bytes: Bytes) -> ResBody {
 
 fn full_body(bytes: Bytes) -> ResBody {
     Full::new(bytes).map_err(|e| match e {}).boxed()
+}
+
+/// Send on an answer that did not come from the server.
+fn answer(
+    resp: Response<Vec<u8>>,
+    recording: &Recording,
+    outcome: Outcome,
+    why: &str,
+) -> Response<ResBody> {
+    let resp = resp.map(Bytes::from);
+    recording.client_response(resp.status(), resp.headers(), Some(resp.body()));
+    recording.finish(outcome, why);
+    resp.map(full_body)
 }
 
 fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
@@ -798,10 +867,12 @@ fn is_routine_close(err: &(dyn std::error::Error + 'static)) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use crate::proxy::blackhole::BLACKHOLE_TTL;
     use crate::adblock::api::MemoryListStore;
     use crate::adblock::api::AdblockConfig;
+    use crate::stats::api::CaptureStream;
     use crate::stats::api::LoggingConfig;
     use crate::stats::api::StaticInfo;
     use hyper::StatusCode;
@@ -1030,7 +1101,8 @@ mod tests {
         assert_eq!(upstream.calls.load(Ordering::SeqCst), 1, "the refused request must not go upstream");
 
         let body = br#"{"name":"gh","token":"REALTOKEN"}"#;
-        proxy.handle_forward(post("http://dashboard.example/api/credentials", &[], body), false).await.unwrap();
+        let save = || post("http://dashboard.example/api/credentials", &[], body);
+        proxy.handle_forward(save(), false).await.unwrap();
 
         let recs = obs.records();
         assert_eq!(recs.len(), 3);
@@ -1040,6 +1112,193 @@ mod tests {
             assert!(r.req_body.is_empty());
         }
         assert!(recs[0].req_headers.contains(&sent));
+
+        let capture = capture_one(&state);
+        let _ = proxy.handle_forward(get("https://api.github.com/user", &auth), true).await.unwrap();
+        let got = captured(capture).await;
+        assert_eq!(got.head("sent")["swapped"], true);
+        assert!(got.text().contains(&sent));
+        assert!(!got.text().contains("REALTOKEN"));
+
+        let capture = capture_one(&state);
+        proxy.handle_forward(get("https://evil.example/", &auth), true).await.unwrap();
+        let got = captured(capture).await;
+        assert_eq!(got.head("end")["outcome"], "blocked");
+        assert_eq!(got.head("end")["why"], "login 'gh' is not for this site");
+
+        let capture = capture_one(&state);
+        proxy.handle_forward(save(), false).await.unwrap();
+        let got = captured(capture).await;
+        assert_eq!(got.head("begin")["body_hidden"], true);
+        assert!(!got.text().contains("REALTOKEN"));
+    }
+
+    /// Everything a capture sent to the page.
+    struct Captured(Vec<(serde_json::Value, Vec<u8>)>);
+
+    impl Captured {
+        fn head(&self, kind: &str) -> &serde_json::Value {
+            self.find(|h| h["t"] == kind)
+        }
+
+        fn find(&self, wanted: impl Fn(&serde_json::Value) -> bool) -> &serde_json::Value {
+            &self.0.iter().find(|(h, _)| wanted(h)).unwrap_or_else(|| panic!("{}", self.text())).0
+        }
+
+        fn body(&self, part: &str) -> String {
+            let bytes = self.0.iter().filter(|(h, _)| h["part"] == part).flat_map(|(_, b)| b.clone());
+            String::from_utf8(bytes.collect()).unwrap()
+        }
+
+        fn text(&self) -> String {
+            self.0.iter().map(|(h, b)| format!("{h} {}\n", String::from_utf8_lossy(b))).collect()
+        }
+    }
+
+    fn capture_one(state: &SharedState) -> CaptureStream {
+        state.start_capture(br#"{"first": true}"#).unwrap()
+    }
+
+    async fn captured(mut stream: CaptureStream) -> Captured {
+        let mut got = Vec::new();
+        let all = async {
+            while let Some(frame) = stream.next().await {
+                let head = 8 + u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+                got.push((serde_json::from_slice(&frame[8..head]).unwrap(), frame[head..].to_vec()));
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), all).await.expect("the capture must end");
+        Captured(got)
+    }
+
+    #[tokio::test]
+    async fn a_capture_shows_both_sides_of_a_changed_page() {
+        let upstream = CannedUpstream::new(
+            StatusCode::OK,
+            vec![("content-type", "text/html")],
+            b"<html><head></head><body><div class=\"ad\">x</div></body></html>",
+        );
+        let (proxy, state) = css_only_proxy(
+            &["example.com##.ad", "*$removeparam=utm_source"],
+            upstream,
+            FixedResolver::to(&["93.184.216.34:80"]),
+        );
+        let capture = capture_one(&state);
+        let req = get(
+            "http://example.com/p?utm_source=x&id=1",
+            &[("accept", "text/html"), ("sec-fetch-dest", "document")],
+        );
+        let resp = proxy.handle_forward(req, false).await.unwrap();
+        let received = resp.into_body().collect().await.unwrap().to_bytes();
+
+        let got = captured(capture).await;
+        assert_eq!(got.head("begin")["url"], "http://example.com/p?utm_source=x&id=1");
+        assert_eq!(got.head("sent")["url"], "http://example.com/p?id=1");
+        assert_eq!(got.find(|h| h["side"] == "client")["body"], "changed");
+        assert!(!got.body("resp").contains("<style"), "what the server sent is not the changed page");
+        assert_eq!(got.body("resp_sent").as_bytes(), received);
+        assert!(got.body("resp_sent").contains("<style"));
+        assert_eq!(got.head("end")["outcome"], "forwarded");
+    }
+
+    #[tokio::test]
+    async fn a_capture_follows_a_streamed_response_to_its_end() {
+        let fetch = || get("http://example.com/a.bin", &[]);
+        let upstream = CannedUpstream::new(
+            StatusCode::OK,
+            vec![("content-type", "application/octet-stream")],
+            b"payload",
+        );
+        let (proxy, state) =
+            test_proxy(&[], upstream, FixedResolver::to(&["93.184.216.34:80"]));
+
+        let capture = capture_one(&state);
+        let resp = proxy.handle_forward(fetch(), false).await.unwrap();
+        resp.into_body().collect().await.unwrap();
+        let got = captured(capture).await;
+        assert_eq!(got.body("resp"), "payload");
+        assert_eq!(got.find(|h| h["side"] == "client")["body"], "same");
+        assert_eq!(got.head("end")["outcome"], "forwarded");
+
+        let capture = capture_one(&state);
+        drop(proxy.handle_forward(fetch(), false).await.unwrap());
+        assert_eq!(captured(capture).await.head("end")["outcome"], "aborted");
+    }
+
+    #[tokio::test]
+    async fn a_capture_includes_what_never_went_upstream() {
+        let (proxy, state) = test_proxy(
+            &["||ads.example.com^"],
+            Arc::new(FailingUpstream),
+            FixedResolver::to(&["93.184.216.34:80"]),
+        );
+
+        let capture = capture_one(&state);
+        proxy.handle_forward(get("http://ads.example.com/a.js", &[]), false).await.unwrap_err();
+        let got = captured(capture).await;
+        assert_eq!(got.head("end")["outcome"], "blocked");
+        assert!(got.head("end")["why"].as_str().unwrap().contains("||ads.example.com^"));
+
+        let capture = capture_one(&state);
+        proxy.handle_forward(get("http://example.com/", &[]), false).await.unwrap_err();
+        let got = captured(capture).await;
+        assert_eq!(got.head("end")["outcome"], "failed");
+        assert!(got.head("end")["why"].as_str().unwrap().contains("connect refused"));
+
+        let capture = capture_one(&state);
+        let own = get("http://example.com/__abx/blur-model/nope.txt", &[]);
+        proxy.handle_forward(own, false).await.unwrap();
+        let got = captured(capture).await;
+        assert_eq!(got.head("end")["outcome"], "adblock");
+        assert_eq!(got.find(|h| h["side"] == "client")["status"], 404);
+    }
+
+    #[tokio::test]
+    async fn a_capture_counts_an_excluded_hosts_tunnel_without_its_contents() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = origin.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = origin.accept().await.unwrap();
+            let mut buf = [0u8; 6];
+            s.read_exact(&mut buf).await.unwrap();
+            s.write_all(b"answer!").await.unwrap();
+        });
+        let (mut proxy, state) = test_proxy(
+            &[],
+            Arc::new(HttpClient::new()),
+            FixedResolver::to(&["93.184.216.34:443"]),
+        );
+        let dir = std::env::temp_dir().join(format!("proxy-capture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exclusions = ExclusionStore::load(dir.join("excluded.conf"));
+        exclusions.add("localhost").unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        Arc::get_mut(&mut proxy.inner).unwrap().exclusions = Arc::new(exclusions);
+        let listener = Proxy::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(proxy.accept_loop(listener));
+
+        let capture = capture_one(&state);
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let connect = format!("CONNECT localhost:{port} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n");
+        client.write_all(connect.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(client.read_u8().await.unwrap());
+        }
+        client.write_all(b"secret").await.unwrap();
+        let mut answer = [0u8; 7];
+        client.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"answer!");
+        drop(client);
+
+        let got = captured(capture).await;
+        assert_eq!(got.head("begin")["method"], "CONNECT");
+        let end = got.head("end");
+        assert_eq!((&end["outcome"], &end["up"], &end["down"]), (&"forwarded".into(), &6.into(), &7.into()));
+        assert!(!got.text().contains("secret"));
     }
 
     #[tokio::test]
@@ -1171,7 +1430,7 @@ mod tests {
             s.write_all(&buf[..n]).await.unwrap();
         });
 
-        let (proxy, _state) = test_proxy(
+        let (proxy, state) = test_proxy(
             &[],
             Arc::new(HttpClient::new()),
             FixedResolver::to(&["93.184.216.34:80"]),
@@ -1180,6 +1439,7 @@ mod tests {
         let proxy_addr = listener.local_addr().unwrap();
         tokio::spawn(proxy.accept_loop(listener));
 
+        let capture = capture_one(&state);
         let mut client = TcpStream::connect(proxy_addr).await.unwrap();
         client
             .write_all(
@@ -1197,10 +1457,20 @@ mod tests {
         }
         assert!(head.starts_with(b"HTTP/1.1 101"), "{}", String::from_utf8_lossy(&head));
 
-        client.write_all(b"ping").await.unwrap();
-        let mut echoed = [0u8; 4];
+        // A text message. Its zero mask leaves the letters as they are.
+        let message = *b"\x81\x84\0\0\0\0ping";
+        client.write_all(&message).await.unwrap();
+        let mut echoed = [0u8; 10];
         client.read_exact(&mut echoed).await.unwrap();
-        assert_eq!(&echoed, b"ping");
+        assert_eq!(echoed, message);
+        drop(client);
+
+        let got = captured(capture).await;
+        assert_eq!(got.find(|h| h["side"] == "client")["status"], 101);
+        let sent = got.0.iter().find(|(h, _)| h["t"] == "ws" && h["from"] == "client").unwrap();
+        assert_eq!((&sent.0["kind"], sent.1.as_slice()), (&"text".into(), b"ping".as_slice()));
+        assert!(got.0.iter().any(|(h, _)| h["t"] == "ws" && h["from"] == "server"));
+        assert_eq!(got.head("end")["outcome"], "forwarded");
     }
 
     #[tokio::test]

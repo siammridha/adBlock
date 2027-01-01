@@ -15,6 +15,19 @@ pub(crate) struct RequestPlan {
     pub method: String,
 }
 
+impl RequestPlan {
+    /// The full URL of the request as it goes out, whose path may have changed.
+    pub fn url_sent(&self, uri: &hyper::Uri) -> String {
+        crate::proxy::target::HttpTarget {
+            scheme: self.scheme.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            path: uri.path_and_query().map_or("/", |p| p.as_str()).to_string(),
+        }
+        .url()
+    }
+}
+
 pub(crate) fn plan_request<B>(
     req: &Request<B>,
     secure: bool,

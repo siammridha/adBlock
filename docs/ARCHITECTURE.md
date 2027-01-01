@@ -116,7 +116,8 @@ The caller hands over the request as it arrived and does not describe it. What k
 of resource this is, which page it came from, whether it might be a beacon — filter
 rules match on all three (`$script`, `$image`, `$domain=`, `$1p`/`$3p`, `$ping`), so
 Adblock reads them off the request itself. It names the resource type in its answer,
-for the caller to log.
+for the caller to log. It names the page it judged the request against too, so a
+capture can be limited to one site and what that site loads.
 
 It also says who is asking: the address the request came from. That is the one thing
 about a request that is not in it — it belongs to the connection, and only the caller
@@ -214,8 +215,10 @@ fake token. Credentials swaps it for the real one on the way out.
 **Exposes to the Proxy:** one call, made last before a request is sent: here are the
 site, whether the connection is HTTPS, and the headers. Credentials changes the
 `Authorization` header, leaves it alone, or answers that the request must not be sent.
-The Proxy then refuses it with a `403` and logs the reason. The log copy of the
-headers is taken before the call, so it shows the fake token. Credentials also names
+The Proxy then refuses it with a `403` and logs the reason. The copy of the
+headers for the log and for a capture is taken before the call, so it shows the fake
+token. The answer also says whether a token was put in, which is all a capture shows
+of it. Credentials also names
 the one path whose request body must not be logged, because the dashboard posts real
 tokens there.
 
@@ -256,7 +259,13 @@ blocking events.
 ## Stats
 
 **Exposes to the Web App:** APIs to query, display, and manage logs and metrics —
-including retention settings and clearing data.
+including retention settings and clearing data. Also a capture: hand over a filter,
+get back a stream of matching requests in full, or an error. Dropping the stream ends
+the capture.
+
+**Exposes to the Proxy and DNS:** calls to report what happened. For a capture the
+Proxy reports a request and its response as they arrived and as it sent them on, and
+a copy of the bytes of a WebSocket. It does not ask whether a capture is running.
 
 **Calls:** the Adblock, Proxy, and DNS APIs to collect logs and other data.
 
@@ -268,6 +277,11 @@ including retention settings and clearing data.
   described, and how it is packed to be decoded later. A caller hands over the
   bytes it saw and the encoding they arrived under, and nothing else
 - Aggregation and querying
+- Captures: checking the filter, allowing one at a time, unpacking bodies and
+  WebSocket messages, and the format of the stream. A request that does not match is
+  not copied. Nothing is kept: each piece is sent to the page and forgotten, and only
+  what the page has not taken yet waits in memory. Comparing the two versions and
+  building the HAR file is display work, done in the browser
 - Its own settings and their persistence
 
 ---

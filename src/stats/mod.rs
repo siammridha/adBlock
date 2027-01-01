@@ -24,6 +24,7 @@ pub mod history;
 mod logs;
 mod persist;
 mod records;
+mod recording;
 
 use errors::ErrorLog;
 pub use config::LoggingConfig;
@@ -33,6 +34,8 @@ use logs::RotatingLog;
 pub use records::{
     CaptureSlot, DnsOutcome, DnsRecord, RequestDetail, RequestKind, RequestRecord, UiMsg,
 };
+use recording::Recorder;
+pub use recording::{CaptureError, CaptureFacts, CaptureStream, Outcome, Recording};
 
 #[derive(Clone, Copy)]
 pub struct RequestFacts<'a> {
@@ -157,6 +160,7 @@ pub struct SharedState {
     settings_store: Option<OverrideStore<StatsOverrides>>,
     log_rotate_hours: std::sync::atomic::AtomicU32,
     stats_exclusions: Option<StatsExclusions>,
+    recorder: Arc<Recorder>,
     pub info: StaticInfo,
 }
 
@@ -177,6 +181,7 @@ impl SharedState {
             settings_store: None,
             log_rotate_hours: std::sync::atomic::AtomicU32::new(DEFAULT_LOG_ROTATE_HOURS),
             stats_exclusions: None,
+            recorder: Arc::default(),
             info,
         }
     }
@@ -383,7 +388,20 @@ impl SharedState {
         self.begin(RequestKind::Failed, facts, 0, error.to_string(), false)
     }
 
+    /// Start a capture for a dashboard page, with the filter it sent. The
+    /// capture lasts as long as the returned stream does.
+    pub fn start_capture(&self, filter: &[u8]) -> std::result::Result<CaptureStream, CaptureError> {
+        self.recorder.start(filter)
+    }
+
+    /// A request arrived. A capture takes it whatever the log settings and the
+    /// stats exclusions say.
+    pub fn capture(&self, facts: &CaptureFacts<'_>) -> Recording {
+        self.recorder.capture(facts)
+    }
+
     pub fn record_dns(&self, mut record: DnsRecord) {
+        self.recorder.dns(&record);
         if !self.log_requests || self.stats_excluded(&record.domain) {
             return;
         }

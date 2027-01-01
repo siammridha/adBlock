@@ -27,6 +27,7 @@ use crate::stats::api::SharedState;
 use crate::tester::api::Tester;
 
 mod blocklists;
+mod capture;
 mod certs;
 mod credentials;
 mod dns;
@@ -42,6 +43,7 @@ use self::blocklists::{
     adblock_settings_json, blocklist_text_json, blocklists_json, blur_skips_json, check_rule,
     edit_adblock_config, edit_blur_skips, scriptlet_source_json, scriptlets_json,
 };
+use self::capture::capture_stream;
 use self::credentials::{credentials_json, edit_credentials};
 use self::dns::{
     check_dns_rule, dns_json, edit_dns_config, edit_dns_upstreams, edit_rewrites, probe_ech,
@@ -137,6 +139,7 @@ impl Admin {
 
         loop {
             let (stream, _peer) = listener.accept().await?;
+            drop_when_silent(&stream);
             let admin = self.clone();
             tokio::spawn(async move {
                 let io = TokioIo::new(stream);
@@ -174,7 +177,17 @@ impl Admin {
             return res;
         }
 
+        // A page of another site can post any other content type here without
+        // being asked first, and could keep the one capture to itself.
+        let is_json = req
+            .headers()
+            .get(hyper::header::CONTENT_TYPE)
+            .is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
+
         match (&method, path.as_str()) {
+            (&Method::POST, "/api/capture") if !is_json => {
+                text_status(StatusCode::UNSUPPORTED_MEDIA_TYPE, "send application/json")
+            }
             (&Method::GET, "/") => html(dashboard()),
             (&Method::GET, "/api/stream") => {
                 sse_stream(self.state.clone(), self.web_server_listen.clone())
@@ -238,6 +251,7 @@ impl Admin {
             "/api/scriptlets/update" => {
                 blocklists::update_scriptlets(&self.state, &self.updater, &self.curation).await
             }
+            "/api/capture" => capture_stream(&self.state, body),
             "/api/stats/reset" => {
                 stats::reset(&self.state, &self.dns_runtime.service(), &self.web_server_listen)
             }
@@ -292,6 +306,19 @@ impl Admin {
     fn with_dns(&self, f: impl FnOnce(Arc<DnsService>) -> AdminResponse) -> AdminResponse {
         f(self.dns_runtime.service())
     }
+}
+
+/// End the connection when sent data goes unconfirmed for this long, so a capture
+/// does not go on for a page that is gone. macOS has no such setting.
+fn drop_when_silent(stream: &tokio::net::TcpStream) {
+    #[cfg(target_os = "linux")]
+    if let Err(e) = socket2::SockRef::from(stream)
+        .set_tcp_user_timeout(Some(std::time::Duration::from_secs(10)))
+    {
+        tracing::debug!(error = %e, "admin conn keeps the default timeout");
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = stream;
 }
 
 pub fn parse_addr(s: &str) -> Result<SocketAddr> {
@@ -428,6 +455,36 @@ mod tests {
             .uri(path)
             .body(Full::new(Bytes::from(body.to_string())))
             .unwrap()
+    }
+
+    fn start_capture(filter: &str) -> Request<Full<Bytes>> {
+        let mut req = post("/api/capture", filter);
+        req.headers_mut().insert("content-type", "application/json".parse().unwrap());
+        req
+    }
+
+    #[tokio::test]
+    async fn only_one_page_captures_at_a_time() {
+        let admin = admin(&[], Arc::new(CannedDownloader("")));
+        let plain = admin.route(post("/api/capture", "{}")).await;
+        assert_eq!(plain.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let bad = admin.route(start_capture(r#"{"site":"a b"}"#)).await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        let mut first = admin.route(start_capture("{}")).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let second = admin.route(start_capture("{}")).await;
+        assert_eq!(second.status(), StatusCode::CONFLICT);
+        assert!(body_json(second).await["error"].as_str().unwrap().contains("already capturing"));
+        assert!(first.body_mut().frame().await.is_some(), "the first one keeps going");
+
+        drop(first);
+        let again = async {
+            while admin.route(start_capture("{}")).await.status() != StatusCode::OK {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), again).await.unwrap();
     }
 
     async fn body_json(resp: AdminResponse) -> Value {

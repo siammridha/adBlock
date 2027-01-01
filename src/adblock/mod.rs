@@ -187,6 +187,10 @@ pub struct BlockDecision {
     /// The `$type` this request was matched as. Adblock names it; the caller
     /// only reports it.
     pub req_type: String,
+    /// The page this request was judged as coming from: its referer, or the page
+    /// the client last opened when the referer was withheld. Empty when neither
+    /// is known. The caller only reports it.
+    pub page: String,
     /// One of Adblock's own page-facing endpoints, matched off the URL before
     /// any rule was consulted. The caller hands the request body back to
     /// `own_response` and forwards the answer.
@@ -213,6 +217,7 @@ impl BlockDecision {
             csp: None,
             wants_body: false,
             req_type: String::new(),
+            page: String::new(),
             route: None,
             renders_a_page: false,
             may_blur: false,
@@ -378,21 +383,24 @@ impl AdBlocker {
         req: &hyper::Request<B>,
         client: Option<std::net::IpAddr>,
     ) -> BlockDecision {
-        // Adblock's own endpoints are recognised before anything else looks at
-        // the request, so no filter list can shadow one and none of them ever
+        // Adblock's own endpoints are recognised before any rule looks at the
+        // request, so no filter list can shadow one and none of them ever
         // reaches the site.
-        if let Some((handler, rest)) = routes::match_url(url) {
-            return BlockDecision {
-                route: Some((handler, rest.to_string())),
-                ..BlockDecision::pass()
-            };
-        }
+        let route = routes::match_url(url);
         let req_type = classify::request_type(req);
         // A frame whose referer was withheld leaves `source_url` empty. The page
         // this client is on is the nearest thing to the parent uBO would use.
         let mut source = classify::source_url(req, url, &req_type);
         if source.is_empty() {
             source = self.page_for(client);
+        }
+        if let Some((handler, rest)) = route {
+            return BlockDecision {
+                route: Some((handler, rest.to_string())),
+                req_type,
+                page: source,
+                ..BlockDecision::pass()
+            };
         }
         let decision = self.check(url, &source, &req_type);
         // Only a page that is actually going to load becomes the client's page,
@@ -461,16 +469,15 @@ impl AdBlocker {
         client: Option<std::net::IpAddr>,
     ) -> BlockDecision {
         let root = format!("{scheme}://{host}/");
+        let page = self.page_for(client);
         let as_navigation = self.check(&root, &root, "document");
-        if !as_navigation.blocked {
-            return BlockDecision::pass();
+        if as_navigation.blocked {
+            let from_page = self.check(&root, &page, "document");
+            if from_page.blocked {
+                return from_page;
+            }
         }
-        let from_page = self.check(&root, &self.page_for(client), "document");
-        if from_page.blocked {
-            from_page
-        } else {
-            BlockDecision::pass()
-        }
+        BlockDecision { page, ..BlockDecision::pass() }
     }
 
     pub fn check(&self, url: &str, source_url: &str, request_type: &str) -> BlockDecision {
@@ -484,7 +491,12 @@ impl AdBlocker {
                 Some(root) => root == url || self.match_request(&root, source_url, "document").blocked,
                 None => false,
             };
-        BlockDecision { req_type: request_type.to_string(), host_wide, ..decision }
+        BlockDecision {
+            req_type: request_type.to_string(),
+            page: source_url.to_string(),
+            host_wide,
+            ..decision
+        }
     }
 
     fn match_request(&self, url: &str, source_url: &str, request_type: &str) -> BlockDecision {
@@ -537,6 +549,7 @@ impl AdBlocker {
                     || (!renders_a_page && may_blur)),
             // Filled in by `check`, which is the only way in here.
             req_type: String::new(),
+            page: String::new(),
             route: None,
             renders_a_page,
             may_blur,
@@ -1564,10 +1577,13 @@ mod tests {
         );
 
         visit(&b, "https://news.example.org/", client);
-        assert!(
-            !b.check_host("https", "ads.example.com", Some(client)).blocked,
-            "on the page the exception names, the tunnel has to open"
-        );
+        let tunnel = b.check_host("https", "ads.example.com", Some(client));
+        assert!(!tunnel.blocked, "on the page the exception names, the tunnel has to open");
+        assert_eq!(tunnel.page, "https://news.example.org/");
+
+        let image = hyper::Request::builder().uri("https://cdn.example.net/a.png").body(()).unwrap();
+        let image = b.check_request("https://cdn.example.net/a.png", &image, Some(client));
+        assert_eq!(image.page, "https://news.example.org/");
     }
 
     #[test]
