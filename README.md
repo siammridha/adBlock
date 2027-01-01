@@ -103,6 +103,7 @@ cargo build --release
 > | `excluded-domains.conf`   | proxy | domains tunneled blind, one per line (`!` prefix = switched off) |
 > | `active-ca.json`          | proxy | which managed CA signs leaves |
 > | `adblock.json`            | adblock | whether adblock filters at all (`enabled`), and which rules it may act on: `redirect`, `removeparam`, `csp`, `cosmetic`, `scriptlets`, `runtime` |
+> | `blur-skip.conf`          | adblock | picture addresses the server-side blur skips, one per line (`!` prefix = switched off) |
 > | `dns-server.json`         | dns   | DNS listener: `enabled`, `listen` |
 > | `dns-settings.json`       | dns   | upstreams, mode, bootstrap, cache size, TTL bounds, ECH, AAAA resolution |
 > | `dns-rewrites.conf`       | dns   | local DNS records (`!` prefix = switched off) |
@@ -179,6 +180,13 @@ The server-side blur stops when the browser drops the request (a refresh, a
 closed tab or browser): the image download, the wait for the model, a model run
 already in progress, and the blur all end, and a cancelled picture is not
 counted as processed.
+
+Pictures that never show people, such as map tiles, can skip the server-side blur.
+Add their address under **Server blur skip list** in the dashboard's blur tab. An
+entry is a host (`example.com`, subdomains included), a host and the start of a
+path (`google.com/maps`), or either with `*` for any text (`khms*.google.com`). It
+is compared with the picture's own address, not the page's, and a match is
+streamed on without being buffered. The in-browser blur does not use this list.
 
 ```bash
 docker run -d --name adblock \
@@ -285,6 +293,7 @@ JSON API (all on `web_server_listen`):
 | `/api/blocklist?name=`   | GET      | one list's raw rule text (for editing)         |
 | `/api/adblock`           | GET      | adblock settings: `enabled`, `redirect`, `removeparam`, `csp`, `cosmetic`, `scriptlets`, `runtime` |
 | `/api/adblock/config`    | POST     | set any of those seven switches                |
+| `/api/adblock/blur-skip` | GET/POST | picture addresses the server-side blur skips (add / delete / enable / disable) |
 | `/api/check`             | POST     | test a URL against rules (`{url,type?,source?}`)|
 | `/api/exclusions`        | GET/POST | domains that bypass MITM (add / delete / enable / disable) |
 | `/api/server`            | GET      | proxy + DNS listener status (enabled / listen / running) |

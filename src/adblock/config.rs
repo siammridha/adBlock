@@ -38,6 +38,10 @@ impl AdblockConfig {
         self.data_dir.join("settings").join("adblock.json")
     }
 
+    pub fn blur_skip_path(&self) -> PathBuf {
+        self.data_dir.join("settings").join("blur-skip.conf")
+    }
+
     /// Validate Adblock's own settings. Adblock has no invalid states today:
     /// every field has a usable default and none can be set to a value that
     /// would break the module, so there is currently nothing to reject. This

@@ -16,6 +16,7 @@ use hangup::Hangup;
 
 pub mod api;
 mod blur_detect;
+mod blur_skip;
 mod classify;
 pub mod commands;
 pub mod config;
@@ -113,6 +114,7 @@ pub struct AdBlocker {
     /// once loading has been tried and failed, so a broken or absent model
     /// is not retried on every image.
     blur_model: std::sync::OnceLock<Option<blur_detect::BlurModel>>,
+    blur_skip: blur_skip::BlurSkipList,
     /// Where Adblock reports the server-blur's throughput. Set once by the
     /// root after construction (`set_stats`) — every call site that builds an
     /// `AdBlocker` for a test never needs to supply one, and a count is
@@ -195,6 +197,9 @@ pub struct BlockDecision {
     /// this rather than `wants_body` to decide whether the full page-editing
     /// path (cosmetic CSS, scriptlets, the runtime script) applies.
     renders_a_page: bool,
+    /// Whether the server-side blur may look at this, if it is a picture: the
+    /// blur is on and the address is not on its skip list.
+    may_blur: bool,
 }
 
 impl BlockDecision {
@@ -210,6 +215,7 @@ impl BlockDecision {
             req_type: String::new(),
             route: None,
             renders_a_page: false,
+            may_blur: false,
         }
     }
 }
@@ -337,6 +343,7 @@ pub fn with_store(
             decisions: settings::DecisionPolicy::load(cfg.settings_path()),
             blur_model_dir: cfg.blur_model_dir(),
             blur_model: std::sync::OnceLock::new(),
+            blur_skip: blur_skip::BlurSkipList::load(cfg.blur_skip_path()),
             stats: std::sync::OnceLock::new(),
             pages: Mutex::new(HashMap::new()),
         }),
@@ -504,6 +511,7 @@ impl AdBlocker {
         let engine = self.core.engine.read().expect("engine lock").clone();
         let result = engine.check_network_request(&request);
         let allow = self.decisions.settings();
+        let may_blur = allow.blurring_server() && !self.blur_skip.matches(url);
         BlockDecision {
             blocked: result.matched,
             // Filled in by `check`, which is the only way in here.
@@ -526,11 +534,12 @@ impl AdBlocker {
             // for real once its headers arrive, in `reads_body`.
             wants_body: !result.matched
                 && ((renders_a_page && allow.injects())
-                    || (!renders_a_page && allow.blurring_server())),
+                    || (!renders_a_page && may_blur)),
             // Filled in by `check`, which is the only way in here.
             req_type: String::new(),
             route: None,
             renders_a_page,
+            may_blur,
         }
     }
 
@@ -637,7 +646,7 @@ impl AdBlocker {
     pub fn reads_body(&self, decision: &BlockDecision, status: u16, headers: &hyper::HeaderMap) -> bool {
         decision.wants_body
             && (rewrite::response_is_editable(status, headers)
-                || rewrite::response_is_blurrable_image(status, headers))
+                || (decision.may_blur && rewrite::response_is_blurrable_image(status, headers)))
     }
 
     /// Turn the response the server sent into the response to forward.
@@ -870,6 +879,17 @@ impl AdBlocker {
         body: &[u8],
     ) -> std::result::Result<settings::DecisionSettings, String> {
         Ok(self.decisions.apply(&settings::DecisionOverrides::parse(body)?))
+    }
+
+    /// The picture addresses the server-side blur skips.
+    pub fn blur_skips(&self) -> Vec<blur_skip::BlurSkip> {
+        self.blur_skip.list()
+    }
+
+    /// Change that list. The caller hands over the raw request body, as with
+    /// `set_decisions`.
+    pub fn edit_blur_skips(&self, body: &[u8]) -> std::result::Result<(), String> {
+        self.blur_skip.edit(body)
     }
 
     pub fn check_dns(&self, domain: &str) -> BlockDecision {
@@ -2121,6 +2141,28 @@ mod tests {
         assert!(edit.body.is_none() && edit.injected.is_empty(), "a hung-up caller gets no work done: {:?}", edit.injected);
 
         std::fs::remove_dir_all(&data_dir).ok();
+    }
+
+    /// A picture on the skip list is streamed on: neither buffered nor shown to
+    /// the model, also when it is opened on its own as a page.
+    #[test]
+    fn the_server_blur_leaves_a_picture_on_the_skip_list_alone() {
+        let data_dir = std::env::temp_dir().join(format!("blur-skip-decision-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let (b, _) =
+            with_store(&AdblockConfig { data_dir: data_dir.clone(), ..cfg(&[]) }, Arc::new(MemoryListStore::new())).unwrap();
+        b.set_decisions(br#"{"blur_server":true}"#).unwrap();
+        b.edit_blur_skips(br#"{"url":"khms*.maps.test"}"#).unwrap();
+
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(hyper::header::CONTENT_TYPE, "image/jpeg".parse().unwrap());
+        for (url, want) in [("https://khms0.maps.test/kh/1", false), ("https://photos.test/1.jpg", true)] {
+            for kind in ["image", "fetch", "document"] {
+                let d = b.check(url, "https://www.maps.test/", kind);
+                assert_eq!(b.reads_body(&d, 200, &headers), want, "{url} as {kind}");
+            }
+        }
+        std::fs::remove_dir_all(&data_dir).unwrap();
     }
 
     /// `blur_server` only means "buffer this in case it's a picture" — it must
