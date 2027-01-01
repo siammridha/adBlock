@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use adBlock::adblock::api::{spawn_blocklist_updater, BlocklistFetcher, ScriptletUpdater};
+use adBlock::credentials::api::Credentials;
 use adBlock::dns::api::{DnsConfig, DnsRuntime, DnsService};
 use adBlock::proxy::api::{
     CertAuthority, CertStore, EgressPolicy, ExclusionStore, HttpClient, Proxy, ProxyBaseConfig,
@@ -70,6 +71,9 @@ async fn main() -> Result<()> {
 
     let exclusions = Arc::new(ExclusionStore::load(proxy_base.server.exclusions_path()));
 
+    let credentials =
+        Arc::new(Credentials::load(&data_dir).map_err(adBlock::Error::Config)?);
+
     let info = StaticInfo {
         listen: proxy_base.server.listen.clone(),
         started: Instant::now(),
@@ -113,6 +117,7 @@ async fn main() -> Result<()> {
     let proxy = Proxy::new(
         adblock.clone(),
         exclusions.clone(),
+        credentials.clone(),
         ca,
         state.clone(),
         client,
@@ -143,6 +148,7 @@ async fn main() -> Result<()> {
             adblock.clone(),
             curation.clone(),
             exclusions.clone(),
+            credentials,
             updater.clone(),
             fetcher.clone(),
             proxy_runtime.clone(),

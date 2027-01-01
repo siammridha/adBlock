@@ -5,6 +5,7 @@
 #![allow(non_snake_case)]
 
 pub mod adblock;
+pub mod credentials;
 pub mod dns;
 mod error;
 pub mod proxy;

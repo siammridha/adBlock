@@ -6,6 +6,9 @@ target/
 
 step-ca-data/
 
+# Real login tokens; the image bakes in the rest of data/settings.
+data/settings/credentials.json*
+
 # Orchestration and docs aren't needed to compile.
 docker-compose*.yml
 *.md

@@ -1,12 +1,12 @@
 //! Architecture-boundary lint.
 //!
-//! Every module (`adblock`, `proxy`, `dns`, `stats`) exposes a single public
+//! Every module (`adblock`, `credentials`, `proxy`, `dns`, `stats`, `tester`) exposes a single public
 //! interface: its `api` facade. Sibling modules and the web app must reach a
 //! module only through that facade, and only along the dependency edges the
 //! architecture allows (see `docs/ARCHITECTURE.md`).
 //!
 //! This test scans the source tree and fails on:
-//!   1. any cross-module path into one of the four modules that does not go
+//!   1. any cross-module path into one of those modules that does not go
 //!      through `::api::`, and
 //!   2. any cross-module reference that is not on the allowed dependency graph.
 //!
@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 
 /// The modules that hide behind an `api` facade. `web` has no facade: it
 /// implements nothing and is only wired up from the root.
-const FACADE_MODULES: [&str; 5] = ["adblock", "proxy", "dns", "stats", "tester"];
-const ALL_MODULES: [&str; 6] = ["adblock", "proxy", "dns", "stats", "tester", "web"];
+const FACADE_MODULES: [&str; 6] = ["adblock", "credentials", "proxy", "dns", "stats", "tester"];
+const ALL_MODULES: [&str; 7] = ["adblock", "credentials", "proxy", "dns", "stats", "tester", "web"];
 
 /// A file belongs to a "zone": the module it lives in, `web`, or `root`
 /// (the top-level wiring files: main.rs, lib.rs, config.rs, error.rs).
@@ -35,16 +35,17 @@ fn zone_of(rel_to_src: &Path) -> String {
 /// module; the rest follow the architecture's dependency edges.
 fn allowed_targets(zone: &str) -> &'static [&'static str] {
     match zone {
-        "root" => &["adblock", "proxy", "dns", "stats", "tester", "web"],
-        "web" => &["adblock", "proxy", "dns", "stats", "tester"],
+        "root" => &["adblock", "credentials", "proxy", "dns", "stats", "tester", "web"],
+        "web" => &["adblock", "credentials", "proxy", "dns", "stats", "tester"],
         "adblock" => &["stats"],
-        "proxy" => &["adblock", "dns", "stats"],
+        "proxy" => &["adblock", "credentials", "dns", "stats"],
         "dns" => &["adblock", "stats"],
         "stats" => &["adblock", "proxy", "dns"],
         // The tester judges rules from inside the browser. It asks no module
         // anything, so that nothing it reports depends on this project's own
         // filtering being the one under test.
         "tester" => &[],
+        "credentials" => &[],
         _ => &[],
     }
 }

@@ -63,7 +63,7 @@ An intercepting HTTP/HTTPS proxy in Rust that blocks ads and trackers:
                                   upstream
 ```
 
-`src/` holds six modules. Each owns its own settings, storage, validation, and
+`src/` holds seven modules. Each owns its own settings, storage, validation, and
 outbound networking, and is reachable from outside only through its `api`
 submodule. Nothing is shared between them — no `utils/`, no common config, no
 shared error type; duplication is preferred to coupling. The full rules, the
@@ -73,7 +73,8 @@ allowed dependency edges, and how they are enforced are in
 | Module    | Owns                                                                                |
 |-----------|-------------------------------------------------------------------------------------|
 | `adblock` | Filter engine and block decisions (including `$redirect` bodies, `$removeparam` URLs and `$csp` directives), rewriting the pages that pass through (cosmetic CSS, procedural rules, scriptlets, the live-DOM runtime), the uBO scriptlet library, blocklist storage/fetching/auto-update, custom filters, the rule tester. |
-| `proxy`   | The accept loop, plain-HTTP forwarding, CONNECT/MITM, WebSocket upgrades (`ws://` and MITM'd `wss://`, spliced over a dedicated HTTP/1.1 upstream connection), the signing CA and managed cert store, MITM exclusions, its pooled upstream HTTP client (HTTP/1.1 or HTTP/2 by ALPN, with a Chrome-ordered TLS handshake and HTTP/2 settings, close to a browser's but not identical), egress policy (resolver-only, IPv6). Request header names go upstream with the case and order the client wrote (`Host`, not `host`), because some sites reset a connection that differs from a browser's. It changes no request and no response: every one goes past the adblock API and whatever comes back is what it forwards. |
+| `proxy`   | The accept loop, plain-HTTP forwarding, CONNECT/MITM, WebSocket upgrades (`ws://` and MITM'd `wss://`, spliced over a dedicated HTTP/1.1 upstream connection), the signing CA and managed cert store, MITM exclusions, its pooled upstream HTTP client (HTTP/1.1 or HTTP/2 by ALPN, with a Chrome-ordered TLS handshake and HTTP/2 settings, close to a browser's but not identical), egress policy (resolver-only, IPv6). Request header names go upstream with the case and order the client wrote (`Host`, not `host`), because some sites reset a connection that differs from a browser's. It changes no request and no response: every one goes past the adblock API and whatever comes back is what it forwards, with the real token put in by `credentials` when a login is used. |
+| `credentials` | The saved logins: real tokens, the fake token for each, the sites each may go to, and the swap of one for the other. |
 | `dns`     | The DNS listener, cache, upstream pool (UDP/TCP/DoT/DoH) and health, rewrites, ECH stripping and probing. |
 | `stats`   | Counters, the rolling 24 h window, the event log, the request/query logs and their rotating files on disk, body capture storage and decoding, retention. |
 | `tester`  | The rule-type test page at `/test`, the filter list it serves, its test assets, and the record of which of them arrived. Calls nothing — every verdict is reached in the browser, so the page reports on whichever blocker is running. |
@@ -101,6 +102,7 @@ cargo build --release
 > | `proxy-server.json`       | proxy | proxy listener: `enabled`, `listen` |
 > | `proxy-settings.json`     | proxy | egress (`resolver_only`, `disable_ipv6`) |
 > | `excluded-domains.conf`   | proxy | domains tunneled blind, one per line (`!` prefix = switched off) |
+> | `credentials.json`        | credentials | saved logins, real tokens included; readable by the owner only |
 > | `active-ca.json`          | proxy | which managed CA signs leaves |
 > | `adblock.json`            | adblock | whether adblock filters at all (`enabled`), and which rules it may act on: `redirect`, `removeparam`, `csp`, `cosmetic`, `scriptlets`, `runtime` |
 > | `blur-skip.conf`          | adblock | picture addresses the server-side blur skips, one per line (`!` prefix = switched off) |
@@ -145,6 +147,42 @@ want for cert-pinned apps (banking, etc.). Manage them live in the dashboard's
 switched off instead of deleted — it stays in the list, but the host is
 inspected like any other.
 
+### Logins
+
+A login lets an app or container use a token without holding it. Add one in the
+dashboard's **Logins** tab: a name, the real token, and the sites it is for. The
+proxy makes a random fake token for it. Give the app the fake one.
+
+When a request carries the fake token in its `Authorization` header, the proxy
+puts the real one in its place. `Bearer`, `token` and `Basic` (git over HTTPS) all
+work. The URL and the body are never touched.
+
+The real token only goes out over HTTPS, and only to the sites listed for it.
+Sites are exact: `github.com` does not cover `api.github.com`. If the fake token is
+sent anywhere else, the request gets a `403` and is logged as blocked.
+
+| App         | Give it the fake token as  | Sites |
+|-------------|----------------------------|-------|
+| `gh`, git   | `GH_TOKEN`                 | `github.com`, `api.github.com`, `uploads.github.com` |
+| Claude Code | `CLAUDE_CODE_OAUTH_TOKEN` (the real one comes from `claude setup-token`) | `api.anthropic.com`, `platform.claude.com` |
+
+Things to know:
+
+- The app must use the proxy and trust its CA. git over SSH does not use the
+  proxy, and a domain on the **Excluded** list is never swapped.
+- The app can still do whatever the token allows, through the proxy. Use a token
+  with few permissions.
+- The dashboard never shows the real token again, and the logged request holds the
+  fake one. Changing a login's sites needs the token typed in again.
+- A site's reply is passed on and logged unchanged. If a site repeats the token in
+  its reply, the app sees it and it is in the log.
+- git uses `GH_TOKEN` only after `gh auth setup-git`.
+- Tokens are stored unencrypted in `data/settings/credentials.json`. Keep `data/`
+  out of any folder a container can read. The file is left out of the Docker image.
+- Anything that can use the proxy can also open the dashboard through it, even when
+  the dashboard's port is closed. It can't read a real token there, but it can read
+  the logs, change settings and delete logins.
+
 ---
 
 ## Run with Docker
@@ -159,8 +197,8 @@ docker build -t adblock:latest .
 In Lookout, the `release-build` task runs this on the Mac. It asks for a version
 and tags the image with that version and `latest`.
 
-The image bakes in this checkout's own `data/certs`, `data/settings`,
-`data/blocklists`, `data/scriptlets/scriptlets.json`, and `data/blur-model`, and
+The image bakes in this checkout's own `data/certs`, `data/settings`
+(without saved logins), `data/blocklists`, `data/scriptlets/scriptlets.json`, and `data/blur-model`, and
 sets `WEB_SERVER_LISTEN=0.0.0.0:8081`, so it comes up already configured and
 listening on all interfaces — no bind-mounts needed to start it:
 
@@ -296,6 +334,7 @@ JSON API (all on `web_server_listen`):
 | `/api/adblock/blur-skip` | GET/POST | picture addresses the server-side blur skips (add / delete / enable / disable) |
 | `/api/check`             | POST     | test a URL against rules (`{url,type?,source?}`)|
 | `/api/exclusions`        | GET/POST | domains that bypass MITM (add / delete / enable / disable) |
+| `/api/credentials`       | GET/POST | logins: list without the real tokens / add, change, delete |
 | `/api/server`            | GET      | proxy + DNS listener status (enabled / listen / running) |
 | `/api/server/config`     | POST     | start/stop or rebind the proxy & DNS listeners live (persisted) |
 | `/api/proxy`             | GET      | proxy settings: egress policy                  |

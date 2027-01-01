@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 
 use crate::adblock::api::ScriptletUpdater;
 use crate::adblock::api::{AdBlocker, ListCuration};
+use crate::credentials::api::{Credentials, EDIT_PATH as CREDENTIALS_PATH};
 use crate::dns::api::DnsRuntime;
 use crate::dns::api::DnsService;
 use crate::proxy::api::ProxyRuntime;
@@ -27,6 +28,7 @@ use crate::tester::api::Tester;
 
 mod blocklists;
 mod certs;
+mod credentials;
 mod dns;
 mod exclusions;
 mod logs;
@@ -40,6 +42,7 @@ use self::blocklists::{
     adblock_settings_json, blocklist_text_json, blocklists_json, blur_skips_json, check_rule,
     edit_adblock_config, edit_blur_skips, scriptlet_source_json, scriptlets_json,
 };
+use self::credentials::{credentials_json, edit_credentials};
 use self::dns::{
     check_dns_rule, dns_json, edit_dns_config, edit_dns_upstreams, edit_rewrites, probe_ech,
     rewrites_json,
@@ -83,6 +86,7 @@ pub struct Admin {
     adblock: Arc<AdBlocker>,
     curation: Arc<ListCuration>,
     exclusions: Arc<ExclusionStore>,
+    credentials: Arc<Credentials>,
     updater: Arc<ScriptletUpdater>,
     fetcher: Arc<BlocklistFetcher>,
     proxy_runtime: Arc<ProxyRuntime>,
@@ -100,6 +104,7 @@ impl Admin {
         adblock: Arc<AdBlocker>,
         curation: Arc<ListCuration>,
         exclusions: Arc<ExclusionStore>,
+        credentials: Arc<Credentials>,
         updater: Arc<ScriptletUpdater>,
         fetcher: Arc<BlocklistFetcher>,
         proxy_runtime: Arc<ProxyRuntime>,
@@ -114,6 +119,7 @@ impl Admin {
             adblock,
             curation,
             exclusions,
+            credentials,
             updater,
             fetcher,
             proxy_runtime,
@@ -192,6 +198,7 @@ impl Admin {
                 json_ok(blocklist_text_json(&self.curation, &query))
             }
             (&Method::GET, "/api/exclusions") => json_ok(exclusions_json(&self.exclusions)),
+            (&Method::GET, CREDENTIALS_PATH) => json_ok(credentials_json(&self.credentials)),
             (&Method::GET, "/api/stats/exclusions") => json_ok(stats::exclusions_json(&self.state)),
             (&Method::GET, "/api/server") => {
                 json_ok(server::server_status_json(&self.proxy_runtime, &self.dns_runtime).await)
@@ -246,6 +253,7 @@ impl Admin {
             "/api/certs" => certs::edit_certs(&self.certs, &self.state, body),
             "/api/blocklists" => self.add_blocklist(body).await,
             "/api/exclusions" => edit_exclusions(&self.state, &self.exclusions, body),
+            CREDENTIALS_PATH => edit_credentials(&self.state, &self.credentials, body),
             "/api/adblock/config" => edit_adblock_config(&self.state, &self.adblock, body),
             "/api/adblock/blur-skip" => edit_blur_skips(&self.state, &self.adblock, body),
             "/api/tester/config" => self.set_tester_enabled(body),
@@ -394,6 +402,7 @@ mod tests {
             adblock,
             curation,
             exclusions,
+            Arc::new(Credentials::load(dns_dir).unwrap()),
             updater,
             fetcher,
             proxy_runtime,
@@ -560,6 +569,23 @@ mod tests {
         let resp = admin.route(post("/api/adblock/blur-skip", r#"{"url":"/no/site"}"#)).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(body_json(resp).await["error"], "'/no/site' is not a site or picture address");
+    }
+
+    #[tokio::test]
+    async fn a_saved_login_is_listed_without_its_token() {
+        let dir = std::env::temp_dir().join(format!("web-logins-{}", std::process::id()));
+        let admin = admin_in(&[], Arc::new(CannedDownloader("")), &dir);
+
+        let add = r#"{"name":"gh","token":"REALTOKEN","sites":"github.com"}"#;
+        let saved = body_json(admin.route(post("/api/credentials", add)).await).await;
+        let listed = body_json(admin.route(get("/api/credentials")).await).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(saved, listed);
+        assert_eq!(listed["logins"][0]["sites"], json!(["github.com"]));
+        assert!(!listed.to_string().contains("REALTOKEN"));
+
+        let resp = admin.route(post("/api/credentials", r#"{"name":"x"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
