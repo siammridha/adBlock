@@ -37,6 +37,8 @@ pub struct LoginView {
 #[derive(Deserialize)]
 struct Edit {
     name: String,
+    /// The saved login being edited, under the name it has now.
+    editing: Option<String>,
     #[serde(default)]
     token: String,
     #[serde(default)]
@@ -90,7 +92,14 @@ impl Credentials {
 
         let mut logins = self.logins.write().expect("logins lock");
         let mut next = logins.clone();
-        let at = next.iter().position(|l| l.name == name);
+        let find = |name: &str| next.iter().position(|l| l.name == name);
+        let at = match &edit.editing {
+            Some(old) if old != name && find(name).is_some() => {
+                return Err(format!("there is already a login named '{name}'"));
+            }
+            Some(old) => Some(find(old).ok_or_else(|| format!("no login named '{old}'"))?),
+            None => find(name),
+        };
 
         if edit.delete {
             next.remove(at.ok_or_else(|| format!("no login named '{name}'"))?);
@@ -105,16 +114,16 @@ impl Credentials {
             match at {
                 Some(i) => {
                     let new_sites = !sites.is_empty() && sites != next[i].sites;
-                    if token.is_empty() {
+                    if !token.is_empty() {
+                        next[i].token = token.into();
+                    } else if new_sites {
                         // Otherwise anyone who can open the dashboard could point a
                         // saved token at a site of their own and read it there.
-                        return Err(if new_sites {
-                            "type the token again to change its sites".into()
-                        } else {
-                            "type the token".into()
-                        });
+                        return Err("type the token again to change its sites".into());
+                    } else if edit.editing.is_none() {
+                        return Err("type the token".into());
                     }
-                    next[i].token = token.into();
+                    next[i].name = name.into();
                     if new_sites {
                         next[i].sites = sites;
                     }
@@ -338,6 +347,34 @@ mod tests {
 
         c.edit(br#"{"name":"github","delete":true}"#).unwrap();
         assert!(c.list().is_empty());
+    }
+
+    #[test]
+    fn editing_renames_without_the_token_but_never_moves_it() {
+        let dir = TempDir::new("rename");
+        let (c, fake) = with_github(&dir);
+        c.edit(br#"{"name":"other","token":"t","sites":"example.com"}"#).unwrap();
+
+        c.edit(br#"{"editing":"github","name":"work","sites":"github.com, api.github.com"}"#).unwrap();
+        assert_eq!(c.list().len(), 2);
+        assert_eq!((c.list()[0].name.as_str(), &c.list()[0].placeholder), ("work", &fake));
+        let mut h = auth(&format!("Bearer {fake}"));
+        c.swap("github.com", true, &mut h).unwrap();
+        assert_eq!(h[AUTHORIZATION], format!("Bearer {REAL}").as_str(), "token kept");
+
+        for bad in [
+            r#"{"editing":"work","name":"work","sites":"evil.example"}"#,
+            r#"{"editing":"work","name":"new","sites":"evil.example"}"#,
+            r#"{"editing":"work","name":"other"}"#,
+            r#"{"editing":"gone","name":"new","token":"t","sites":"example.com"}"#,
+        ] {
+            assert!(c.edit(bad.as_bytes()).is_err(), "{bad}");
+        }
+        assert_eq!(c.list()[0].name, "work");
+        assert_eq!(c.list()[0].sites, ["github.com", "api.github.com"]);
+
+        c.edit(br#"{"editing":"work","name":"work","token":"new","sites":"github.com"}"#).unwrap();
+        assert_eq!(c.list()[0].sites, ["github.com"]);
     }
 
     #[test]

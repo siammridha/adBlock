@@ -176,7 +176,8 @@ Things to know:
 - The app can still do whatever the token allows, through the proxy. Use a token
   with few permissions.
 - The dashboard never shows the real token again, and the logged request holds the
-  fake one. Changing a login's sites needs the token typed in again.
+  fake one. **Edit** changes a login and keeps its fake token. Changing its sites
+  needs the real token typed in again.
 - A site's reply is passed on and logged unchanged. If a site repeats the token in
   its reply, the app sees it and it is in the log.
 - git uses `GH_TOKEN` only after `gh auth setup-git`.

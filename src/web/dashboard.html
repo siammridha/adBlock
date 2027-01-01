@@ -756,7 +756,7 @@
     <h2>Logins <span class="hint" id="lg-count"></span></h2>
     <div class="log">
       <table>
-        <thead><tr><th style="width:40px">On</th><th>Name</th><th>Sites</th><th>Fake token</th><th style="width:70px"></th></tr></thead>
+        <thead><tr><th style="width:40px">On</th><th>Name</th><th>Sites</th><th>Fake token</th><th style="width:110px"></th></tr></thead>
         <tbody id="logins"></tbody>
       </table>
     </div>
@@ -765,14 +765,15 @@
       <input type="password" id="lg-token" aria-label="Real token" placeholder="real token" autocomplete="off" style="flex:1;min-width:160px">
       <input type="text" id="lg-sites" aria-label="Sites for this login" placeholder="github.com, api.github.com" autocomplete="off" style="flex:1;min-width:180px">
       <button id="lg-save">Save login</button>
+      <button class="ghost" id="lg-cancel" hidden>Cancel</button>
     </div>
     <p class="hint" id="lg-status" role="status"></p>
     <p class="hint">Give the fake token to an app or container. When it is sent in the login
       (<code>Authorization</code>) header to one of these sites over HTTPS, the proxy puts the real
       token in its place. Sent to any other site, the request is blocked. Each site must be listed
       in full; subdomains are not included.</p>
-    <p class="hint">The real token is never shown again. To replace it or change the sites, save the
-      same name with the token typed in again; the fake token stays the same. A site on the Excluded
+    <p class="hint">The real token is never shown again. Use <b>edit</b> to change a login; its fake
+      token stays the same. Changing the sites needs the real token typed in again. A site on the Excluded
       list does not work here. While a login is off, requests with its fake token are blocked.</p>
   </section>
 
@@ -1926,7 +1927,8 @@ async function refreshLogins(){
       return `<tr><td><input type="checkbox" class="lg-on" data-name="${n}"${x.enabled?" checked":""} aria-label="Use ${n}"></td>`+
         `<td>${n}</td><td>${esc(x.sites.join(", "))}</td>`+
         `<td><code style="word-break:break-all;user-select:all">${esc(x.placeholder)}</code></td>`+
-        `<td><button class="ghost mini lg-del" data-name="${n}" aria-label="Delete ${n}">del</button></td></tr>`;
+        `<td style="white-space:nowrap"><button class="ghost mini lg-edit" data-name="${n}" data-sites="${esc(x.sites.join(", "))}" aria-label="Edit ${n}">edit</button> `+
+        `<button class="ghost mini lg-del" data-name="${n}" aria-label="Delete ${n}">del</button></td></tr>`;
     }).join("") || `<tr><td colspan="5" class="hint">no logins</td></tr>`;
     $("lg-count").textContent = `(${d.logins.length})`;
     for(const b of document.querySelectorAll(".lg-del"))
@@ -1934,10 +1936,25 @@ async function refreshLogins(){
         if(confirm(`Delete the login "${b.dataset.name}"? Its fake token stops working.`))
           postLogin({name:b.dataset.name, delete:true});
       });
+    for(const b of document.querySelectorAll(".lg-edit"))
+      b.addEventListener("click", ()=>loginForm(b.dataset.name, b.dataset.sites));
     for(const c of document.querySelectorAll(".lg-on"))
       c.addEventListener("change", ()=>postLogin({name:c.dataset.name, enabled:c.checked}));
   } catch(e){}
 }
+
+let editingLogin;  // name of the login in the form, or undefined when adding one
+function loginForm(name, sites){
+  editingLogin = name;
+  $("lg-name").value = name || "";
+  $("lg-sites").value = sites || "";
+  $("lg-token").value = "";
+  $("lg-token").placeholder = name ? "leave empty to keep the saved token" : "real token";
+  $("lg-save").textContent = name ? "Save changes" : "Save login";
+  $("lg-cancel").hidden = !name;
+  if(name) $("lg-name").focus();
+}
+$("lg-cancel").addEventListener("click", ()=>loginForm());
 
 async function postLogin(body){
   $("lg-save").disabled = true;
@@ -1947,13 +1964,13 @@ async function postLogin(body){
     const d = await r.json();
     if(!r.ok) throw new Error(d.error || r.status);
     say($("lg-status"), "saved ✓");
-    if("token" in body) for(const id of ["lg-name","lg-token","lg-sites"]) $(id).value = "";
+    if("token" in body || body.name === editingLogin && body.delete) loginForm();
   } catch(e){ say($("lg-status"), "failed: " + e.message); }
   refreshLogins();
   $("lg-save").disabled = false;
 }
 $("lg-save").addEventListener("click", ()=>
-  postLogin({name:$("lg-name").value, token:$("lg-token").value, sites:$("lg-sites").value}));
+  postLogin({editing:editingLogin, name:$("lg-name").value, token:$("lg-token").value, sites:$("lg-sites").value}));
 
 // ---- pictures the server side blur skips ----------------------------------
 async function refreshBlurSkips(){
