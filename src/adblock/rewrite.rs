@@ -7,15 +7,17 @@
 
 const COSMETIC_RUNTIME: &str = include_str!("injected/cosmetic_runtime.js");
 const BLUR_RUNTIME: &str = include_str!("injected/blur_runtime.js");
+const BLUR_WORKER: &str = include_str!("injected/blur_worker.js");
 const DEBUG_BLUR_RUNTIME: &str = include_str!("injected/debug_blur_runtime.js");
 
-/// A short tag of the blur JS that changes whenever either source file changes.
+/// A short tag of the blur JS that changes whenever one of its source files changes.
 /// Shown in the debug panel so a page can be checked for running the latest
 /// build: same tag means the same bytes were compiled in and served.
 static BLUR_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     BLUR_RUNTIME.hash(&mut h);
+    BLUR_WORKER.hash(&mut h);
     DEBUG_BLUR_RUNTIME.hash(&mut h);
     format!("{:08x}", h.finish() as u32)
 });
@@ -24,39 +26,16 @@ static BLUR_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
 /// of the page, and a page carrying ads is never this big.
 pub(crate) const MAX_EDIT_BYTES: usize = 4 * 1024 * 1024;
 
-/// Take away the site's own policy, which an inline script of ours cannot run
-/// under, except for who may put this page in a frame, which never stops one.
-pub(crate) fn loosen_csp(headers: &mut hyper::HeaderMap) {
-    use hyper::header::{HeaderValue, CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY_REPORT_ONLY};
-    let keeps = |directive: &&str| {
-        let name = directive.split_ascii_whitespace().next().unwrap_or("");
-        name.eq_ignore_ascii_case("frame-ancestors")
-    };
-    let kept: Vec<HeaderValue> = headers
-        .get_all(CONTENT_SECURITY_POLICY)
-        .iter()
-        .flat_map(|v| {
-            String::from_utf8_lossy(v.as_bytes())
-                .split(',')
-                .map(|policy| policy.split(';').map(str::trim).filter(keeps).collect::<Vec<_>>().join("; "))
-                .collect::<Vec<_>>()
-        })
-        .filter(|policy| !policy.is_empty())
-        .filter_map(|policy| HeaderValue::from_str(&policy).ok())
-        .collect();
-    headers.remove(CONTENT_SECURITY_POLICY);
-    headers.remove(CONTENT_SECURITY_POLICY_REPORT_ONLY);
-    for policy in kept {
-        headers.append(CONTENT_SECURITY_POLICY, policy);
-    }
-}
-
 /// The live-DOM cosmetic script. Nothing in it varies from page to page — it
 /// asks the page's own origin — so it is built once.
 pub(crate) static COSMETIC_RUNTIME_JS: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
         COSMETIC_RUNTIME.replace("__ROUTE_PREFIX__", super::routes::PREFIX)
     });
+
+/// The blur's detector, which runs in a worker. The same for every page.
+pub(crate) static BLUR_WORKER_JS: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| BLUR_WORKER.replace("__ROUTE_PREFIX__", super::routes::PREFIX));
 
 /// The picture-blurring script, carrying the settings it was built with. Built
 /// per page rather than once, because the settings can change between pages and
@@ -230,7 +209,15 @@ pub(crate) fn response_is_blurrable_image(status: u16, headers: &hyper::HeaderMa
 /// ASCII tags that look identical in every encoding a browser accepts, so a
 /// windows-1252 or Shift_JIS page — or one with a single bad byte — still gets
 /// filtered, and everything outside the splice is copied through untouched.
-pub(crate) fn inject_into_html(html: &[u8], css: &str, script: &str) -> Option<Vec<u8>> {
+///
+/// Both tags carry `nonce`, which a policy that was kept names, whether or not one
+/// was: the browser may show this copy again under a later answer's headers.
+pub(crate) fn inject_into_html(
+    html: &[u8],
+    css: &str,
+    script: &str,
+    nonce: &str,
+) -> Option<Vec<u8>> {
     if css.is_empty() && script.is_empty() {
         return None;
     }
@@ -241,7 +228,7 @@ pub(crate) fn inject_into_html(html: &[u8], css: &str, script: &str) -> Option<V
         // Filter lists write this text. In CSS `<\/` is the same as `</`, but it
         // can't close the tag.
         let css = css.replace("</", "<\\/");
-        format!("<style type=\"text/css\" data-ab-css>{css}</style>")
+        format!("<style type=\"text/css\" data-ab-css nonce=\"{nonce}\">{css}</style>")
     });
     // `document.currentScript.remove()` takes our own <script> tag back out of
     // the DOM once it has run, so anti-adblock code cannot find it in
@@ -249,7 +236,7 @@ pub(crate) fn inject_into_html(html: &[u8], css: &str, script: &str) -> Option<V
     // catch, so a scriptlet that throws still leaves the tag cleaned up.
     let script_tag = (!script.is_empty()).then(|| {
         let script = script_text(script);
-        format!("<script>try{{\n{script}\n}}catch(e){{}}document.currentScript.remove()</script>")
+        format!("<script nonce=\"{nonce}\">try{{\n{script}\n}}catch(e){{}}document.currentScript.remove()</script>")
     });
 
     // A page may leave its <head> tag out. Nothing goes before the doctype, or the
@@ -274,7 +261,7 @@ pub(crate) fn inject_into_html(html: &[u8], css: &str, script: &str) -> Option<V
 
 /// The next tag of this name, `/head` being the one that closes `head`. Text that
 /// only looks like a tag, in a comment, a script or the like, is skipped.
-fn find_tag(html: &[u8], name: &str, from: usize) -> Option<std::ops::Range<usize>> {
+pub(super) fn find_tag(html: &[u8], name: &str, from: usize) -> Option<std::ops::Range<usize>> {
     let mut at = from;
     loop {
         at += html.get(at..)?.iter().position(|b| *b == b'<')?;
@@ -324,6 +311,45 @@ fn tag_end(html: &[u8], from: usize) -> Option<usize> {
     None
 }
 
+/// The name and value of each attribute in `within`, a tag without its name. A value
+/// is given as where it stands in the page, with its quotes.
+pub(super) fn tag_attributes(
+    html: &[u8],
+    within: std::ops::Range<usize>,
+) -> Vec<(&[u8], std::ops::Range<usize>)> {
+    let end = within.end - 1;
+    let skip = |mut at: usize, over: fn(u8) -> bool| {
+        while at < end && over(html[at]) {
+            at += 1;
+        }
+        at
+    };
+    let space = |b: u8| b.is_ascii_whitespace();
+    let mut found = Vec::new();
+    let mut at = within.start;
+    loop {
+        let name = skip(at, |b| b.is_ascii_whitespace() || b == b'/');
+        if name >= end {
+            return found;
+        }
+        // A name may start with `=`, so at least one byte is always read.
+        let name_end = skip(name + 1, |b| !b.is_ascii_whitespace() && !matches!(b, b'/' | b'='));
+        at = skip(name_end, space);
+        if at >= end || html[at] != b'=' {
+            continue;
+        }
+        let value = skip(at + 1, space);
+        at = match html.get(value) {
+            Some(q @ (b'"' | b'\'')) if value < end => html[value + 1..end]
+                .iter()
+                .position(|b| b == q)
+                .map_or(end, |len| value + len + 2),
+            _ => skip(value, |b| !b.is_ascii_whitespace()),
+        };
+        found.push((&html[name..name_end], value..at));
+    }
+}
+
 /// The script, with what would end its tag or hide the end of it written another
 /// way. Both mean the same as before inside a string, which is where a filter
 /// list's text goes.
@@ -342,7 +368,7 @@ fn script_text(script: &str) -> String {
 
 /// Case-insensitive search for an ASCII needle in raw page bytes, starting at
 /// `from`.
-fn find_ascii(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+pub(super) fn find_ascii(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     haystack
         .get(from..)?
         .windows(needle.len())
@@ -420,19 +446,19 @@ mod tests {
     #[test]
     fn inject_style_before_head_close() {
         let out =
-            inject_into_html(b"<html><head></head><body>x</body></html>", ".ad{}", "").unwrap();
+            inject_into_html(b"<html><head></head><body>x</body></html>", ".ad{}", "", "N").unwrap();
         let s = String::from_utf8(out).unwrap();
         assert_eq!(
             s,
-            "<html><head><style type=\"text/css\" data-ab-css>.ad{}</style></head><body>x</body></html>"
+            "<html><head><style type=\"text/css\" data-ab-css nonce=\"N\">.ad{}</style></head><body>x</body></html>"
         );
     }
 
     #[test]
     fn inject_style_falls_back_to_body_then_front() {
-        let s = String::from_utf8(inject_into_html(b"<body>x</body>", "c", "").unwrap()).unwrap();
+        let s = String::from_utf8(inject_into_html(b"<body>x</body>", "c", "", "N").unwrap()).unwrap();
         assert!(s.starts_with("<body>x<style"));
-        let s = String::from_utf8(inject_into_html(b"plain", "c", "").unwrap()).unwrap();
+        let s = String::from_utf8(inject_into_html(b"plain", "c", "", "N").unwrap()).unwrap();
         assert!(s.starts_with("<style"));
         assert!(s.ends_with("plain"));
     }
@@ -443,6 +469,7 @@ mod tests {
             b"<html><head><script>page()</script></head><body>x</body></html>",
             ".ad{}",
             "hook()",
+            "N",
         )
         .unwrap();
         let s = String::from_utf8(out).unwrap();
@@ -458,7 +485,7 @@ mod tests {
     fn text_from_a_list_cannot_leave_its_tag() {
         let css = r#"a[href="</style><script>bad()</script>"]{}"#;
         let js = r#"f("</script><script>bad()</SCRIPT><!--<script>")"#;
-        let out = inject_into_html(b"<head></head>", css, js).unwrap();
+        let out = inject_into_html(b"<head></head>", css, js, "N").unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains(r#"a[href="<\/style><script>bad()<\/script>"]{}"#), "{s}");
         assert!(s.contains(r#"f("<\/script><script>bad()<\/SCRIPT>\x3c!--<script>")"#), "{s}");
@@ -468,7 +495,7 @@ mod tests {
 
     #[test]
     fn inject_nothing_returns_none() {
-        assert!(inject_into_html(b"<html></html>", "", "").is_none());
+        assert!(inject_into_html(b"<html></html>", "", "", "N").is_none());
     }
 
     #[test]
@@ -478,7 +505,7 @@ mod tests {
         let mut page = b"<html><head></head><body>".to_vec();
         page.extend_from_slice(&[0xff, 0xfe]);
         page.extend_from_slice(b"</body></html>");
-        let out = inject_into_html(&page, ".ad{}", "hook()").unwrap();
+        let out = inject_into_html(&page, ".ad{}", "hook()", "N").unwrap();
         assert!(out.windows(6).any(|w| w == b"hook()"), "scriptlets must still be injected");
         assert!(out.windows(6).any(|w| w == b"<style"), "css must still be injected");
         assert!(out.windows(2).any(|w| w == [0xff, 0xfe]), "the original bytes must survive");
@@ -525,6 +552,7 @@ mod tests {
             redirect: true,
             removeparam: true,
             csp: true,
+            keep_csp: false,
             cosmetic: true,
             scriptlets: true,
             runtime: true,
@@ -571,9 +599,11 @@ mod tests {
         // The weights have no CDN, so the page fetches them from its own address
         // and Adblock answers. Getting this wrong is a detector that never loads.
         assert!(
-            js.contains(r#"var MODEL_BASE = location.origin + "/__abx/blur-model/";"#),
-            "{js}"
+            BLUR_WORKER_JS.contains(r#"location.origin + "/__abx/blur-model/model.json""#),
+            "{}",
+            *BLUR_WORKER_JS
         );
+        assert!(js.contains(r#"location.origin + "/__abx/blur-worker.js?"#), "{js}");
         // Girl rides on the women switch and Person is never hidden. Losing
         // either half is silent in a browser: one leaves girls showing with
         // women blurred, the other covers bodies the model could not read.
@@ -661,8 +691,7 @@ mod tests {
     }
 
     /// Same reason as the cosmetic runtime: it only ever runs in a browser, so
-    /// a syntax error would reach every page unnoticed. The detector source is
-    /// a string inside it, so that gets parsed too.
+    /// a syntax error would reach every page unnoticed.
     #[test]
     fn the_blur_runtime_and_its_worker_parse() {
         if std::process::Command::new("node").arg("-v").output().is_err() {
@@ -671,40 +700,13 @@ mod tests {
         }
         let js = blur_runtime(&blur_settings(20, 50, true, true));
 
-        // The worker is a string that only ever gets parsed inside a Worker, so
-        // it needs building and parsing here rather than reading. The lines that
-        // build it are one unbroken run of the file, so they are lifted out
-        // whole and run; `new Function` then parses what they produced, and a
-        // syntax error fails here instead of on a page.
-        let mut block = String::new();
-        for line in js.lines().skip_while(|l| !l.contains("var WORKER_SRC = [")) {
-            block.push_str(line);
-            block.push('\n');
-            if line.trim() == "].join(\"\\n\");" {
-                break;
-            }
-        }
-        assert!(block.contains("nonMaxSuppressionAsync"), "the worker was not found: {block}");
-        let worker = format!(
-            "var TFJS = 'tf.js', MODEL_BASE = 'model/';\n\
-             var MODEL_SIZE = 640, CLASSES = ['woman'], MAX_DETECTED = 70, IOU = 0.7;\n\
-             var SCORE = 0.35;\n\
-             {block}\n\
-             new Function(WORKER_SRC);"
-        );
-
-        let checks = [("blur runtime", js.clone()), ("blur worker", worker)];
+        let checks = [("blur runtime", &js), ("blur worker", &*BLUR_WORKER_JS)];
         for (name, source) in checks {
             let path = std::env::temp_dir()
                 .join(format!("adblock-{}-{}.js", name.replace(' ', "-"), std::process::id()));
-            std::fs::write(&path, &source).unwrap();
-            // The runtime is only parsed; the worker script is run, because
-            // running it is what parses the string it builds.
-            let mut cmd = std::process::Command::new("node");
-            if name == "blur runtime" {
-                cmd.arg("--check");
-            }
-            let out = cmd.arg(&path).output().unwrap();
+            std::fs::write(&path, source).unwrap();
+            let out =
+                std::process::Command::new("node").arg("--check").arg(&path).output().unwrap();
             assert!(
                 out.status.success(),
                 "the {name} does not parse: {}",
@@ -960,30 +962,11 @@ mod tests {
     }
 
     #[test]
-    fn only_framing_rules_outlive_the_rest_of_the_policy() {
-        let mut h = headers(&[("content-security-policy-report-only", "frame-ancestors 'none'")]);
-        for policy in [
-            "default-src 'self'; Frame-Ancestors 'self' https://a.example; script-src 'none'",
-            "sandbox; img-src *, frame-ancestors 'none'",
-            "script-src 'self'",
-        ] {
-            h.append("content-security-policy", policy.parse().unwrap());
-        }
-        loosen_csp(&mut h);
-        let left: Vec<_> = h.get_all("content-security-policy").iter().collect();
-        assert_eq!(
-            left,
-            ["Frame-Ancestors 'self' https://a.example", "frame-ancestors 'none'"]
-        );
-        assert!(!h.contains_key("content-security-policy-report-only"));
-    }
-
-    #[test]
     fn only_real_tags_decide_where_things_go() {
         let put = |page: &str| {
-            let out = inject_into_html(page.as_bytes(), "c", "j()").unwrap();
+            let out = inject_into_html(page.as_bytes(), "c", "j()", "N").unwrap();
             let s = String::from_utf8(out).unwrap();
-            let (js, css) = (s.find("<script>try").unwrap(), s.find("<style type").unwrap());
+            let (js, css) = (s.find("<script nonce=\"N\">try").unwrap(), s.find("<style type").unwrap());
             let style_len = s[css..].find("</style>").unwrap() + 8;
             let script_len = s[js..].find("</script>").unwrap() + 9;
             (s[..js].to_string(), s[js + script_len..css].to_string(), s[css + style_len..].to_string())
@@ -1000,7 +983,7 @@ mod tests {
 
     #[test]
     fn the_injected_script_tag_removes_itself() {
-        let out = inject_into_html(b"<html><head></head></html>", "", "hook()").unwrap();
+        let out = inject_into_html(b"<html><head></head></html>", "", "hook()", "N").unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("}catch(e){}document.currentScript.remove()</script>"), "{s}");
     }

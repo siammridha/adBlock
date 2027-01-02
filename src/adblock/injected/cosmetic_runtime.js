@@ -13,6 +13,8 @@
 // reserves before this is injected.
 (function () {
   var endpoint = location.origin + "__ROUTE_PREFIX__cosmetic";
+  // What lets a stylesheet of ours in under the site's own policy.
+  var nonce = document.currentScript.nonce;
   var BATCH_MS = 100;
   var MAX_NAMES = 500; // per request
   var MAX_ROUNDS = 20; // a page that rewrites itself forever stops here
@@ -27,6 +29,7 @@
     if (!css) return;
     if (!sheet) {
       sheet = document.createElement("style");
+      sheet.nonce = nonce;
       sheet.setAttribute("type", "text/css");
       (document.head || document.documentElement).appendChild(sheet);
     }

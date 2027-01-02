@@ -8,6 +8,8 @@ step-ca-data/
 
 # Real login tokens; the image bakes in the rest of data/settings.
 data/settings/credentials.json*
+# A secret each install makes for itself.
+data/settings/script-nonce.key
 
 # Orchestration and docs aren't needed to compile.
 docker-compose*.yml

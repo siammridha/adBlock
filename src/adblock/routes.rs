@@ -29,6 +29,10 @@ use super::AdBlocker;
 /// a path no site would use.
 pub(crate) const PREFIX: &str = "/__abx/";
 
+/// The names of the endpoints a page's own policy has to let through.
+pub(crate) const COSMETIC: &str = "cosmetic";
+pub(crate) const BLUR_WORKER: &str = "blur-worker.js";
+
 /// What one endpoint answered. Each route says how long its own answer keeps,
 /// because they differ: the model's weights never change, and an answer worked
 /// out for one page is never right for another.
@@ -47,7 +51,7 @@ pub(crate) type Answer = Option<Served>;
 /// the body; a computed one does the opposite.
 pub(crate) type Handler = fn(&AdBlocker, &str, &[u8]) -> Answer;
 
-const ROUTES: &[(&str, Handler)] = &[("cosmetic", cosmetic), ("blur-model/", blur_model)];
+const ROUTES: &[(&str, Handler)] = &[(COSMETIC, cosmetic), ("blur-model/", blur_model), (BLUR_WORKER, blur_worker)];
 
 /// Which endpoint this URL is for, and what followed its name. `None` for every
 /// ordinary request, which is nearly all of them — one `strip_prefix` before
@@ -85,6 +89,16 @@ fn cosmetic(adblock: &AdBlocker, _rest: &str, body: &[u8]) -> Answer {
 fn blur_model(adblock: &AdBlocker, rest: &str, _body: &[u8]) -> Answer {
     let (body, mime) = adblock.blur_model_file(rest)?;
     Some(Served { body, mime, cache: "public, max-age=604800, immutable" })
+}
+
+/// The blur's worker. Pages ask for it with its version behind a `?`, so a saved
+/// copy is never an old one.
+fn blur_worker(_adblock: &AdBlocker, _rest: &str, _body: &[u8]) -> Answer {
+    Some(Served {
+        body: super::rewrite::BLUR_WORKER_JS.as_bytes().to_vec(),
+        mime: "text/javascript",
+        cache: "public, max-age=604800, immutable",
+    })
 }
 
 #[cfg(test)]

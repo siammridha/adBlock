@@ -20,6 +20,8 @@
 (function () {
   var HUD = "abx-blur-hud"; // the corner panel
   var VERSION = "__BLUR_VERSION__";
+  // What lets a stylesheet of ours in under the site's own policy.
+  var NONCE = document.currentScript.nonce;
 
   // The runtime's handle, once it has spliced itself in below and called
   // CONTROL. Nothing in the panel runs before that.
@@ -37,6 +39,7 @@
   // too small to bother with.
   function styles() {
     var sheet = document.createElement("style");
+    sheet.nonce = NONCE;
     sheet.textContent =
       "[data-ab-debug]{outline:3px solid #888!important;outline-offset:-3px!important}" +
       '[data-ab-debug="looking"]{outline-color:#39f!important}' +
