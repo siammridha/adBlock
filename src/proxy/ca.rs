@@ -1,24 +1,27 @@
 //! MITM certificate authority: mints per-host leaf certs signed by the
 //! root CA.
 
-use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use lru::LruCache;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    PublicKeyData,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::ServerConfig;
-use tokio::sync::Mutex;
 
 use crate::proxy::error::{Error, Result};
+
+/// How many sites' certificates are kept ready. Another site's is made when asked for.
+const LEAF_CACHE_CAP: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 
 pub struct CertAuthority {
     issuer: Issuer<'static, KeyPair>,
     ca_der: CertificateDer<'static>,
-    ca_pem: String,
-    cache: Mutex<HashMap<String, Arc<ServerConfig>>>,
+    cache: Mutex<LruCache<String, Arc<ServerConfig>>>,
 }
 
 impl CertAuthority {
@@ -34,27 +37,19 @@ impl CertAuthority {
         let key_pem = std::fs::read_to_string(key_path)?;
         let key =
             KeyPair::from_pem(&key_pem).map_err(|e| Error::Tls(format!("ca key parse: {e}")))?;
+        let ca_der = pem_cert_to_der(&cert_pem)?;
+        check_signing_pair(&ca_der, &key)?;
         let issuer = Issuer::from_ca_cert_pem(&cert_pem, key)
             .map_err(|e| Error::Tls(format!("ca cert parse: {e}")))?;
-        let ca_der = pem_cert_to_der(&cert_pem)?;
-        Ok(Self {
-            issuer,
-            ca_der,
-            ca_pem: cert_pem,
-            cache: Mutex::new(HashMap::new()),
-        })
+        Ok(Self { issuer, ca_der, cache: Mutex::new(LruCache::new(LEAF_CACHE_CAP)) })
     }
 
-    pub fn root_pem(&self) -> &str {
-        &self.ca_pem
-    }
-
-    pub async fn server_config_for(&self, host: &str) -> Result<Arc<ServerConfig>> {
-        if let Some(cfg) = self.cache.lock().await.get(host) {
+    pub fn server_config_for(&self, host: &str) -> Result<Arc<ServerConfig>> {
+        if let Some(cfg) = self.cache.lock().expect("leaf cache lock").get(host) {
             return Ok(cfg.clone());
         }
         let cfg = Arc::new(self.mint(host)?);
-        self.cache.lock().await.insert(host.to_string(), cfg.clone());
+        self.cache.lock().expect("leaf cache lock").put(host.to_string(), cfg.clone());
         Ok(cfg)
     }
 
@@ -100,12 +95,10 @@ impl CertAuthority {
             .self_signed(&key)
             .map_err(|e| Error::Tls(format!("ca self-sign: {e}")))?;
         let ca_der = ca_cert.der().clone();
-        let ca_pem = ca_cert.pem();
         Ok(Self {
             issuer: Issuer::new(params, key),
             ca_der,
-            ca_pem,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(LruCache::new(LEAF_CACHE_CAP)),
         })
     }
 }
@@ -128,6 +121,19 @@ pub fn generate_root_ca(common_name: &str) -> Result<(String, String)> {
         .self_signed(&key)
         .map_err(|e| Error::Tls(format!("ca self-sign: {e}")))?;
     Ok((ca_cert.pem(), key.serialize_pem()))
+}
+
+/// Clients refuse every site signed by a pair that fails this.
+fn check_signing_pair(cert: &CertificateDer<'_>, key: &KeyPair) -> Result<()> {
+    let (_, cert) = x509_parser::parse_x509_certificate(cert)
+        .map_err(|e| Error::Tls(format!("ca cert parse: {e}")))?;
+    if !cert.is_ca() {
+        return Err(Error::Tls("this certificate is not a CA, so it can't sign sites".into()));
+    }
+    if cert.public_key().subject_public_key.data.as_ref() != key.der_bytes() {
+        return Err(Error::Tls("the private key does not belong to this certificate".into()));
+    }
+    Ok(())
 }
 
 fn pem_cert_to_der(pem: &str) -> Result<CertificateDer<'static>> {
@@ -198,7 +204,7 @@ mod tests {
         std::fs::write(&key_path, &int_key_pem).unwrap();
 
         let ca = CertAuthority::load(&cert_path, &key_path).unwrap();
-        let server_cfg = ca.server_config_for("example.com").await.unwrap();
+        let server_cfg = ca.server_config_for("example.com").unwrap();
 
         let mut roots = RootCertStore::empty();
         roots.add(root_der).unwrap();
@@ -227,6 +233,35 @@ mod tests {
         server.await.unwrap().expect("server handshake");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn refuses_a_key_of_another_certificate_and_a_certificate_that_is_not_a_ca() {
+        let dir = scratch_dir();
+        let (cert_path, key_path) = (dir.join("cert.pem"), dir.join("key.pem"));
+        let refused = |cert: &str, key: &str| {
+            std::fs::write(&cert_path, cert).unwrap();
+            std::fs::write(&key_path, key).unwrap();
+            CertAuthority::load(&cert_path, &key_path).err().map(|e| e.to_string())
+        };
+        let (cert, key) = generate_root_ca("One").unwrap();
+        let (_, other_key) = generate_root_ca("Two").unwrap();
+        assert_eq!(refused(&cert, &key), None);
+        assert!(refused(&cert, &other_key).unwrap().contains("does not belong"));
+
+        let site = rcgen::generate_simple_self_signed(vec!["a.example".into()]).unwrap();
+        let err = refused(&site.cert.pem(), &site.signing_key.serialize_pem()).unwrap();
+        assert!(err.contains("not a CA"), "err: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn keeps_only_so_many_leaf_certificates() {
+        let ca = CertAuthority::generate().unwrap();
+        for i in 0..LEAF_CACHE_CAP.get() + 5 {
+            ca.server_config_for(&format!("h{i}.example")).unwrap();
+        }
+        assert_eq!(ca.cache.lock().unwrap().len(), LEAF_CACHE_CAP.get());
     }
 
     #[test]

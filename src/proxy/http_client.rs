@@ -8,16 +8,17 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
-use bytes::Bytes;
-use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::body::Incoming;
-use hyper::{Method, Request, Response};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper::{Request, Response};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 
 use super::body::Upload;
 use super::egress::EgressPolicy;
+use super::target::bare_host;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type Sender = hyper::client::conn::http1::SendRequest<Upload>;
@@ -29,77 +30,77 @@ enum Dialed {
     H2(H2Sender),
 }
 
-struct Pooled {
-    sender: Sender,
-    ech: bool,
-}
-
+/// A connection that can wait in the pool between requests.
 trait Idle {
     fn is_live(&self) -> bool;
-    fn ech(&self) -> bool;
 }
 
-impl Idle for Pooled {
+/// A sender, and whether its handshake used ECH.
+impl Idle for (Sender, bool) {
     fn is_live(&self) -> bool {
-        !self.sender.is_closed()
-    }
-
-    fn ech(&self) -> bool {
-        self.ech
+        !self.0.is_closed()
     }
 }
 
-struct Pool<C = Pooled> {
-    idle: Mutex<HashMap<PoolKey, Vec<C>>>,
+impl Idle for (H2Sender, bool) {
+    fn is_live(&self) -> bool {
+        !self.0.is_closed()
+    }
 }
 
-/// Newest live connection, dropping the corpses it walks past.
-fn take_live<C: Idle>(v: &mut Vec<C>, require_ech: bool) -> Option<C> {
-    while let Some(pos) = v.iter().rposition(|p| p.is_live() && (!require_ech || p.ech())) {
-        let p = v.remove(pos);
-        if p.is_live() {
-            return Some(p);
-        }
+struct Waiting<C> {
+    conn: C,
+    since: Instant,
+}
+
+impl<C: Idle> Waiting<C> {
+    fn new(conn: C) -> Self {
+        Self { conn, since: Instant::now() }
     }
-    None
+
+    fn usable(&self) -> bool {
+        self.conn.is_live() && self.since.elapsed() < IDLE_TIMEOUT
+    }
+}
+
+struct Pool<C = (Sender, bool)> {
+    idle: Mutex<HashMap<PoolKey, Vec<Waiting<C>>>>,
 }
 
 const MAX_IDLE_PER_HOST: usize = 8;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 impl<C: Idle> Pool<C> {
     fn new() -> Self {
         Self { idle: Mutex::new(HashMap::new()) }
     }
 
-    /// An ECH wish is a preference, not a requirement: only hosts that publish
-    /// an ECH config ask for one, and even there a dial can fall back to plain.
-    /// Reuse that plain connection rather than opening a fresh one per request.
-    fn checkout(&self, key: &PoolKey, want_ech: bool) -> Option<C> {
+    /// The newest connection that still works.
+    fn checkout(&self, key: &PoolKey) -> Option<C> {
         let mut idle = self.idle.lock().expect("pool lock");
         let v = idle.get_mut(key)?;
-        if want_ech {
-            if let Some(p) = take_live(v, true) {
-                return Some(p);
-            }
-        }
-        take_live(v, false)
+        std::iter::from_fn(|| v.pop()).find(Waiting::usable).map(|w| w.conn)
     }
 
-    fn park(&self, key: PoolKey, entry: C) {
+    fn park(&self, key: PoolKey, conn: C) {
         let mut idle = self.idle.lock().expect("pool lock");
+        idle.retain(|_, v| {
+            v.retain(Waiting::usable);
+            !v.is_empty()
+        });
         let v = idle.entry(key).or_default();
         if v.len() < MAX_IDLE_PER_HOST {
-            v.push(entry);
+            v.push(Waiting::new(conn));
         }
     }
 }
 
-impl Pool<Pooled> {
+impl Pool {
     fn park_when_ready(self: &Arc<Self>, key: PoolKey, mut sender: Sender, ech: bool) {
         let pool = Arc::clone(self);
         tokio::spawn(async move {
             if sender.ready().await.is_ok() && !sender.is_closed() {
-                pool.park(key, Pooled { sender, ech });
+                pool.park(key, (sender, ech));
             }
         });
     }
@@ -119,7 +120,7 @@ fn replay_or_surface(
     }
 }
 
-const DEFAULT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct HttpClient {
@@ -128,8 +129,9 @@ pub struct HttpClient {
     tls_h1: tokio_rustls::TlsConnector,
     pool: Arc<Pool>,
     // One multiplexed connection per host; every request clones its sender.
-    h2: Arc<Mutex<HashMap<PoolKey, (H2Sender, bool)>>>,
-    connect_timeout: Option<std::time::Duration>,
+    h2: Arc<Mutex<HashMap<PoolKey, Waiting<(H2Sender, bool)>>>>,
+    /// For the connection, and again for the TLS handshake.
+    connect_timeout: Option<Duration>,
     egress: Option<Arc<EgressPolicy>>,
     dashboard_port: Option<u16>,
     /// The port the proxy itself listens on, 0 until it does.
@@ -170,7 +172,7 @@ impl HttpClient {
 
     pub fn with_connect_timeout(mut self, millis: u64) -> Self {
         self.connect_timeout =
-            (millis > 0).then(|| std::time::Duration::from_millis(millis));
+            (millis > 0).then(|| Duration::from_millis(millis));
         self
     }
 
@@ -200,13 +202,6 @@ impl HttpClient {
         tls: bool,
     ) -> std::result::Result<(Response<Incoming>, bool), BoxError> {
         let key: PoolKey = (host.to_string(), port, tls);
-        // Only a host whose DNS HTTPS record carries an ECH config can ever hold
-        // an ECH connection, so only such a host asks for one. The lookup is
-        // cached by the egress policy, and `dial` needs the config anyway.
-        let want_ech = match (tls, self.egress.as_ref()) {
-            (true, Some(e)) => e.ech_config_list(host).await.is_some(),
-            _ => false,
-        };
         let mut req = to_origin_form(req);
 
         // The rule-type tester shares the dashboard's port and has to stay
@@ -237,12 +232,11 @@ impl HttpClient {
             }
         }
 
-        if let Some(mut pooled) = reuse.then(|| self.pool.checkout(&key, want_ech)).flatten() {
+        if let Some((mut sender, ech)) = reuse.then(|| self.pool.checkout(&key)).flatten() {
             let retry = clone_request(&req);
-            match pooled.sender.try_send_request(req).await {
+            match sender.try_send_request(req).await {
                 Ok(resp) => {
-                    let ech = pooled.ech;
-                    self.pool.park_when_ready(key, pooled.sender, ech);
+                    self.pool.park_when_ready(key, sender, ech);
                     return Ok((resp, ech));
                 }
                 Err(e) => req = replay_or_surface(e, retry).map_err(Box::new)?,
@@ -256,7 +250,11 @@ impl HttpClient {
                 Ok((resp, ech))
             }
             (Dialed::H2(mut sender), ech) => {
-                self.h2.lock().expect("h2 lock").insert(key, (sender.clone(), ech));
+                {
+                    let mut conns = self.h2.lock().expect("h2 lock");
+                    conns.retain(|_, w| w.usable());
+                    conns.insert(key, Waiting::new((sender.clone(), ech)));
+                }
                 let resp = sender.send_request(h2_request(req, host, port)).await?;
                 Ok((resp, ech))
             }
@@ -265,14 +263,9 @@ impl HttpClient {
 
     fn h2_checkout(&self, key: &PoolKey) -> Option<(H2Sender, bool)> {
         let mut conns = self.h2.lock().expect("h2 lock");
-        match conns.get(key) {
-            Some((sender, ech)) if !sender.is_closed() => Some((sender.clone(), *ech)),
-            Some(_) => {
-                conns.remove(key);
-                None
-            }
-            None => None,
-        }
+        let waiting = conns.get_mut(key).filter(|w| w.usable())?;
+        waiting.since = Instant::now();
+        Some(waiting.conn.clone())
     }
 
     async fn dial(
@@ -283,6 +276,7 @@ impl HttpClient {
         h1_only: bool,
         check: bool,
     ) -> std::result::Result<(Dialed, bool), BoxError> {
+        let host = bare_host(host);
         let tcp = self.connect_tcp(host, port, check).await?;
         if !tls {
             return Ok((Dialed::H1(handshake(TokioIo::new(tcp)).await?), false));
@@ -290,20 +284,18 @@ impl HttpClient {
 
         if let Some(egress) = self.egress.as_ref() {
             if let Some(list) = egress.ech_config_list(host).await {
-                match ech_connect(&list, host, tcp, h1_only).await {
-                    Ok((stream, ech_used)) => return Ok((negotiated(stream).await?, ech_used)),
+                match self.in_time("TLS with", host, ech_connect(&list, host, tcp, h1_only)).await {
+                    Ok(dialed) => return Ok(dialed),
                     Err(e) => {
                         tracing::debug!(%host, error = %e, "ECH connect failed; retrying without ECH");
                         let tcp = self.connect_tcp(host, port, check).await?;
-                        let stream = self.plain_tls_connect(host, tcp, h1_only).await?;
-                        return Ok((negotiated(stream).await?, false));
+                        return Ok((self.plain_tls_connect(host, tcp, h1_only).await?, false));
                     }
                 }
             }
         }
 
-        let stream = self.plain_tls_connect(host, tcp, h1_only).await?;
-        Ok((negotiated(stream).await?, false))
+        Ok((self.plain_tls_connect(host, tcp, h1_only).await?, false))
     }
 
     pub(crate) async fn connect_tcp(
@@ -312,10 +304,11 @@ impl HttpClient {
         port: u16,
         check: bool,
     ) -> std::result::Result<TcpStream, BoxError> {
+        let host = bare_host(host);
         let addrs = self.egress_addrs(host, port).await?;
         let tcp = match addrs {
             Some(addrs) => self.connect_first(host, port, &addrs).await?,
-            None => self.connect_timed(host, (host, port)).await?,
+            None => self.in_time("connecting to", host, TcpStream::connect((host, port))).await?,
         };
         if is_this_machine(&tcp)? {
             if port == self.proxy_port.load(Ordering::Relaxed) {
@@ -352,7 +345,7 @@ impl HttpClient {
     ) -> std::result::Result<TcpStream, BoxError> {
         let mut last: BoxError = format!("no addresses resolved for {host}:{port}").into();
         for addr in addrs {
-            match self.connect_timed(host, *addr).await {
+            match self.in_time("connecting to", host, TcpStream::connect(*addr)).await {
                 Ok(tcp) => return Ok(tcp),
                 Err(e) => last = e,
             }
@@ -360,18 +353,19 @@ impl HttpClient {
         Err(last)
     }
 
-    async fn connect_timed<A: tokio::net::ToSocketAddrs>(
+    async fn in_time<T, E: Into<BoxError>>(
         &self,
+        what: &str,
         host: &str,
-        addr: A,
-    ) -> std::result::Result<TcpStream, BoxError> {
-        let connect = TcpStream::connect(addr);
-        match self.connect_timeout {
-            Some(d) => Ok(tokio::time::timeout(d, connect)
+        work: impl std::future::Future<Output = std::result::Result<T, E>>,
+    ) -> std::result::Result<T, BoxError> {
+        let done = match self.connect_timeout {
+            Some(d) => tokio::time::timeout(d, work)
                 .await
-                .map_err(|_| format!("connecting to {host} timed out after {d:?}"))??),
-            None => Ok(connect.await?),
-        }
+                .map_err(|_| format!("{what} {host} timed out after {d:?}"))?,
+            None => work.await,
+        };
+        done.map_err(Into::into)
     }
 
     async fn plain_tls_connect(
@@ -379,70 +373,14 @@ impl HttpClient {
         host: &str,
         tcp: TcpStream,
         h1_only: bool,
-    ) -> std::result::Result<tokio_rustls::client::TlsStream<TcpStream>, BoxError> {
+    ) -> std::result::Result<Dialed, BoxError> {
         let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
             .map_err(|e| format!("bad server name: {e}"))?;
         let connector = if h1_only { &self.tls_h1 } else { &self.tls };
-        Ok(connector.connect(server_name, tcp).await?)
-    }
-
-    pub async fn get_text(&self, url: &str) -> std::result::Result<String, String> {
-        const MAX_BYTES: usize = 20 * 1024 * 1024;
-        let bytes = self.get_bytes(url, MAX_BYTES).await?;
-        String::from_utf8(bytes).map_err(|_| "list is not UTF-8".into())
-    }
-
-    pub async fn get_bytes(
-        &self,
-        url: &str,
-        max_bytes: usize,
-    ) -> std::result::Result<Vec<u8>, String> {
-        const MAX_REDIRECTS: usize = 5;
-
-        let mut url = url.to_string();
-        for _ in 0..=MAX_REDIRECTS {
-            let t = super::target::HttpTarget::parse(&url)?;
-
-            let req = Request::builder()
-                .method(Method::GET)
-                .uri(&t.path)
-                .header(hyper::header::HOST, &t.host)
-                .header(hyper::header::USER_AGENT, "proxy")
-                .body(Upload::whole(Bytes::new()))
-                .map_err(|e| e.to_string())?;
-
-            let (resp, _ech) = self
-                .send(req, &t.host, t.port, t.scheme == "https")
-                .await
-                .map_err(|e| format!("{}:{}: {e}", t.host, t.port))?;
-
-            if resp.status().is_redirection() {
-                let loc = resp
-                    .headers()
-                    .get(hyper::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                    .ok_or("redirect without Location")?;
-                url = if loc.starts_with("http") {
-                    loc.to_string()
-                } else {
-                    format!("{}://{}{loc}", t.scheme, t.host)
-                };
-                continue;
-            }
-            if !resp.status().is_success() {
-                return Err(format!("HTTP {}", resp.status()));
-            }
-            let bytes = Limited::new(resp.into_body(), max_bytes)
-                .collect()
-                .await
-                .map_err(|e| match e.is::<LengthLimitError>() {
-                    true => format!("download larger than {max_bytes} bytes"),
-                    false => e.to_string(),
-                })?
-                .to_bytes();
-            return Ok(bytes.to_vec());
-        }
-        Err("too many redirects".into())
+        self.in_time("TLS with", host, async {
+            negotiated(connector.connect(server_name, tcp).await?).await
+        })
+        .await
     }
 }
 
@@ -521,6 +459,12 @@ where
         .initial_stream_window_size(6_291_456)
         .initial_connection_window_size(15_728_640)
         .max_header_list_size(262_144)
+        // Every request to a site shares this connection. Without the pings one
+        // that died silently would hang them all.
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Duration::from_secs(30))
+        .keep_alive_timeout(Duration::from_secs(10))
+        .keep_alive_while_idle(true)
         .handshake(io)
         .await?;
     tokio::spawn(async move {
@@ -561,9 +505,14 @@ where
     Ok(sender)
 }
 
-/// `None` for a streamed body, which can't be sent twice.
+/// A copy to send if the connection closes before an answer. `None` when it must
+/// not be sent twice: the server may have acted on the first one already, which is
+/// only harmless for a method that changes nothing. A streamed body is gone.
 fn clone_request(req: &Request<Upload>) -> Option<Request<Upload>> {
     let Upload::Whole(body) = req.body() else { return None };
+    if !req.method().is_safe() {
+        return None;
+    }
     let mut out = Request::new(Upload::Whole(body.clone()));
     *out.method_mut() = req.method().clone();
     *out.uri_mut() = req.uri().clone();
@@ -716,7 +665,7 @@ async fn ech_connect(
     host: &str,
     tcp: TcpStream,
     h1_only: bool,
-) -> std::result::Result<(tokio_rustls::client::TlsStream<TcpStream>, bool), BoxError> {
+) -> std::result::Result<(Dialed, bool), BoxError> {
     let config = ech_client_config(list, h1_only)?;
     let connector = tokio_rustls::TlsConnector::from(config);
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
@@ -726,7 +675,7 @@ async fn ech_connect(
         stream.get_ref().1.ech_status(),
         rustls::client::EchStatus::Accepted
     );
-    Ok((stream, accepted))
+    Ok((negotiated(stream).await?, accepted))
 }
 
 fn ech_client_config(
@@ -832,33 +781,19 @@ impl rustls::client::danger::ServerCertVerifier for IssuerLoggingVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http_body_util::Full;
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper::Method;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     struct FakeConn {
         id: u32,
-        ech: bool,
-        live_for: std::cell::Cell<u32>,
-    }
-
-    impl FakeConn {
-        fn new(id: u32, ech: bool, live_for: u32) -> Self {
-            Self { id, ech, live_for: std::cell::Cell::new(live_for) }
-        }
+        live: bool,
     }
 
     impl Idle for FakeConn {
         fn is_live(&self) -> bool {
-            let n = self.live_for.get();
-            if n == 0 {
-                return false;
-            }
-            self.live_for.set(n - 1);
-            true
-        }
-
-        fn ech(&self) -> bool {
-            self.ech
+            self.live
         }
     }
 
@@ -867,49 +802,92 @@ mod tests {
     }
 
     #[test]
-    fn checkout_is_newest_first_and_prefers_ech_when_asked() {
+    fn checkout_is_newest_first_and_skips_closed_connections() {
         let pool: Pool<FakeConn> = Pool::new();
-        pool.park(key(), FakeConn::new(1, false, u32::MAX));
-        pool.park(key(), FakeConn::new(2, true, u32::MAX));
-        pool.park(key(), FakeConn::new(3, false, u32::MAX));
-
-        assert_eq!(pool.checkout(&key(), true).unwrap().id, 2);
-        assert_eq!(pool.checkout(&key(), false).unwrap().id, 3);
-        assert_eq!(pool.checkout(&key(), false).unwrap().id, 1);
-        assert!(pool.checkout(&key(), false).is_none());
+        for (id, live) in [(1, true), (2, true), (3, false)] {
+            pool.park(key(), FakeConn { id, live });
+        }
+        assert_eq!(pool.checkout(&key()).unwrap().id, 2);
+        assert_eq!(pool.checkout(&key()).unwrap().id, 1);
+        assert!(pool.checkout(&key()).is_none());
     }
 
-    #[test]
-    fn an_ech_wish_still_reuses_a_plain_connection() {
+    #[tokio::test(start_paused = true)]
+    async fn idle_connections_expire_and_take_their_site_with_them() {
         let pool: Pool<FakeConn> = Pool::new();
-        pool.park(key(), FakeConn::new(1, false, u32::MAX));
+        pool.park(key(), FakeConn { id: 1, live: true });
+        tokio::time::advance(IDLE_TIMEOUT).await;
+        assert!(pool.checkout(&key()).is_none());
 
-        assert_eq!(
-            pool.checkout(&key(), true).unwrap().id,
-            1,
-            "a host with no ECH config must still get connection reuse",
-        );
+        pool.park(key(), FakeConn { id: 2, live: true });
+        tokio::time::advance(IDLE_TIMEOUT).await;
+        pool.park(("other.example".into(), 443, true), FakeConn { id: 3, live: true });
+        assert_eq!(pool.idle.lock().unwrap().len(), 1);
     }
 
-    #[test]
-    fn checkout_skips_corpses_and_recovers_from_the_scan_pick_race() {
-        let pool: Pool<FakeConn> = Pool::new();
-        pool.park(key(), FakeConn::new(1, false, u32::MAX));
-        pool.park(key(), FakeConn::new(2, false, 0));
-        pool.park(key(), FakeConn::new(3, false, 1));
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_h2_connection_is_given_up() {
+        let (ours, _theirs) = tokio::io::duplex(64 * 1024);
+        let sender = handshake_h2(TokioIo::new(ours)).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert!(!sender.is_closed());
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(sender.is_closed());
+    }
 
-        assert_eq!(pool.checkout(&key(), false).unwrap().id, 1);
-        assert!(pool.checkout(&key(), false).is_none());
+    #[tokio::test]
+    async fn a_server_that_never_answers_the_tls_handshake_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = HttpClient::new().with_connect_timeout(100);
+        let req = Request::new(Upload::whole(Bytes::new()));
+        let err = client.send(req, "127.0.0.1", port, true).await.unwrap_err().to_string();
+        assert!(err.contains("TLS with 127.0.0.1 timed out"), "err: {err}");
+    }
+
+    #[tokio::test]
+    async fn ipv6_hosts_connect_without_their_brackets() {
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else { return };
+        let port = listener.local_addr().unwrap().port();
+        HttpClient::new().connect_tcp("[::1]", port, false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_post_that_may_have_arrived_is_not_sent_again() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await.unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await.unwrap();
+            assert!(s.read(&mut buf).await.unwrap() > 0, "the POST came in on the same connection");
+            drop(s);
+            tokio::time::timeout(Duration::from_millis(300), listener.accept()).await.is_ok()
+        });
+        let client = HttpClient::new();
+        let req = |method| {
+            let mut req = Request::new(Upload::whole(Bytes::from_static(b"pay")));
+            *req.method_mut() = method;
+            req
+        };
+        let (resp, _) = client.send(req(Method::POST), "127.0.0.1", port, false).await.unwrap();
+        resp.into_body().collect().await.unwrap();
+        while client.pool.idle.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(client.send(req(Method::POST), "127.0.0.1", port, false).await.is_err());
+        assert!(!server.await.unwrap(), "no second connection");
     }
 
     #[test]
     fn park_caps_idle_connections_per_host() {
         let pool: Pool<FakeConn> = Pool::new();
         for i in 0..2 * MAX_IDLE_PER_HOST as u32 {
-            pool.park(key(), FakeConn::new(i, false, u32::MAX));
+            pool.park(key(), FakeConn { id: i, live: true });
         }
         let mut count = 0;
-        while pool.checkout(&key(), false).is_some() {
+        while pool.checkout(&key()).is_some() {
             count += 1;
         }
         assert_eq!(count, MAX_IDLE_PER_HOST);
@@ -948,7 +926,7 @@ mod tests {
             if client.pool.idle.lock().unwrap().values().any(|v| !v.is_empty()) {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(
             client.pool.idle.lock().unwrap().values().any(|v| !v.is_empty()),
@@ -1182,26 +1160,6 @@ mod tests {
         assert!(!ech, "plain HTTP is never ECH");
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], b"hi");
-    }
-
-    #[tokio::test]
-    async fn get_text_follows_redirects() {
-        let target =
-            one_shot_server(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nrules").await;
-        let redirect = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let raddr = redirect.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut s, _) = redirect.accept().await.unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = s.read(&mut buf).await.unwrap();
-            let resp = format!(
-                "HTTP/1.1 302 Found\r\nlocation: http://{target}/list.txt\r\ncontent-length: 0\r\n\r\n"
-            );
-            s.write_all(resp.as_bytes()).await.unwrap();
-        });
-        let client = HttpClient::new();
-        let text = client.get_text(&format!("http://{raddr}/")).await.unwrap();
-        assert_eq!(text, "rules");
     }
 
     #[tokio::test]

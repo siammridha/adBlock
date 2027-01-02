@@ -27,6 +27,7 @@ use super::body::{read_up_to, Held, Resumed, Upload};
 use super::http_client::HttpClient;
 use crate::proxy::blackhole::{BlackholeProbe, EgressResolver, Resolver};
 use crate::proxy::ca::CertAuthority;
+use crate::proxy::target::{bare_host, split_host_port};
 use crate::proxy::{capture, pipeline};
 use crate::stats::api::{
     CaptureFacts, EventKind, Exchange, Outcome, Recording, RequestFacts, SharedState,
@@ -430,7 +431,7 @@ impl Proxy {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        let server_config = self.inner.ca.server_config_for(host).await?;
+        let server_config = self.inner.ca.server_config_for(bare_host(host))?;
         let acceptor = TlsAcceptor::from(server_config);
         let tls = match acceptor.accept(stream).await {
             Ok(tls) => tls,
@@ -476,7 +477,7 @@ impl Proxy {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        let (host, port) = crate::proxy::target::split_host_port(authority, 443);
+        let (host, port) = split_host_port(authority, 443);
         let upstream = self.inner.client.connect_raw(&host, port).await.map_err(|e| {
             recording.finish(Outcome::Failed, &error_chain(e.as_ref()));
             Error::Other(format!("blind tunnel dial: {e}"))
