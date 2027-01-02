@@ -86,7 +86,7 @@ async fn serve_udp(svc: Arc<DnsService>, socket: UdpSocket, mut stopped: watch::
                 continue;
             }
         };
-        if queries.len() >= MAX_UDP_QUERIES {
+        if queries.len() >= MAX_UDP_QUERIES || !svc.serves(peer.ip()) {
             continue;
         }
         let Some(request) = parse_query(&buf[..n]) else { continue };
@@ -133,6 +133,9 @@ async fn serve_tcp(svc: Arc<DnsService>, listener: TcpListener, mut stopped: wat
                 continue;
             }
         };
+        if !svc.serves(peer.ip()) {
+            continue;
+        }
         let svc = svc.clone();
         clients.spawn(async move {
             if let Err(e) = serve_tcp_conn(&svc, stream).await {

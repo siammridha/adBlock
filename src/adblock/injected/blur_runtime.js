@@ -160,7 +160,7 @@
 
   if (!window.createImageBitmap || !window.Worker) return;
 
-  // TensorFlow.js from a CDN, and the detector's weights from Adblock. About
+  // TensorFlow.js and the detector's weights, both from Adblock. About
   // 1 MB of library and 11 MB of weights, downloaded on the first page that has
   // a picture worth looking at; the browser caches both after that.
   //

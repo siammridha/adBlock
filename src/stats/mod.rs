@@ -245,6 +245,24 @@ impl SharedState {
         self.stats_exclusions.as_ref()
     }
 
+    /// Delete the request log. Waits for the disk, so not for an async thread.
+    pub fn clear_requests(&self) -> Result<(), String> {
+        self.clear_log("request", self.request_log.as_ref())
+    }
+
+    /// Delete the DNS query log. Waits for the disk, so not for an async thread.
+    pub fn clear_queries(&self) -> Result<(), String> {
+        self.clear_log("query", self.query_log.as_ref())
+    }
+
+    fn clear_log(&self, what: &str, log: Option<&RotatingLog>) -> Result<(), String> {
+        if let Some(log) = log {
+            log.clear().map_err(|e| format!("clearing the {what} log: {e}"))?;
+        }
+        self.log_event(EventKind::Info, format!("{what} log cleared"));
+        Ok(())
+    }
+
     pub fn stats_settings(&self) -> StatsOverrides {
         StatsOverrides {
             retention_hours: Some(self.history.retention_hours()),

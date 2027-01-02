@@ -47,6 +47,8 @@ enum Cmd {
     /// tests construct this (to wait for the disk); the writer still handles it.
     #[cfg_attr(not(test), allow(dead_code))]
     Flush(Sender<()>),
+    /// Delete both files, and say how that went.
+    Clear(Sender<std::io::Result<()>>),
 }
 
 impl RotatingLog {
@@ -96,6 +98,17 @@ impl RotatingLog {
         if self.tx.send(Cmd::Flush(ack_tx)).is_ok() {
             let _ = ack_rx.recv();
         }
+    }
+
+    /// Delete every line queued or written so far. The writer does it, so a line
+    /// from before the call can't turn up afterwards.
+    ///
+    /// Waits for the disk, so not for an async thread.
+    pub(super) fn clear(&self) -> std::io::Result<()> {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let gone = |_| std::io::Error::other("the log writer stopped");
+        self.tx.send(Cmd::Clear(ack_tx)).map_err(|_| gone(mpsc::RecvError))?;
+        ack_rx.recv().map_err(gone)?
     }
 
     /// Up to `limit` lines, newest first, whose `seq_of(line)` is below
@@ -215,11 +228,28 @@ fn writer_loop(shared: &Shared, rx: Receiver<Cmd>) {
             Cmd::Flush(ack) => {
                 let _ = ack.send(());
             }
+            Cmd::Clear(ack) => {
+                let _ = ack.send(shared.clear());
+            }
         }
     }
 }
 
 impl Shared {
+    fn clear(&self) -> std::io::Result<()> {
+        let mut g = self.inner.lock().expect("log lock");
+        for path in [&self.old_path, &self.path] {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        g.file = None;
+        g.started_ms = None;
+        g.bytes = 0;
+        Ok(())
+    }
+
     fn write_line(&self, ts_ms: u64, line: &str) {
         let mut g = self.inner.lock().expect("log lock");
         let old = g.started_ms.is_some_and(|s| ts_ms.saturating_sub(s) >= g.rotate_ms);
@@ -346,6 +376,23 @@ mod tests {
         // The cursor excludes seqs at or above it.
         let older = log.page(Some(3), 10, seq_of);
         assert_eq!(older.iter().filter_map(|l| seq_of(l)).collect::<Vec<_>>(), vec![2, 1]);
+    }
+
+    #[test]
+    fn clearing_removes_both_files_and_logging_goes_on() {
+        let d = dir("clear");
+        let path = d.join("request-log.jsonl");
+        let log = RotatingLog::open(path.clone(), 1);
+        log.clear().expect("nothing to remove yet");
+        log.append(1, r#"{"ts_ms":1,"seq":1}"#.into());
+        log.append(3_600_001, r#"{"ts_ms":3600001,"seq":2}"#.into());
+        log.clear().unwrap();
+        assert!(!path.exists() && !path.with_extension("old.jsonl").exists());
+
+        log.append(3_600_002, r#"{"ts_ms":3600002,"seq":3}"#.into());
+        log.flush();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
+        std::fs::remove_dir_all(d).ok();
     }
 
     #[test]

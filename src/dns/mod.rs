@@ -8,6 +8,7 @@ pub mod config;
 pub mod control;
 pub mod error;
 mod lookup;
+mod network;
 mod persist;
 mod plan;
 mod response;
@@ -19,6 +20,7 @@ mod upstream;
 
 use std::net::{Ipv6Addr, SocketAddr};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -93,6 +95,8 @@ pub struct DnsStatus {
     pub ech_probe_mins: u32,
     pub log_ipv6: bool,
     pub enable_ipv6: bool,
+    pub block_private_answers: bool,
+    pub own_network_only: bool,
     pub cache: CacheStatus,
 }
 
@@ -111,6 +115,8 @@ pub struct DnsService {
     // Wakes the ECH probe loop when it is parked (empty probe domain) after a
     // settings change re-enables it.
     probe_wake: tokio::sync::Notify,
+    /// Set once an outside client was reported, so a flood of them fills no log.
+    outsider_reported: AtomicBool,
 }
 
 struct LiveDns {
@@ -173,6 +179,7 @@ impl DnsService {
             base: cfg.clone(),
             listen: RwLock::new(listen),
             probe_wake: tokio::sync::Notify::new(),
+            outsider_reported: AtomicBool::new(false),
         }))
     }
 
@@ -380,6 +387,8 @@ impl DnsService {
             ech_probe_mins: live.settings.ech_probe_mins,
             log_ipv6: live.settings.log_ipv6,
             enable_ipv6: live.settings.enable_ipv6,
+            block_private_answers: live.settings.block_private_answers,
+            own_network_only: live.settings.own_network_only,
             cache: self.cache.status(),
         }
     }
@@ -460,13 +469,11 @@ impl DnsService {
                 }
                 plan::QueryPlan::Answer { query, domain, verdict } => (query, domain, verdict),
             };
-        if !matches!(verdict, plan::Verdict::Blocked { .. }) {
-            self.state.count(Metric::DnsQueries, &domain);
-        }
         let log = QueryLog { query: &query, domain: &domain, started, proxy };
 
         match verdict {
             plan::Verdict::Nodata => {
+                self.state.count(Metric::DnsQueries, &domain);
                 let resp = base_response(request);
                 if self.live().settings.log_ipv6 {
                     self.record(&log, &resp, RecordedAs::Nodata);
@@ -474,25 +481,23 @@ impl DnsService {
                 resp
             }
             plan::Verdict::Rewrite(answers) => {
+                self.state.count(Metric::DnsQueries, &domain);
                 let resp = self.rewrite_response(request, &query, answers).await;
                 self.record(&log, &resp, RecordedAs::Rewritten);
                 resp
             }
             plan::Verdict::Blocked { attribution } => {
-                self.state.count_block(Metric::DnsBlocked, &domain);
-                self.state.log_event(
-                    EventKind::Blocked,
-                    format!("DNS {} {domain} — {attribution}", query.query_type()),
-                );
-                let resp = self.blocked_response(request, &query);
-                self.record(&log, &resp, RecordedAs::Blocked { attribution });
-                resp
+                self.block(request, &log, attribution)
             }
             plan::Verdict::Resolve(key) => {
                 // Read once: the setting is live, and the cached and freshly
                 // resolved paths must not disagree mid-request.
                 let strip_ech = self.live().settings.strip_ech;
                 if let Some(mut cached) = self.cache.get(&key) {
+                    if let Some(attribution) = self.refusal(&domain, &cached) {
+                        return self.block(request, &log, attribution);
+                    }
+                    self.state.count(Metric::DnsQueries, &domain);
                     self.state.count(Metric::DnsCached, &domain);
                     if strip_ech {
                         strip_ech_params(&mut cached);
@@ -504,6 +509,10 @@ impl DnsService {
                 match self.resolver().resolve(&query).await {
                     Ok((resp, upstream)) => {
                         self.cache.put(key, resp.clone());
+                        if let Some(attribution) = self.refusal(&domain, &resp) {
+                            return self.block(request, &log, attribution);
+                        }
+                        self.state.count(Metric::DnsQueries, &domain);
                         let mut resp = Arc::unwrap_or_clone(resp);
                         if strip_ech {
                             let stripped = strip_ech_params(&mut resp);
@@ -516,6 +525,7 @@ impl DnsService {
                         resp
                     }
                     Err(e) => {
+                        self.state.count(Metric::DnsQueries, &domain);
                         self.state.record_dns_error(&domain, &e);
                         let resp = error_response(request, ResponseCode::ServFail);
                         self.record(&log, &resp, RecordedAs::Error { cause: e });
@@ -524,6 +534,50 @@ impl DnsService {
                 }
             }
         }
+    }
+
+    /// Why an answer must not reach the client, if it must not. Checked on cached
+    /// answers too, because the rules and the setting can change.
+    fn refusal(&self, domain: &str, answer: &Message) -> Option<String> {
+        if self.live().settings.block_private_answers {
+            if let Some(ip) = network::private_answer(domain, answer) {
+                return Some(format!("private address {ip} for a name on the internet"));
+            }
+        }
+        answer.answers.iter().find_map(|record| {
+            let RData::CNAME(target) = &record.data else { return None };
+            let target = plan::plain_name(&target.0);
+            let decision = self.adblock.check_dns_alias(domain, &target);
+            decision.blocked.then(|| format!("CNAME {target}: {}", decision.attribution.display()))
+        })
+    }
+
+    fn block(&self, request: &Message, log: &QueryLog<'_>, attribution: String) -> Message {
+        self.state.count_block(Metric::DnsBlocked, log.domain);
+        self.state.log_event(
+            EventKind::Blocked,
+            format!("DNS {} {} — {attribution}", log.query.query_type(), log.domain),
+        );
+        let resp = self.blocked_response(request, log.query);
+        self.record(log, &resp, RecordedAs::Blocked { attribution });
+        resp
+    }
+
+    /// Whether the listener answers a client at this address.
+    fn serves(&self, peer: std::net::IpAddr) -> bool {
+        if !self.live().settings.own_network_only || network::is_own_network(peer) {
+            return true;
+        }
+        if !self.outsider_reported.swap(true, Ordering::Relaxed) {
+            self.state.log_event(
+                EventKind::Info,
+                format!(
+                    "dns: {peer} is not on this network, so it gets no answer \
+                     (\"Answer only my own network\" in the DNS settings)"
+                ),
+            );
+        }
+        false
     }
 
     async fn rewrite_response(
@@ -1156,6 +1210,70 @@ mod tests {
         assert_eq!(ask("one.lab.").await.answers.last().unwrap().data, address([10, 9, 9, 9]));
         assert_eq!(ask("x.wild.lab.").await.answers.last().unwrap().data, address([10, 7, 7, 7]));
         assert_eq!(ask("loop-a.lab.").await.metadata.response_code, ResponseCode::ServFail);
+    }
+
+    #[tokio::test]
+    async fn a_private_address_from_the_internet_is_blocked_while_the_setting_is_on() {
+        let up = fake_upstream(std::net::Ipv4Addr::new(192, 168, 1, 1)).await;
+        let svc = service_in("private-answers", vec![format!("udp://{up}")]);
+        let ask = async |name: &str| {
+            svc.handle(&query_msg(name, RecordType::A)).await.answers[0].data.clone()
+        };
+        let router = RData::A(A(std::net::Ipv4Addr::new(192, 168, 1, 1)));
+        let blocked = RData::A(A(std::net::Ipv4Addr::UNSPECIFIED));
+
+        assert_eq!(ask("evil.example.").await, blocked);
+        assert_eq!(ask("evil.example.").await, blocked, "from the cache too");
+        assert_eq!(ask("nas.lan.").await, router);
+
+        svc.rewrites().add("mine.example", "192.168.1.1").unwrap();
+        assert_eq!(ask("mine.example.").await, router);
+
+        let off = DnsOverrides { block_private_answers: Some(false), ..Default::default() };
+        svc.apply_settings(off).unwrap();
+        assert_eq!(ask("evil.example.").await, router);
+    }
+
+    #[tokio::test]
+    async fn a_name_that_leads_to_a_blocked_host_is_blocked() {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let up = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                resp.add_queries(req.queries.iter().cloned());
+                let name = req.queries[0].name().clone();
+                let target = Name::from_str("X.Tracker.example.").unwrap();
+                let alias = RData::CNAME(CNAME(target.clone()));
+                resp.add_answer(Record::from_rdata(name, 300, alias));
+                resp.add_answer(Record::from_rdata(target, 300, RData::A(A([1, 2, 3, 4].into()))));
+                let _ = sock.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+        let svc = service_with(
+            &["||tracker.example^", "@@||good.site.example^"],
+            BlockingMode::Nxdomain,
+            vec![format!("udp://{up}")],
+        );
+        for _ in 0..2 {
+            let resp = svc.handle(&query_msg("stats.site.example.", RecordType::A)).await;
+            assert_eq!(resp.metadata.response_code, ResponseCode::NXDomain);
+        }
+        let resp = svc.handle(&query_msg("good.site.example.", RecordType::A)).await;
+        assert_eq!(resp.answers.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn only_the_own_network_is_served_while_the_setting_is_on() {
+        let svc = service_in("own-network", vec![]);
+        let outside = "8.8.8.8".parse().unwrap();
+        assert!(svc.serves("192.168.1.5".parse().unwrap()));
+        assert!(!svc.serves(outside));
+        let off = DnsOverrides { own_network_only: Some(false), ..Default::default() };
+        svc.apply_settings(off).unwrap();
+        assert!(svc.serves(outside));
     }
 
     #[tokio::test]

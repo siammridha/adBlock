@@ -33,6 +33,12 @@ pub(crate) const PREFIX: &str = "/__abx/";
 pub(crate) const COSMETIC: &str = "cosmetic";
 pub(crate) const BLUR_WORKER: &str = "blur-worker.js";
 
+/// The library the picture detector runs on, unchanged from the npm package
+/// `@tensorflow/tfjs`. Browsers keep it for a week, so a new version needs a new
+/// name here and in `blur_worker.js`.
+const TFJS: &str = "tfjs-4.22.0.min.js";
+const TFJS_JS: &[u8] = include_bytes!("injected/tfjs-4.22.0.min.js");
+
 /// What one endpoint answered. Each route says how long its own answer keeps,
 /// because they differ: the model's weights never change, and an answer worked
 /// out for one page is never right for another.
@@ -51,7 +57,12 @@ pub(crate) type Answer = Option<Served>;
 /// the body; a computed one does the opposite.
 pub(crate) type Handler = fn(&AdBlocker, &str, &[u8]) -> Answer;
 
-const ROUTES: &[(&str, Handler)] = &[(COSMETIC, cosmetic), ("blur-model/", blur_model), (BLUR_WORKER, blur_worker)];
+const ROUTES: &[(&str, Handler)] = &[
+    (COSMETIC, cosmetic),
+    ("blur-model/", blur_model),
+    (BLUR_WORKER, blur_worker),
+    (TFJS, tfjs),
+];
 
 /// Which endpoint this URL is for, and what followed its name. `None` for every
 /// ordinary request, which is nearly all of them — one `strip_prefix` before
@@ -101,6 +112,14 @@ fn blur_worker(_adblock: &AdBlocker, _rest: &str, _body: &[u8]) -> Answer {
     })
 }
 
+fn tfjs(_adblock: &AdBlocker, _rest: &str, _body: &[u8]) -> Answer {
+    Some(Served {
+        body: TFJS_JS.to_vec(),
+        mime: "text/javascript",
+        cache: "public, max-age=604800, immutable",
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,6 +136,14 @@ mod tests {
         assert!(match_url("https://site.example/x/__abx/cosmetic").is_none(), "not at the root");
         assert!(match_url("https://site.example/?u=/__abx/cosmetic").is_none(), "in the query");
         assert!(match_url("https://site.example").is_none(), "no path at all");
+    }
+
+    #[test]
+    fn the_worker_loads_the_library_adblock_serves() {
+        let worker = &*super::super::rewrite::BLUR_WORKER_JS;
+        let load = format!(r#"importScripts(location.origin + "{PREFIX}{TFJS}");"#);
+        assert!(worker.contains(&load), "{worker}");
+        assert!(match_url(&format!("https://site.example{PREFIX}{TFJS}")).is_some());
     }
 
     #[test]

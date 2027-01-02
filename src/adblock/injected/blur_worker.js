@@ -2,13 +2,9 @@
 // frame and the lowest score that counts, get back one entry per person found.
 //
 // It is a file on the page's own address, not a blob the page builds, so that a
-// site's Content-Security-Policy can name it. Its weights come from that address
-// too. __ROUTE_PREFIX__ is replaced with the path Adblock reserves.
-//
-// ponytail: the library is fetched from someone else's host at page load.
-// Adblock already serves the weights; put the library beside them if that ever
-// matters.
-importScripts("https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js");
+// site's Content-Security-Policy can name it. Its library and its weights come from
+// that address too. __ROUTE_PREFIX__ is replaced with the path Adblock reserves.
+importScripts(location.origin + "__ROUTE_PREFIX__tfjs-4.22.0.min.js");
 
 // The model as HaramBlur exports and configures it: a 640x640 input, four box
 // numbers and four class scores per candidate, and its own bars for how much

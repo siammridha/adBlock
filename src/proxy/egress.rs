@@ -199,7 +199,7 @@ mod tests {
     // Build a DNS service reachable only through DNS's public API, backed by a
     // rewrite so it answers without any upstream. We keep the shared state so
     // the test can read the DNS query counter directly.
-    fn dns_with_rewrite() -> (Arc<DnsService>, Arc<SharedState>) {
+    fn dns_with_rewrite(folder: &str) -> (Arc<DnsService>, Arc<SharedState>) {
         let adblock_cfg = AdblockConfig {
             enabled: true,
             custom_rules: vec![],
@@ -218,7 +218,7 @@ mod tests {
             upstream_timeout_ms: 200,
             ..DnsConfig::default()
         };
-        let dir = std::env::temp_dir().join("proxy-egress-cache-test");
+        let dir = std::env::temp_dir().join(folder);
         let _ = std::fs::remove_dir_all(&dir);
         let dns = DnsService::new(&cfg, &dir, adblock, state.clone()).unwrap();
         dns.rewrites().add("*.lab.example", "10.9.8.7").unwrap();
@@ -227,7 +227,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_site_the_dns_filter_blocks_is_told_from_one_that_fails() {
-        let (dns, _) = dns_with_rewrite();
+        let (dns, _) = dns_with_rewrite("proxy-egress-block-test");
         dns.rewrites().add("ads.example", "0.0.0.0").unwrap();
         let egress = EgressPolicy::load(std::env::temp_dir().join("proxy-egress-none.json"), dns);
         let why = |host| {
@@ -240,7 +240,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_serves_repeats_from_the_egress_cache_until_settings_change() {
-        let (dns, state) = dns_with_rewrite();
+        let (dns, state) = dns_with_rewrite("proxy-egress-cache-test");
         let store = std::env::temp_dir().join("proxy-egress-cache-test.json");
         let _ = std::fs::remove_file(&store);
         let egress = EgressPolicy::load(store, dns);
