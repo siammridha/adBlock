@@ -390,7 +390,7 @@ JSON API (all on `web_server_listen`):
 | `/api/proxy/config`      | POST     | set `resolver_only`, `disable_ipv6`            |
 | `/api/dns`               | GET      | resolver status: upstreams + health, cache, settings |
 | `/api/dns/flush`         | POST     | clear the DNS response cache                   |
-| `/api/dns/test`          | POST     | test a domain against the DNS filter (`{domain}`) |
+| `/api/dns/test`          | POST     | what the DNS server answers for a domain: `outcome` (`allowed`, `blocked`, `rewritten`, `failed`) and `detail` (`{domain}`) |
 | `/api/dns/rewrites`      | GET/POST | operator-defined local records (add / delete / enable / disable) |
 | `/api/dns/upstreams`     | POST     | add / delete / enable / disable an upstream server |
 | `/api/dns/config`        | POST     | live upstream/cache/ECH/IPv6/network protection settings; `{"reset": true}` returns to defaults |
@@ -964,6 +964,10 @@ resolution + naming, and config validation/exclusions.
 `tests/boundaries.rs` is the module-boundary lint: it fails on any cross-module
 `use` that skips a module's `api` facade or takes an edge the architecture
 doesn't allow. CI runs it on every push and PR alongside the build and tests.
+
+`.github/workflows/audit.yml` checks the packages in `Cargo.lock` for known
+security problems with `cargo audit`, on every push to `main`, every PR, and every
+Monday. It fails when it finds one.
 
 ## License
 

@@ -5,9 +5,7 @@ use std::sync::Arc;
 use hyper::StatusCode;
 use serde_json::{json, Value};
 
-use crate::adblock::api::DnsRuleTest;
-use crate::adblock::api::AdBlocker;
-use crate::dns::api::{DnsConfigCommand, RewriteCommand, UpstreamCommand};
+use crate::dns::api::{DnsConfigCommand, DomainCheckCommand, RewriteCommand, UpstreamCommand};
 use crate::dns::api::{DnsService, DnsStatus};
 use crate::stats::api::SharedState;
 
@@ -29,19 +27,15 @@ pub(super) fn dns_json(state: &SharedState, dns: &DnsService) -> Value {
     serde_json::to_value(resp).unwrap_or_else(|_| json!({ "enabled": false }))
 }
 
-pub(super) fn check_dns_rule(adblock: &AdBlocker, body: &[u8]) -> AdminResponse {
-    let t = match command(DnsRuleTest::parse(body)) {
-        Ok(t) => t,
+pub(super) async fn check_domain(dns: &DnsService, body: &[u8]) -> AdminResponse {
+    let cmd = match command(DomainCheckCommand::parse(body)) {
+        Ok(cmd) => cmd,
         Err(resp) => return resp,
     };
-    let d = adblock.check_dns(&t.domain);
-    json_ok(json!({
-        "domain": t.domain,
-        "outcome": if d.blocked { "blocked" } else { "allowed" },
-        "blocked": d.blocked,
-        "filter": d.attribution.rule,
-        "list": d.attribution.list,
-    }))
+    match command(dns.check(&cmd.domain).await) {
+        Ok(check) => json_ok(json!(check)),
+        Err(resp) => resp,
+    }
 }
 
 pub(super) fn rewrites_json(dns: &DnsService) -> Value {

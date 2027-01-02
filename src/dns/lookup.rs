@@ -14,43 +14,55 @@ impl DnsService {
     /// Resolve `host` to IP addresses. Blocked or unresolvable names
     /// return an error saying why.
     pub async fn resolve(&self, host: &str, want_ipv6: bool) -> std::io::Result<Vec<IpAddr>> {
-        let a_resp = self.lookup(host, RecordType::A).await.map_err(std::io::Error::other)?;
+        let (a_resp, mut reason) =
+            self.lookup(host, RecordType::A).await.map_err(std::io::Error::other)?;
         let mut answers: Vec<IpAddr> = a_records(&a_resp).into_iter().map(IpAddr::V4).collect();
 
         if want_ipv6 {
-            if let Ok(aaaa_resp) = self.lookup(host, RecordType::AAAA).await {
+            if let Ok((aaaa_resp, why)) = self.lookup(host, RecordType::AAAA).await {
+                reason = reason.or(why);
                 answers.extend(aaaa_records(&aaaa_resp).into_iter().map(IpAddr::V6));
             }
         }
 
-        let blocked = answers.iter().any(|ip| ip.is_unspecified());
+        if answers.iter().any(|ip| ip.is_unspecified()) {
+            reason = reason.or(Some("answered 0.0.0.0".into()));
+        }
         let addrs: Vec<IpAddr> =
             answers.into_iter().filter(|ip| !ip.is_unspecified()).collect();
         if addrs.is_empty() {
-            return Err(std::io::Error::other(resolve_failure(host, &a_resp, blocked)));
+            return Err(std::io::Error::other(resolve_failure(host, &a_resp, reason)));
         }
         Ok(addrs)
     }
 
     /// ECH config list from the host's HTTPS record, if it has one.
     pub async fn ech_config_list(&self, host: &str) -> Option<Vec<u8>> {
-        let resp = self.lookup(host, RecordType::HTTPS).await.ok()?;
+        let (resp, _) = self.lookup(host, RecordType::HTTPS).await.ok()?;
         ech_config(&resp)
     }
 
-    async fn lookup(&self, host: &str, rtype: RecordType) -> Result<Message, String> {
-        let name = Name::from_utf8(format!("{}.", host.trim_end_matches('.')))
-            .map_err(|e| format!("bad host '{host}': {e}"))?;
-        let mut msg = Message::query();
-        msg.metadata.recursion_desired = true;
-        msg.add_query(Query::query(name, rtype));
-        Ok(self.handle_proxy(&msg).await)
+    async fn lookup(
+        &self,
+        host: &str,
+        rtype: RecordType,
+    ) -> Result<(Message, Option<String>), String> {
+        Ok(self.handle_proxy(&query_for(host, rtype)?).await)
     }
 }
 
-fn resolve_failure(host: &str, resp: &Message, blocked: bool) -> String {
-    if blocked {
-        return format!("'{host}' is blocked by the DNS filter (answered 0.0.0.0)");
+pub(super) fn query_for(host: &str, rtype: RecordType) -> Result<Message, String> {
+    let name = Name::from_utf8(format!("{}.", host.trim_end_matches('.')))
+        .map_err(|e| format!("bad host '{host}': {e}"))?;
+    let mut msg = Message::query();
+    msg.metadata.recursion_desired = true;
+    msg.add_query(Query::query(name, rtype));
+    Ok(msg)
+}
+
+fn resolve_failure(host: &str, resp: &Message, blocked: Option<String>) -> String {
+    if let Some(reason) = blocked {
+        return format!("'{host}' is blocked by the DNS filter: {reason}");
     }
     match resp.metadata.response_code {
         ResponseCode::NoError => format!("no A record for '{host}'"),

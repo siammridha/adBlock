@@ -305,7 +305,7 @@ mod tests {
             Name::from_str("ads.example.com.").unwrap(),
             RecordType::A,
         ));
-        let resp = after.handle_proxy(&msg).await;
+        let resp = after.handle(&msg).await;
         assert_eq!(
             resp.answers[0].data,
             RData::A(A(std::net::Ipv4Addr::UNSPECIFIED)),

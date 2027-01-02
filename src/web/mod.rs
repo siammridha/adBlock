@@ -49,7 +49,7 @@ use self::blocklists::{
 use self::capture::capture_stream;
 use self::credentials::{credentials_json, edit_credentials};
 use self::dns::{
-    check_dns_rule, dns_json, edit_dns_config, edit_dns_upstreams, edit_rewrites, probe_ech,
+    check_domain, dns_json, edit_dns_config, edit_dns_upstreams, edit_rewrites, probe_ech,
     rewrites_json,
 };
 use self::exclusions::{edit_exclusions, exclusions_json};
@@ -345,7 +345,7 @@ impl Admin {
             "/api/dns/flush" => {
                 self.with_dns(|dns| json_ok(json!({"ok": true, "cleared": dns.flush_cache()})))
             }
-            "/api/dns/test" => check_dns_rule(&self.adblock, body),
+            "/api/dns/test" => check_domain(&self.dns_runtime.service(), body).await,
             "/api/dns/rewrites" => self.with_dns(|dns| edit_rewrites(&self.state, &dns, body)),
             "/api/dns/config" => self.with_dns(|dns| edit_dns_config(&self.state, &dns, body)),
             "/api/dns/upstreams" => {
@@ -837,12 +837,11 @@ mod tests {
             .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let v = body_json(resp).await;
-        assert_eq!(v["blocked"], true);
-        assert_eq!(v["filter"], "||ads.example.com^");
-        assert_eq!(v["list"], "custom");
+        assert_eq!(v["outcome"], "blocked");
+        assert_eq!(v["detail"], "||ads.example.com^ — custom");
 
         let resp = admin.route(post("/api/dns/test", r#"{"domain": "fine.example.org"}"#)).await;
-        assert_eq!(body_json(resp).await["blocked"], false);
+        assert_eq!(body_json(resp).await["outcome"], "failed", "there is no upstream to ask");
 
         let resp = admin.route(post("/api/dns/test", r#"{}"#)).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
