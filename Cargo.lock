@@ -18,6 +18,7 @@ dependencies = [
  "hyper-util",
  "image",
  "lru",
+ "mp4parse",
  "ort",
  "rcgen",
  "rustls",

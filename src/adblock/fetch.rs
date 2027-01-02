@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response};
 use hyper_util::rt::TokioIo;
@@ -75,15 +75,14 @@ impl HttpClient {
             if !resp.status().is_success() {
                 return Err(format!("HTTP {}", resp.status()));
             }
-            let bytes = resp
-                .into_body()
+            let bytes = Limited::new(resp.into_body(), max_bytes)
                 .collect()
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| match e.is::<LengthLimitError>() {
+                    true => format!("download larger than {max_bytes} bytes"),
+                    false => e.to_string(),
+                })?
                 .to_bytes();
-            if bytes.len() > max_bytes {
-                return Err(format!("download larger than {} bytes", max_bytes));
-            }
             return Ok(bytes.to_vec());
         }
         Err("too many redirects".into())

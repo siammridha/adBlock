@@ -157,7 +157,10 @@ impl ListCuration {
                 "no rules found in list fetched from {url}"
             )));
         }
-        let name = list_title(&text).unwrap_or_else(|| name_from_url(url));
+        let mut name = list_title(&text).unwrap_or_else(|| name_from_url(url));
+        if is_custom(&name) {
+            name.push_str("-list");
+        }
         let sanitized = sanitize_name(&name);
         let stale: Vec<String> = self.core.read(|lists| {
             lists
@@ -184,6 +187,16 @@ impl ListCuration {
     }
 }
 
+/// The user's own rules were once kept under this name too.
+const OLD_CUSTOM_LIST: &str = "custom-web";
+
+/// Whether a list of this name would be stored as the user's own rules, which a
+/// downloaded list must not replace.
+fn is_custom(name: &str) -> bool {
+    let id = ListId::of(&sanitize_name(name));
+    id == ListId::of(CUSTOM_LIST) || id == ListId::of(OLD_CUSTOM_LIST)
+}
+
 pub(super) struct Reconciled {
     pub(super) custom_lines: Vec<String>,
     pub(super) remove: Vec<ListId>,
@@ -196,14 +209,14 @@ pub(super) fn reconcile(lists: &mut Vec<ListEntry>, stored: Vec<StoredList>) -> 
         std::collections::HashMap::new();
 
     for s in stored {
-        if s.id == ListId::of(CUSTOM_LIST) || s.id == ListId::of("custom-web") {
+        if is_custom(s.id.as_str()) {
             for line in strip_source_header(&s.text).lines() {
                 let t = line.trim();
                 if !t.is_empty() {
                     custom_lines.push(t.to_string());
                 }
             }
-            if s.id == ListId::of("custom-web") {
+            if s.id == ListId::of(OLD_CUSTOM_LIST) {
                 remove.push(s.id);
             }
             continue;
@@ -283,7 +296,7 @@ fn list_title(text: &str) -> Option<String> {
             rest.strip_prefix("Title:").or_else(|| rest.strip_prefix("title:"))
         })
         .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
+        .filter(|t| !t.is_empty() && !is_custom(t))
 }
 
 fn sanitize_name(name: &str) -> String {

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use adblock::resources::Resource;
+use adblock::resources::{PermissionMask, Resource};
 
 use crate::adblock::AdblockConfig;
 use crate::adblock::error::{Error, Result};
@@ -136,12 +136,22 @@ impl ScriptletLibrary {
     }
 }
 
+/// What a list needs to use the `trusted-*` scriptlets. Those can put any code
+/// or HTML into a page, so only the lists in `ListEntry::trusted` have it.
+pub(super) const TRUSTED: PermissionMask = PermissionMask::from_bits(1);
+
 fn load_resources(path: &Path) -> Result<Vec<Resource>> {
     let text = std::fs::read_to_string(path).map_err(|e| {
         Error::Config(format!("reading scriptlet resources {}: {e}", path.display()))
     })?;
-    serde_json::from_str(&text)
-        .map_err(|e| Error::Config(format!("parsing scriptlet resources: {e}")))
+    let mut resources: Vec<Resource> = serde_json::from_str(&text)
+        .map_err(|e| Error::Config(format!("parsing scriptlet resources: {e}")))?;
+    for r in &mut resources {
+        if r.name.starts_with("trusted-") {
+            r.permission = TRUSTED;
+        }
+    }
+    Ok(resources)
 }
 
 fn build_fn_map(resources: &[Resource]) -> HashMap<String, String> {

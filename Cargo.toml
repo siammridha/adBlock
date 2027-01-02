@@ -62,9 +62,11 @@ lru = "0.19"
 # first loads; $ORT_DYLIB_PATH can name an OpenVINO- or CoreML-capable build
 # instead, which turns on Intel or Apple GPU acceleration. `image` decodes
 # whatever format a picture arrives in and always re-encodes the result as
-# JPEG.
+# JPEG. `mp4parse`, which `image` uses too, finds the picture inside an AVIF file
+# so that its size is known before it is unpacked.
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "coreml", "openvino"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "avif-native", "rayon"] }
+mp4parse = "0.17"
 
 # Allocator: jemalloc returns freed memory to the OS far better than glibc
 # malloc, which spins up one arena per worker thread and retains each arena's

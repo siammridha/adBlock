@@ -1,7 +1,6 @@
 //! Copies what passes through the proxy to a running capture.
 
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -13,9 +12,14 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use crate::proxy::server::error_chain;
 use crate::stats::api::{Outcome, Recording};
 
-/// The headers of a request as they go out: the HTTP client adds the length.
-pub(crate) fn headers_sent(parts: &hyper::http::request::Parts, body_len: usize) -> HeaderMap {
+/// The headers of a request as they go out: the HTTP client adds the length when
+/// it has the whole body.
+pub(crate) fn headers_sent(
+    parts: &hyper::http::request::Parts,
+    body_len: Option<usize>,
+) -> HeaderMap {
     let mut headers = parts.headers.clone();
+    let Some(body_len) = body_len else { return headers };
     let has_no_body_by_nature =
         matches!(parts.method, Method::GET | Method::HEAD | Method::DELETE | Method::CONNECT);
     if body_len > 0 || !has_no_body_by_nature {
@@ -79,7 +83,6 @@ where
     C: AsyncRead + AsyncWrite + Unpin,
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let recording = Arc::new(recording);
     let mut client = Watched { inner: client, from_client: true, recording: recording.clone() };
     let mut server = Watched { inner: server, from_client: false, recording: recording.clone() };
     let done = tokio::io::copy_bidirectional(&mut client, &mut server).await;
@@ -94,7 +97,7 @@ where
 struct Watched<S> {
     inner: S,
     from_client: bool,
-    recording: Arc<Recording>,
+    recording: Recording,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {

@@ -5,21 +5,23 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpStream;
 
+use super::body::Upload;
 use super::egress::EgressPolicy;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
-type Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
-type H2Sender = hyper::client::conn::http2::SendRequest<Full<Bytes>>;
+type Sender = hyper::client::conn::http1::SendRequest<Upload>;
+type H2Sender = hyper::client::conn::http2::SendRequest<Upload>;
 type PoolKey = (String, u16, bool);
 
 enum Dialed {
@@ -104,17 +106,16 @@ impl Pool<Pooled> {
 }
 
 fn replay_or_surface(
-    mut e: hyper::client::conn::TrySendError<Request<Full<Bytes>>>,
-    retry: Request<Full<Bytes>>,
-) -> std::result::Result<Request<Full<Bytes>>, hyper::Error> {
+    mut e: hyper::client::conn::TrySendError<Request<Upload>>,
+    retry: Option<Request<Upload>>,
+) -> std::result::Result<Request<Upload>, hyper::Error> {
     if let Some(req) = e.take_message() {
         return Ok(req);
     }
     let err = e.into_error();
-    if err.is_incomplete_message() {
-        Ok(retry)
-    } else {
-        Err(err)
+    match retry {
+        Some(req) if err.is_incomplete_message() => Ok(req),
+        _ => Err(err),
     }
 }
 
@@ -131,6 +132,8 @@ pub struct HttpClient {
     connect_timeout: Option<std::time::Duration>,
     egress: Option<Arc<EgressPolicy>>,
     dashboard_port: Option<u16>,
+    /// The port the proxy itself listens on, 0 until it does.
+    proxy_port: Arc<AtomicU16>,
 }
 
 impl Default for HttpClient {
@@ -161,6 +164,7 @@ impl HttpClient {
             connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
             egress: None,
             dashboard_port: None,
+            proxy_port: Arc::default(),
         }
     }
 
@@ -182,9 +186,15 @@ impl HttpClient {
         self
     }
 
-    pub async fn send(
+    /// The proxy now listens on this port. Requests to it are refused: each one
+    /// would come back in and be sent out again, without end.
+    pub(super) fn set_proxy_port(&self, port: u16) {
+        self.proxy_port.store(port, Ordering::Relaxed);
+    }
+
+    pub(super) async fn send(
         &self,
-        req: Request<Full<Bytes>>,
+        req: Request<Upload>,
         host: &str,
         port: u16,
         tls: bool,
@@ -215,7 +225,11 @@ impl HttpClient {
             };
         }
 
-        if let Some((mut sender, ech)) = self.h2_checkout(&key) {
+        // A connection used before may have just closed, and a streamed body can't be
+        // sent again on another.
+        let reuse = matches!(req.body(), Upload::Whole(_));
+
+        if let Some((mut sender, ech)) = reuse.then(|| self.h2_checkout(&key)).flatten() {
             let retry = clone_request(&req);
             match sender.try_send_request(h2_request(req, host, port)).await {
                 Ok(resp) => return Ok((resp, ech)),
@@ -223,7 +237,7 @@ impl HttpClient {
             }
         }
 
-        if let Some(mut pooled) = self.pool.checkout(&key, want_ech) {
+        if let Some(mut pooled) = reuse.then(|| self.pool.checkout(&key, want_ech)).flatten() {
             let retry = clone_request(&req);
             match pooled.sender.try_send_request(req).await {
                 Ok(resp) => {
@@ -303,20 +317,16 @@ impl HttpClient {
             Some(addrs) => self.connect_first(host, port, &addrs).await?,
             None => self.connect_timed(host, (host, port)).await?,
         };
-        if check && self.is_own_dashboard(&tcp)? {
-            return Err("the dashboard can't be opened through the proxy".into());
+        if is_this_machine(&tcp)? {
+            if port == self.proxy_port.load(Ordering::Relaxed) {
+                return Err("the proxy can't be used to open itself".into());
+            }
+            if check && self.dashboard_port == Some(port) {
+                return Err("the dashboard can't be opened through the proxy".into());
+            }
         }
         tcp.set_nodelay(true)?;
         Ok(tcp)
-    }
-
-    /// Judged by the address reached, not the name asked for: any name can be
-    /// made to point at this machine.
-    fn is_own_dashboard(&self, tcp: &TcpStream) -> std::io::Result<bool> {
-        let peer = tcp.peer_addr()?;
-        let ip = peer.ip().to_canonical();
-        Ok(self.dashboard_port == Some(peer.port())
-            && (ip.is_loopback() || ip == tcp.local_addr()?.ip().to_canonical()))
     }
 
     async fn egress_addrs(
@@ -398,7 +408,7 @@ impl HttpClient {
                 .uri(&t.path)
                 .header(hyper::header::HOST, &t.host)
                 .header(hyper::header::USER_AGENT, "proxy")
-                .body(Full::new(Bytes::new()))
+                .body(Upload::whole(Bytes::new()))
                 .map_err(|e| e.to_string())?;
 
             let (resp, _ech) = self
@@ -422,19 +432,25 @@ impl HttpClient {
             if !resp.status().is_success() {
                 return Err(format!("HTTP {}", resp.status()));
             }
-            let bytes = resp
-                .into_body()
+            let bytes = Limited::new(resp.into_body(), max_bytes)
                 .collect()
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| match e.is::<LengthLimitError>() {
+                    true => format!("download larger than {max_bytes} bytes"),
+                    false => e.to_string(),
+                })?
                 .to_bytes();
-            if bytes.len() > max_bytes {
-                return Err(format!("download larger than {} bytes", max_bytes));
-            }
             return Ok(bytes.to_vec());
         }
         Err("too many redirects".into())
     }
+}
+
+/// Judged by the address reached, not the name asked for: any name can be made
+/// to point at this machine.
+fn is_this_machine(tcp: &TcpStream) -> std::io::Result<bool> {
+    let ip = tcp.peer_addr()?.ip().to_canonical();
+    Ok(ip.is_loopback() || ip == tcp.local_addr()?.ip().to_canonical())
 }
 
 struct IgnoreTlsCloseNotify<S>(S);
@@ -517,7 +533,7 @@ where
 
 /// HTTP/2 carries the target in `:scheme` and `:authority`, not in a `Host`
 /// header, so the origin-form request becomes absolute-form and loses `Host`.
-fn h2_request(req: Request<Full<Bytes>>, host: &str, port: u16) -> Request<Full<Bytes>> {
+fn h2_request(req: Request<Upload>, host: &str, port: u16) -> Request<Upload> {
     let (mut parts, body) = req.into_parts();
     let authority = parts
         .headers
@@ -545,13 +561,15 @@ where
     Ok(sender)
 }
 
-fn clone_request(req: &Request<Full<Bytes>>) -> Request<Full<Bytes>> {
-    let mut out = Request::new(req.body().clone());
+/// `None` for a streamed body, which can't be sent twice.
+fn clone_request(req: &Request<Upload>) -> Option<Request<Upload>> {
+    let Upload::Whole(body) = req.body() else { return None };
+    let mut out = Request::new(Upload::Whole(body.clone()));
     *out.method_mut() = req.method().clone();
     *out.uri_mut() = req.uri().clone();
     *out.version_mut() = req.version();
     out.headers_mut().clone_from(req.headers());
-    out
+    Some(out)
 }
 
 fn to_origin_form<B>(req: Request<B>) -> Request<B> {
@@ -814,6 +832,7 @@ impl rustls::client::danger::ServerCertVerifier for IssuerLoggingVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::Full;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     struct FakeConn {
@@ -918,7 +937,7 @@ mod tests {
                 .method(Method::GET)
                 .uri("/x")
                 .header(hyper::header::HOST, "127.0.0.1")
-                .body(Full::new(Bytes::new()))
+                .body(Upload::whole(Bytes::new()))
                 .unwrap()
         };
         let (resp, _) = client.send(req(), "127.0.0.1", addr.port(), false).await.unwrap();
@@ -1010,7 +1029,7 @@ mod tests {
                 .method(Method::GET)
                 .uri("/x")
                 .header(hyper::header::HOST, "localhost")
-                .body(Full::new(Bytes::new()))
+                .body(Upload::whole(Bytes::new()))
                 .unwrap();
             let (resp, _) = client.send(req, "localhost", port, true).await.unwrap();
             assert_eq!(resp.version(), hyper::Version::HTTP_2);
@@ -1069,7 +1088,7 @@ mod tests {
             .header(hyper::header::HOST, "localhost")
             .header(hyper::header::CONNECTION, "Upgrade")
             .header(hyper::header::UPGRADE, "websocket")
-            .body(Full::new(Bytes::new()))
+            .body(Upload::whole(Bytes::new()))
             .unwrap();
         let (resp, _) = client.send(req, "localhost", port, true).await.unwrap();
         assert_eq!(resp.status(), hyper::StatusCode::SWITCHING_PROTOCOLS);
@@ -1123,7 +1142,7 @@ mod tests {
             let req = Request::builder()
                 .uri(path)
                 .header(hyper::header::HOST, host)
-                .body(Full::new(Bytes::new()))
+                .body(Upload::whole(Bytes::new()))
                 .unwrap();
             let sent = client.send(req, host, port, false).await;
             assert_eq!(sent.is_ok(), allowed, "{host}{path}");
@@ -1133,6 +1152,19 @@ mod tests {
             }
         }
         assert!(client.connect_tcp("127.0.0.1", port, true).await.is_err(), "a raw tunnel");
+
+        // The proxy's own port is refused whatever is asked for, and only on
+        // this machine: the same number elsewhere is another server.
+        let client = HttpClient::new();
+        client.set_proxy_port(port);
+        for host in ["127.0.0.1", "localhost", "0.0.0.0"] {
+            for check in [true, false] {
+                let why = client.connect_tcp(host, port, check).await.unwrap_err().to_string();
+                assert!(why.contains("open itself"), "{host}: {why}");
+            }
+        }
+        client.set_proxy_port(port.wrapping_add(1));
+        assert!(client.connect_tcp("127.0.0.1", port, true).await.is_ok());
     }
 
     #[tokio::test]
@@ -1143,7 +1175,7 @@ mod tests {
             .method(Method::GET)
             .uri(format!("http://{addr}/x"))
             .header(hyper::header::HOST, "127.0.0.1")
-            .body(Full::new(Bytes::new()))
+            .body(Upload::whole(Bytes::new()))
             .unwrap();
         let (resp, ech) = client.send(req, "127.0.0.1", addr.port(), false).await.unwrap();
         assert_eq!(resp.status(), 200);
@@ -1190,7 +1222,7 @@ mod tests {
             let service = hyper::service::service_fn(|req: Request<hyper::body::Incoming>| async move {
                 let (parts, body) = req.into_parts();
                 let body = body.collect().await.map_err(|e| e.to_string())?.to_bytes();
-                let req = Request::from_parts(parts, Full::new(body));
+                let req = Request::from_parts(parts, Upload::whole(body));
                 let (resp, _) = HttpClient::new()
                     .send(req, "127.0.0.1", port, false)
                     .await

@@ -13,6 +13,7 @@ use ort::value::Tensor;
 use std::sync::{Arc, Mutex};
 
 use super::hangup::Hangup;
+use super::picture;
 
 const MODEL_SIZE: u32 = 640;
 const CLASSES: [&str; 4] = ["woman", "man", "girl", "person"];
@@ -119,7 +120,7 @@ impl BlurModel {
         score_threshold: f32,
         hangup: &Hangup,
     ) -> Result<Vec<Detection>, String> {
-        let img = image::load_from_memory(image_bytes).map_err(|e| e.to_string())?;
+        let img = picture::open(image_bytes)?;
         let (w, h) = img.dimensions();
         let (input, scale) = letterbox(&img);
         let tensor = Tensor::from_array(([1usize, MODEL_SIZE as usize, MODEL_SIZE as usize, 3usize], input))
@@ -277,7 +278,7 @@ pub(crate) fn blur_whole(
     gray: bool,
     hangup: &Hangup,
 ) -> Result<Vec<u8>, String> {
-    let img = image::load_from_memory(image_bytes).map_err(|e| e.to_string())?;
+    let img = picture::open(image_bytes)?;
     let soft = soften(&img, radius, gray);
     check_line(hangup)?;
     encode_jpeg(&soft)
@@ -303,7 +304,7 @@ pub(crate) fn blur_regions(
     boxes: &[(f32, f32, f32, f32)],
     hangup: &Hangup,
 ) -> Result<Vec<u8>, String> {
-    let img = image::load_from_memory(image_bytes).map_err(|e| e.to_string())?;
+    let img = picture::open(image_bytes)?;
     let (w, h) = img.dimensions();
     let soft = soften(&img, radius, gray);
     check_line(hangup)?;

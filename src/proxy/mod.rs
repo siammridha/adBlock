@@ -2,6 +2,7 @@
 
 pub mod api;
 pub(crate) mod blackhole;
+pub(crate) mod body;
 pub mod ca;
 pub(crate) mod capture;
 pub mod certs;

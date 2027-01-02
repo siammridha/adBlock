@@ -11,6 +11,13 @@ use flate2::{Decompress, FlushDecompress, Status};
 
 pub(super) const PIECE: usize = 64 * 1024;
 
+/// More encodings than this on one body are left packed. No real server uses them,
+/// and each can multiply the work of the one before.
+const MAX_LAYERS: usize = 4;
+
+/// How much is done before the caller gets its turn, when nothing comes out.
+const STEPS_AT_ONCE: usize = 32;
+
 /// The bytes could not be unpacked.
 pub(super) struct Broken;
 
@@ -252,13 +259,18 @@ impl Unpacker {
                 "deflate" => Box::new(Deflate::default()),
                 "br" => Box::new(Brotli::new()),
                 "zstd" => Box::new(Zstd::default()),
-                _ => {
-                    return Self { trouble: Some(Trouble::Packed), ..Self::default() };
-                }
+                _ => return Self::left_packed(),
             };
+            if this.layers.len() == MAX_LAYERS {
+                return Self::left_packed();
+            }
             this.layers.push(Layer { codec, input: BytesMut::new() });
         }
         this
+    }
+
+    fn left_packed() -> Self {
+        Self { trouble: Some(Trouble::Packed), ..Self::default() }
     }
 
     pub fn push(&mut self, bytes: Bytes) {
@@ -277,7 +289,8 @@ impl Unpacker {
         }
     }
 
-    /// The next piece that is ready, `None` until more is pushed.
+    /// The next piece that is ready, `None` until more is pushed. An empty one
+    /// means there is more to do and nothing to show for it yet.
     pub fn next(&mut self) -> Option<Bytes> {
         while !self.layers.is_empty() {
             match self.step() {
@@ -305,7 +318,7 @@ impl Unpacker {
         // The innermost first, so what is already unpacked leaves before more is.
         let innermost = self.layers.len() - 1;
         let mut at = innermost;
-        loop {
+        for _ in 0..STEPS_AT_ONCE {
             let layer = &mut self.layers[at];
             let before = layer.input.len();
             let out = layer.codec.step(&mut layer.input)?;
@@ -325,6 +338,7 @@ impl Unpacker {
                 self.layers[at].input.extend_from_slice(&out);
             }
         }
+        Ok(Some(Bytes::new()))
     }
 
     fn give_up(&mut self) {
@@ -471,6 +485,29 @@ pub(super) mod tests {
             assert!(!got.is_empty() && data.starts_with(&got), "{encoding}");
             assert_eq!(trouble, Some(Trouble::Cut), "{encoding}");
         }
+    }
+
+    #[test]
+    fn a_body_packed_too_many_times_comes_through_as_sent() {
+        let pack = |times| (0..times).fold(b"hello".to_vec(), |data, _| gzip(&data));
+        assert_eq!(run("gzip, gzip, gzip, gzip", &pack(4), 9), (b"hello".to_vec(), None));
+        let five = pack(5);
+        let (got, trouble) = run("gzip, gzip, gzip, gzip, gzip", &five, 9);
+        assert!(got == five && trouble == Some(Trouble::Packed));
+    }
+
+    #[test]
+    fn unpacking_that_gives_nothing_still_stops_to_let_others_work() {
+        // Millions of empty blocks: a lot to read, and no output.
+        let empty = [0, 0, 0, 0xff, 0xff].repeat(4 * 1024 * 1024);
+        let mut u = Unpacker::new("deflate, gzip");
+        u.push(gzip(&empty).into());
+        let mut turns = 0;
+        while let Some(piece) = u.next() {
+            assert!(piece.is_empty());
+            turns += 1;
+        }
+        assert!(turns > 5, "{turns}");
     }
 
     #[test]

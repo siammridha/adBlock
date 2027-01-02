@@ -22,9 +22,8 @@
 // scraping — and emit the function-style resources adblock-rust 0.9.8 accepts:
 //   * `.js`  scriptlets → kind application/javascript (injectable)
 //   * `.fn`  helpers     → kind fn/javascript (dependency-only)
-// Trusted scriptlets ARE included (default permission): the operator curates
-// their own filter lists, so `trusted-*` rules (cookie / annoyance lists lean
-// on them) should resolve. Also folds in uBO's web-accessible resources (the
+// Trusted scriptlets ARE included. The proxy decides which lists may use them,
+// going by the `trusted-` name. Also folds in uBO's web-accessible resources (the
 // `##+js(nobab)` / `popads-dummy` stubs) with aliases from redirect-resources.js.
 import fs from 'fs';
 import path from 'path';
