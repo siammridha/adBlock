@@ -10,6 +10,7 @@ use hyper::header::{HeaderMap, CONTENT_LENGTH};
 use hyper::Method;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::proxy::server::error_chain;
 use crate::stats::api::{Outcome, Recording};
 
 /// The headers of a request as they go out: the HTTP client adds the length.
@@ -32,7 +33,7 @@ pub(crate) struct CaptureBody<B: Body> {
 impl<B> Body for CaptureBody<B>
 where
     B: Body<Data = Bytes> + Unpin,
-    B::Error: std::fmt::Display,
+    B::Error: std::error::Error + 'static,
 {
     type Data = Bytes;
     type Error = B::Error;
@@ -50,7 +51,7 @@ where
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Some(Err(e))) => {
-                this.recording.finish(Outcome::Failed, &e.to_string());
+                this.recording.finish(Outcome::Failed, &error_chain(&e));
                 Poll::Ready(Some(Err(e)))
             }
             Poll::Ready(None) => {
@@ -84,7 +85,7 @@ where
     let done = tokio::io::copy_bidirectional(&mut client, &mut server).await;
     match &done {
         Ok(_) => recording.finish(Outcome::Forwarded, ""),
-        Err(e) => recording.finish(Outcome::Aborted, &e.to_string()),
+        Err(e) => recording.finish(Outcome::Aborted, &error_chain(e)),
     }
     done.map(|_| ())
 }

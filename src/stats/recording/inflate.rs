@@ -16,7 +16,7 @@ pub(super) struct Broken;
 
 /// One `Content-Encoding`. A step takes what it can from `input` and returns
 /// what came out; nothing out and nothing taken means it needs more input.
-trait Codec: Send {
+trait Codec: Send + Sync {
     fn step(&mut self, input: &mut BytesMut) -> Result<Bytes, Broken>;
 
     /// Whether the data was complete. Asked once, when no more is coming.
@@ -155,8 +155,6 @@ struct ZstdFrame {
     checksum: usize,
 }
 
-/// The longest header a frame can have.
-const ZSTD_HEADER: usize = 18;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
 impl Zstd {
@@ -184,7 +182,6 @@ impl Codec for Zstd {
                 if input.len() < 5 || input.len() < Self::header_len(input) {
                     return Ok(Bytes::new());
                 }
-                debug_assert!(Self::header_len(input) <= ZSTD_HEADER);
                 self.done = false;
                 let checksum = if input[4] & 4 != 0 { 4 } else { 0 };
                 let mut inner = ruzstd::FrameDecoder::new();

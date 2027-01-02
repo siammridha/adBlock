@@ -412,8 +412,8 @@ Limits:
 - Stopping drops what was still waiting on the server.
 - If a client refuses the proxy's certificate there is no request to capture. It is
   listed under **Errors**.
-- On Linux, a page whose connection is lost is noticed after about 10 seconds. On
-  other systems it can take longer.
+- On Linux, a page whose connection is lost is noticed after about a minute. On other
+  systems it can take longer.
 
 ## Adblock's own endpoints
 

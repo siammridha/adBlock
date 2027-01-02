@@ -1662,6 +1662,12 @@ $("ca-add-btn").addEventListener("click", async ()=>{
   } catch(e){}
 });
 
+function saveBlob(blob, name){
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  // A big file is still being read after the click returns.
+  setTimeout(()=>URL.revokeObjectURL(a.href), 60000);
+}
 $("ca-gen-btn").addEventListener("click", async ()=>{
   const status = $("ca-gen-status");
   const name = $("ca-gen-name").value;
@@ -1671,11 +1677,7 @@ $("ca-gen-btn").addEventListener("click", async ()=>{
     $("ca-gen-name").value = ""; $("ca-gen-cn").value = "";
     // Offer the new certificate for download right away.
     if(d && d.cert){
-      const blob = new Blob([d.cert], {type:"application/x-pem-file"});
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url; a.download = name + ".pem"; a.click();
-      URL.revokeObjectURL(url);
+      saveBlob(new Blob([d.cert], {type:"application/x-pem-file"}), name + ".pem");
       say(status, "generated ✓ — certificate downloaded; activate it to use it (needs restart)");
     }
   } catch(e){}
@@ -2176,13 +2178,15 @@ $("rt-url").addEventListener("keydown", e=>{ if(e.key==="Enter") runRuleTest(); 
 // newest page and render it; scrolling toward the bottom pages older records in
 // on demand. Only the rows within the viewport are ever in the DOM (a virtual
 // list), so a log of any size stays cheap. Live SSE frames still prepend new
-// rows at the top. A request's heavy request/response detail (headers + bodies)
-// is fetched only when its row is opened.
+// rows at the top.
 function statusColor(s){
   if(s<300) return "var(--ok)";
   if(s<400) return "var(--info)";
   if(s<500) return "var(--blocked)";
   return "var(--error)";
+}
+function statusTint(s){
+  return s<300 ? "st-ok" : s<400 ? "st-info" : s<500 ? "st-warn" : "st-err";
 }
 // Drop the query string for display: "…/ads.js?id=1&x" → "…/ads.js"
 function stripQuery(u){ const i = u.indexOf("?"); return i<0 ? u : u.slice(0,i); }
@@ -2313,16 +2317,13 @@ function rqAdd(rec, end){
 // handled by delegation (rows are recycled, so no per-row listeners).
 function rqRowHTML(rec){
   const isTunnel = rec.kind === "tunnel", isFailed = rec.kind === "failed";
-  let st, col, tint;
-  if(rec.status!==0){
-    st = rec.status; col = statusColor(rec.status);
-    tint = rec.status<300 ? "st-ok" : rec.status<400 ? "st-info" : rec.status<500 ? "st-warn" : "st-err";
-  }
+  let st, col;
+  if(rec.status!==0){ st = rec.status; col = statusColor(rec.status); }
   else if(isTunnel){
-    st = rec._closed_ms==null ? "OPEN" : "CLOSED"; col = "var(--muted)"; tint = "";
+    st = rec._closed_ms==null ? "OPEN" : "CLOSED"; col = "var(--muted)";
   }
-  else if(isFailed){ st = "ERR"; col = "var(--error)"; tint = "st-err"; }
-  else { st = "BLK"; col = "var(--error)"; tint = "st-err"; }
+  else if(isFailed){ st = "ERR"; col = "var(--error)"; }
+  else { st = "BLK"; col = "var(--error)"; }
 
   let meta = "";
   if(rec._closed_ms!=null){
@@ -2374,12 +2375,8 @@ function rqRowHTML(rec){
     `<span class="act">${act}</span>`;
 }
 function rqRender(rec, el){
-  // Row background tint mirrors the status class computed in rqRowHTML.
-  const s = rec.status;
-  let tint = "";
-  if(s!==0) tint = s<300?"st-ok":s<400?"st-info":s<500?"st-warn":"st-err";
-  else if(rec.kind!=="tunnel") tint = "st-err";
-  el.className = "vrow rqcols" + (tint ? " " + tint : "");
+  const tint = rec.status!==0 ? statusTint(rec.status) : rec.kind!=="tunnel" ? "st-err" : "";
+  el.className = "vrow rqcols " + tint;
   el.innerHTML = rqRowHTML(rec);
 }
 
@@ -2494,9 +2491,9 @@ function addCopyBtn(pre, tools){
   tools.appendChild(btn);
 }
 
-// Classic offset | hex | ascii dump of up to `max` bytes.
-function hexDump(bytes, max){
-  const n = Math.min(bytes.length, max);
+// Classic offset | hex | ascii dump of the first bytes of a body of `total`.
+function hexDump(bytes, total){
+  const n = bytes.length;
   let out = "";
   for(let i=0;i<n;i+=16){
     const row = bytes.subarray(i, Math.min(i+16, n));
@@ -2511,7 +2508,7 @@ function hexDump(bytes, max){
     }
     out += i.toString(16).padStart(8,"0") + "  " + hex + " " + asc + "\n";
   }
-  if(bytes.length > max) out += `… [${bytes.length - max} more bytes — download for the full body]\n`;
+  if(total > n) out += `… [${total - n} more bytes — download for the full body]\n`;
   return out;
 }
 
@@ -2665,7 +2662,7 @@ function capFrame(c, h, bytes){
     const it = h.t === "dns"
       ? { id:h.id, dns:h.record, ts:h.record.ts_ms, method:"DNS", url:h.record.domain, type:h.record.qtype,
           outcome:h.record.outcome, why:h.record.blocked_by || h.record.answers || h.record.rcode }
-      : { ...h, bodies:{}, ws:[], up:0, down:0 };
+      : { ...h, bodies:{}, ws:[], wsOpen:{}, up:0, down:0 };
     c.items.push(it); c.byId.set(h.id, it);
     return;
   }
@@ -2677,43 +2674,31 @@ function capFrame(c, h, bytes){
       b.chunks.push(bytes); b.size += bytes.length;
       break;
     }
-    case "note": {
-      const open = it.ws.findLast(m => m.from === h.part && !m.last);
-      if(open) open.cut = true;
-      else if(h.part.startsWith("re")) (it.bodies[h.part] ??= {chunks:[], size:0}).note = h.note;
-      break;
-    }
+    case "note": (it.bodies[h.part] ??= {chunks:[], size:0}).note = h.note; break;
     case "sent": it.sent = h; break;
-    case "response": it[h.side] = h; break;
+    case "response": it[h.side] = h; it.find = null; break;
     case "ws": {
-      let m = it.ws.findLast(m => m.from === h.from && !m.last && m.kind === h.kind);
-      if(!m) it.ws.push(m = {at:h.at, from:h.from, kind:h.kind, chunks:[], size:0});
+      // A ping can come between the parts of a message, so each kind has its own.
+      const key = h.from + h.kind;
+      let m = it.wsOpen[key];
+      if(!m) it.ws.push(m = it.wsOpen[key] = {at:h.at, from:h.from, kind:h.kind, chunks:[], size:0});
       m.chunks.push(bytes); m.size += bytes.length; m.last = h.last;
+      if(m.last){
+        delete it.wsOpen[key];
+        if(m.size > 65536) m.chunks = [new Blob(m.chunks)];
+      }
       break;
     }
     case "end": capFinish(it, h); break;
   }
 }
 
-function capSameBytes(a, b){
-  if(a.size !== b.size) return false;
-  let i = 0, j = 0, x = 0, y = 0;
-  while(i < a.chunks.length && j < b.chunks.length){
-    const p = a.chunks[i], q = b.chunks[j], n = Math.min(p.length - x, q.length - y);
-    for(let k=0;k<n;k++) if(p[x+k] !== q[y+k]) return false;
-    x += n; y += n;
-    if(x === p.length){ i++; x = 0; }
-    if(y === q.length){ j++; y = 0; }
-  }
-  return true;
-}
 const capHeaderKey = hs => hs.map(h => h.join(": ")).sort().join("\n");
 function capFinish(it, h){
   it.outcome = h.outcome; it.why = h.why; it.endAt = h.at;
   if(h.up != null){ it.up = h.up; it.down = h.down; }
-  const none = {chunks:[], size:0};
-  const {resp = none, resp_sent = none} = it.bodies;
-  it.bodyChanged = it.client?.body === "changed" && !!it.server && !capSameBytes(resp, resp_sent);
+  it.find = null;
+  it.bodyChanged = it.client?.body === "changed" && !!it.server;
   it.reqChanged = !!it.sent && (it.sent.url !== it.url || it.sent.method !== it.method
     || capHeaderKey(it.sent.headers) !== capHeaderKey(it.headers));
   it.respChanged = !!(it.server && it.client) && (it.server.status !== it.client.status
@@ -2724,6 +2709,10 @@ function capFinish(it, h){
 }
 
 // ---- the list -------------------------------------------------------------
+function capFind(it){
+  return it.find ??= [it.url, it.method, it.type, it.page, it.why, it.outcome, it.client?.status, it.server?.status]
+    .join(" ").toLowerCase();
+}
 function capView(){
   const q = $("cap-search").value.trim().toLowerCase();
   const changed = $("cap-only-changed").checked, blocked = $("cap-only-blocked").checked,
@@ -2733,8 +2722,7 @@ function capView(){
       || (changed && (it.reqChanged || it.respChanged))
       || (blocked && it.outcome === "blocked")
       || (failed && ["failed","aborted","error"].includes(it.outcome)))
-    && (!q || [it.url, it.method, it.type, it.page, it.why, it.outcome, it.client?.status, it.server?.status]
-      .join(" ").toLowerCase().includes(q)));
+    && (!q || capFind(it).includes(q)));
 }
 let capRaf = 0;
 function capRedrawSoon(){
@@ -2745,7 +2733,6 @@ function capRedraw(){
   $("cap-btn").textContent = running ? "Stop capture" : "Capture";
   $("cap-btn").classList.toggle("on", running);
   if(!cap) return;
-  const log = $("cap-log"), atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
   const secs = Math.floor(((cap.ended || Date.now()) - cap.started) / 1000), n = cap.items.length;
   const count = `${n} ${n === 1 ? "request" : "requests"}`;
   $("cap-status").textContent = running
@@ -2754,6 +2741,7 @@ function capRedraw(){
     : `stopped: ${cap.why} · ${fmtDur(secs)} · ${count}`;
   $("cap-har").disabled = !n || cap.saving;
   if(!capShown) return;
+  const log = $("cap-log"), atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
   const view = capView();
   capVL.setItems(view);
   if(running && atEnd) log.scrollTop = log.scrollHeight;
@@ -2763,7 +2751,7 @@ function capRedraw(){
 }
 function capStatus(it){
   const s = it.client?.status || it.server?.status;
-  if(s) return [s, statusColor(s), s<300?"st-ok":s<400?"st-info":s<500?"st-warn":"st-err"];
+  if(s) return [s, statusColor(s), statusTint(s)];
   if(it.dns) return [it.outcome,
     it.outcome === "blocked" || it.outcome === "error" ? "var(--error)" : "var(--muted)", ""];
   switch(it.outcome){
@@ -2795,17 +2783,18 @@ function capRender(it, el){
 }
 
 // ---- marking what changed -------------------------------------------------
+function capPush(out, kind, text){
+  if(!text) return;
+  const last = out[out.length-1];
+  if(last?.[0] === kind) last[1] += text; else out.push([kind, text]);
+}
 // Returns [[kind, text]…], kind being "same", "del" or "add".
 function capDiff(before, after, re){
   const A = before.match(re) || [], B = after.match(re) || [], ids = new Map();
   const number = t => { let n = ids.get(t); if(n === undefined) ids.set(t, n = ids.size); return n; };
   const a = Int32Array.from(A, number), b = Int32Array.from(B, number);
   const out = [];
-  const put = (kind, list, from, to) => {
-    if(from >= to) return;
-    const last = out[out.length-1], text = list.slice(from, to).join("");
-    if(last && last[0] === kind) last[1] += text; else out.push([kind, text]);
-  };
+  const put = (kind, list, from, to) => capPush(out, kind, list.slice(from, to).join(""));
   const todo = [[0, a.length, 0, b.length]];
   while(todo.length){
     let [a0, a1, b0, b1, known] = todo.pop();
@@ -2862,11 +2851,7 @@ function capTable(a, a0, a1, b, b0, b1, emit){
 // Keep what a removed piece and the one in its place have in common unmarked.
 function capTighten(parts){
   const out = [];
-  const put = (kind, text) => {
-    const last = out[out.length-1];
-    if(!text) return;
-    if(last?.[0] === kind) last[1] += text; else out.push([kind, text]);
-  };
+  const put = (kind, text) => capPush(out, kind, text);
   for(let i=0;i<parts.length;i++){
     const [kind, x] = parts[i], next = parts[i+1];
     if(kind !== "del" || next?.[0] !== "add"){ put(kind, x); continue; }
@@ -2917,7 +2902,8 @@ function capLeave(){
 }
 function capUrl(blob){ const u = URL.createObjectURL(blob); capUrls.push(u); return u; }
 const capBlob = (b, type) => new Blob(b.chunks, {type});
-const capBytes = async b => new Uint8Array(await capBlob(b).arrayBuffer());
+const capBytes = async (b, max) => new Uint8Array(await capBlob(b).slice(0, max ?? b.size).arrayBuffer());
+const CAP_HEX_MAX = 65536;
 const capHeader = (headers, name) => headers?.find(h => h[0].toLowerCase() === name)?.[1] || "";
 
 // What the browser may show as it is. Everything else is text or bytes, so
@@ -3000,18 +2986,22 @@ function capFileName(it, type){
   return (name || "body") + "." + (ext || type.split("/")[1]?.replace(/[^\w]+/g, "_") || "bin");
 }
 // One body: shown as what it is, as text, or as bytes.
-async function capBody(root, it, label, b, contentType){
+// `known` is its text when the caller has it already.
+async function capBody(root, it, label, b, contentType, known){
   const s = capSection(root, label);
   if(!b?.size){ s.box.append(capPre(label, "(empty)")); return; }
   const type = b.note === "raw" ? "" : contentType.split(";")[0].trim().toLowerCase();
   if(b.note === "raw") s.tools.append(capEl("span", "hint", "could not be unpacked; shown as sent"));
   if(b.note === "cut") s.tools.append(capEl("span", "hint", "cut off before its end"));
   s.tools.append(capEl("span", "hint", capSize(b.size)));
-  const bytes = await capBytes(b), text = b.note === "raw" ? null : capText(bytes, contentType);
-  const views = [];
-  if(capKind(type)) views.push(["view", ()=>capMedia(b, type)]);
-  if(text !== null) views.push(["text", ()=>capPre(label, text)]);
-  views.push(["hex", ()=>capPre(label, hexDump(bytes, 65536))]);
+  const kind = capKind(type), views = [];
+  if(kind) views.push(["view", ()=>capMedia(b, type)]);
+  // Pictures, sound and the like are not text, except an SVG.
+  if(b.note !== "raw" && (!kind || type === "image/svg+xml")){
+    const text = known ?? capText(await capBytes(b), contentType);
+    if(text !== null) views.push(["text", ()=>capPre(label, text)]);
+  }
+  views.push(["hex", async ()=>capPre(label, hexDump(await capBytes(b, CAP_HEX_MAX), b.size))]);
   const show = async ([name, make])=>{
     s.box.replaceChildren(await make());
     for(const t of s.tools.querySelectorAll("button[data-view]")) t.classList.toggle("on", t.dataset.view === name);
@@ -3026,6 +3016,7 @@ async function capChangedBody(root, it){
   const before = it.bodies.resp, after = it.bodies.resp_sent;
   const types = [it.server, it.client].map(r => capHeader(r.headers, "content-type"));
   const [from, to] = types.map(t => t.split(";")[0].trim().toLowerCase());
+  let x = null, y = null;
   if(before?.size && after?.size && !before.note && !after.note){
     if(capKind(from) === "image" && capKind(to) === "image"){
       const s = capSection(root, "Response body: before and after"), pair = capEl("div", "cap-pair");
@@ -3036,7 +3027,7 @@ async function capChangedBody(root, it){
       }
       s.box.append(pair);
     } else {
-      const x = capText(await capBytes(before), types[0]), y = capText(await capBytes(after), types[1]);
+      x = capText(await capBytes(before), types[0]); y = capText(await capBytes(after), types[1]);
       if(x !== null && y !== null){
         const s = capSection(root, "Response body: changes"), pre = capPre("Response body: changes", "");
         capMarked(pre, capDiff(x, y, CAP_TEXT_RE));
@@ -3044,8 +3035,8 @@ async function capChangedBody(root, it){
       }
     }
   }
-  await capBody(root, it, "Response body from the server", before, types[0]);
-  await capBody(root, it, "Response body to the client", after, types[1]);
+  await capBody(root, it, "Response body from the server", before, types[0], x);
+  await capBody(root, it, "Response body to the client", after, types[1], y);
 }
 function capHeaders(root, name, before, after, sides){
   const changed = before && after && capHeaderKey(before) !== capHeaderKey(after);
@@ -3060,13 +3051,13 @@ async function capMessages(root, it){
   const s = capSection(root, `Messages (${it.ws.length})`), list = capEl("div", "cap-ws");
   const draw = async from => {
     for(const m of it.ws.slice(from, from + 200)){
-      const row = capEl("div", m.from), bytes = new Uint8Array(await new Blob(m.chunks).arrayBuffer());
+      const row = capEl("div", m.from), bytes = await capBytes(m);
       const text = m.kind === "text" ? new TextDecoder().decode(bytes)
         : m.kind === "close" && bytes.length > 1
           ? `${bytes[0] * 256 + bytes[1]} ${new TextDecoder().decode(bytes.subarray(2))}` : null;
       row.append(capEl("span", "hint", `${m.from === "client" ? "from the client" : "from the server"} · ${m.at} ms · ${m.kind} · `
-        + capSize(m.size) + (m.cut || !m.last ? " · cut off" : "")));
-      if(m.size) row.append(capPre("Message", text ?? hexDump(bytes, 4096)));
+        + capSize(m.size) + (!m.last ? " · cut off" : "")));
+      if(m.size) row.append(capPre("Message", text ?? hexDump(bytes.subarray(0, 4096), m.size)));
       list.append(row);
     }
     if(from + 200 < it.ws.length){
@@ -3137,86 +3128,80 @@ async function capDrawer(it){
 }
 
 // ---- HAR ------------------------------------------------------------------
-// Written piece by piece, because one string has a size limit in the browser.
+// Written piece by piece, because one string has a size limit in the browser. A
+// Blob in the value is written as base64.
+async function capWrite(put, v){
+  if(v instanceof Blob){
+    put('"');
+    // A multiple of 3, so the pieces join up without padding.
+    for(let at=0; at<v.size; at+=3*65536) put((await capDataUrl(v.slice(at, at + 3*65536))).split(",")[1]);
+    put('"');
+  } else if(v && typeof v === "object"){
+    const list = Array.isArray(v);
+    let sep = "";
+    put(list ? "[" : "{");
+    for(const [name, value] of Object.entries(v)){
+      if(value === undefined) continue;
+      put(list ? sep : sep + JSON.stringify(name) + ":");
+      await capWrite(put, value);
+      sep = ",";
+    }
+    put(list ? "]" : "}");
+  } else put(JSON.stringify(v));
+}
+const capPairs = hs => (hs || []).map(([name, value]) => ({name, value}));
+async function capHarBody(b, contentType){
+  const blob = capBlob(b || {chunks:[]});
+  const text = blob.size < 64e6 && b?.note !== "raw" ? capText(await capBytes(b || {chunks:[], size:0}), contentType) : null;
+  return {size:blob.size, mimeType:contentType, text:text ?? blob, encoding:text === null ? "base64" : undefined,
+    comment:b?.note && (b.note === "raw" ? "could not be unpacked" : "cut off")};
+}
+function capHarResponse(r, content){
+  return {status:r?.status || 0, statusText:"", httpVersion:r?.version || "", cookies:[], headers:capPairs(r?.headers),
+    redirectURL:capHeader(r?.headers, "location"), headersSize:-1, bodySize:-1, content};
+}
+async function capHarEntry(it){
+  const queryString = [];
+  try { for(const [name, value] of new URL(it.url).searchParams) queryString.push({name, value}); } catch {}
+  const type = r => capHeader(r?.headers, "content-type"), {req, resp, resp_sent} = it.bodies;
+  const sent = it.sent?.at ?? 0, answer = it.server?.at ?? sent, end = it.endAt ?? answer;
+  const messages = [];
+  for(const m of it.ws) messages.push({type:m.from === "client" ? "send" : "receive", time:(it.ts + m.at) / 1000,
+    opcode:{text:1, binary:2, close:8, ping:9, pong:10}[m.kind] ?? -1,
+    data:m.kind === "text" ? await capBlob(m).text() : capBlob(m)});
+  return {
+    startedDateTime:new Date(it.ts).toISOString(), time:end,
+    request:{method:it.method, url:it.url, httpVersion:it.version, cookies:[], headers:capPairs(it.headers), queryString,
+      headersSize:-1, bodySize:req?.size || 0, postData:req?.size ? await capHarBody(req, type(it)) : undefined},
+    response:capHarResponse(it.client && {...it.client, version:it.version},
+      await capHarBody(it.client?.body === "changed" ? resp_sent : resp, type(it.client))),
+    cache:{},
+    timings:{blocked:-1, dns:-1, connect:-1, send:sent, wait:answer - sent, receive:Math.max(0, end - answer)},
+    _result:it.outcome || "unfinished",
+    _reason:it.why || undefined,
+    _page:it.page || undefined,
+    _requestBodyLeftOut:it.body_hidden || undefined,
+    _requestToServer:it.reqChanged
+      ? {method:it.sent.method, url:it.sent.url, headers:capPairs(it.sent.headers)} : undefined,
+    _loginPutIn:it.sent?.swapped || undefined,
+    _responseFromServer:it.respChanged ? capHarResponse(it.server, it.bodyChanged
+      ? await capHarBody(resp, type(it.server)) : {comment:"the same body as in response"}) : undefined,
+    _carried:it.up || it.down ? {fromClient:it.up, fromServer:it.down} : undefined,
+    _webSocketMessages:messages.length ? messages : undefined,
+  };
+}
 async function capHar(c){
-  const parts = [];
-  const put = s => parts.push(s);
-  const json = v => put(JSON.stringify(v));
-  const pairs = hs => (hs || []).map(([name, value]) => ({name, value}));
-  const base64 = async blob => {
-    put('"');
-    for(let at=0; at<blob.size; at+=3*65536){
-      const bytes = new Uint8Array(await blob.slice(at, at + 3*65536).arrayBuffer());
-      let s = "";
-      for(let i=0;i<bytes.length;i+=8192) s += String.fromCharCode(...bytes.subarray(i, i+8192));
-      put(btoa(s));
-    }
-    put('"');
-  };
-  const body = async (b, contentType) => {
-    const blob = new Blob(b?.chunks || []);
-    put(`{"size":${blob.size},"mimeType":${JSON.stringify(contentType || "")},"text":`);
-    const text = blob.size < 64e6 && b?.note !== "raw"
-      ? capText(new Uint8Array(await blob.arrayBuffer()), contentType) : null;
-    if(text !== null) json(text);
-    else { await base64(blob); put(',"encoding":"base64"'); }
-    if(b?.note) put(`,"comment":"${b.note === "raw" ? "could not be unpacked" : "cut off"}"`);
-    put("}");
-  };
-  const response = async (r, b) => {
-    const text = JSON.stringify({status:r?.status || 0, statusText:"", httpVersion:r?.version || "", cookies:[],
-      headers:pairs(r?.headers), redirectURL:capHeader(r?.headers, "location"), headersSize:-1, bodySize:-1});
-    put(text.slice(0, -1) + ',"content":');
-    await body(b, capHeader(r?.headers, "content-type"));
-    put("}");
-  };
+  const parts = [], put = s => parts.push(s);
   put('{"log":{"version":"1.2","creator":{"name":"adBlock","version":"1"},"entries":[');
-  let n = 0;
-  for(const it of c.items.slice()){
-    if(it.dns) continue;
-    if(n++) put(",");
-    const query = [];
-    try { for(const [name, value] of new URL(it.url).searchParams) query.push({name, value}); } catch {}
-    const end = it.endAt ?? it.server?.at ?? 0;
-    const request = JSON.stringify({method:it.method, url:it.url, httpVersion:it.version, cookies:[],
-      headers:pairs(it.headers), queryString:query, headersSize:-1, bodySize:it.bodies.req?.size || 0});
-    put(`{"startedDateTime":"${new Date(it.ts).toISOString()}","time":${end},"request":`);
-    put(request.slice(0, -1));
-    if(it.bodies.req?.size){ put(',"postData":'); await body(it.bodies.req, capHeader(it.headers, "content-type")); }
-    put('},"response":');
-    const sentBody = it.client?.body === "changed" ? it.bodies.resp_sent : it.bodies.resp;
-    await response(it.client && {...it.client, version:it.version}, sentBody);
-    const sent = it.sent?.at ?? 0, answer = it.server?.at ?? sent;
-    put(`,"cache":{},"timings":`);
-    json({blocked:-1, dns:-1, connect:-1, send:sent, wait:answer - sent, receive:Math.max(0, end - answer)});
-    put(`,"_result":`); json(it.outcome || "unfinished");
-    if(it.why){ put(`,"_reason":`); json(it.why); }
-    if(it.page){ put(`,"_page":`); json(it.page); }
-    if(it.body_hidden) put(`,"_requestBodyLeftOut":true`);
-    if(it.reqChanged){
-      put(`,"_requestToServer":`);
-      json({method:it.sent.method, url:it.sent.url, headers:pairs(it.sent.headers)});
-    }
-    if(it.sent?.swapped) put(`,"_loginPutIn":true`);
-    if(it.respChanged){ put(`,"_responseFromServer":`); await response(it.server, it.bodies.resp); }
-    if(it.up || it.down){ put(`,"_carried":`); json({fromClient:it.up, fromServer:it.down}); }
-    if(it.ws.length){
-      put(`,"_webSocketMessages":[`);
-      for(let i=0;i<it.ws.length;i++){
-        const m = it.ws[i], blob = new Blob(m.chunks);
-        put(`${i ? "," : ""}{"type":"${m.from === "client" ? "send" : "receive"}","time":${(it.ts + m.at) / 1000},`
-          + `"opcode":${{text:1, binary:2, close:8, ping:9, pong:10}[m.kind] ?? -1},"data":`);
-        if(m.kind === "text") json(await blob.text()); else await base64(blob);
-        put("}");
-      }
-      put("]");
-    }
-    put("}");
-    // Hand finished pieces to the browser and let it breathe.
+  let sep = "";
+  for(const it of c.items.filter(it => !it.dns)){
+    put(sep); sep = ",";
+    await capWrite(put, await capHarEntry(it));
+    // Hand finished pieces to the browser.
     parts.splice(0, parts.length, new Blob(parts));
   }
-  put(`],"_dnsQueries":`);
-  json(c.items.filter(it => it.dns).map(it => it.dns));
+  put('],"_dnsQueries":');
+  await capWrite(put, c.items.filter(it => it.dns).map(it => it.dns));
   put("}}");
   return new Blob(parts, {type:"application/json"});
 }
@@ -3224,11 +3209,7 @@ async function capSave(){
   const c = cap;
   c.saving = true; say($("cap-msg2"), "building the file…"); capRedraw();
   try {
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(await capHar(c));
-    a.download = `capture-${new Date(c.started).toISOString().slice(0,19).replace(/:/g, "-")}.har`;
-    a.click();
-    setTimeout(()=>URL.revokeObjectURL(a.href), 60000);
+    saveBlob(await capHar(c), `capture-${new Date(c.started).toISOString().slice(0,19).replace(/:/g, "-")}.har`);
     say($("cap-msg2"), "");
   } catch(e){ say($("cap-msg2"), "failed: " + e.message); }
   c.saving = false; capRedraw();
@@ -3251,7 +3232,7 @@ $("cap-btn").addEventListener("click", ()=>{
 });
 $("cap-start").addEventListener("click", capStart);
 $("cap-cancel").addEventListener("click", ()=>{ $("cap-form").hidden = true; });
-$("cap-form").addEventListener("keydown", e=>{ if(e.key === "Enter" && e.target.tagName === "INPUT") capStart(); });
+$("cap-form").addEventListener("keydown", e=>{ if(e.key === "Enter" && e.target.tagName === "INPUT") $("cap-start").click(); });
 $("rq-tab-live").addEventListener("click", ()=>capShow(false));
 $("rq-tab-cap").addEventListener("click", ()=>capShow(true));
 for(const id of ["cap-search", "cap-only-changed", "cap-only-blocked", "cap-only-failed"])

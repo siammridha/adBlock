@@ -1,16 +1,7 @@
 //! Which requests a capture wants.
 
 use super::CaptureError;
-
-/// A request as the filter sees it.
-pub(super) struct Candidate<'a> {
-    pub method: &'a str,
-    pub req_type: &'a str,
-    pub url: &'a str,
-    pub host: &'a str,
-    /// The page the request came from, empty when it is not known.
-    pub page: &'a str,
-}
+use crate::stats::RequestFacts;
 
 fn on() -> bool {
     true
@@ -56,11 +47,12 @@ impl Filter {
         Ok(filter)
     }
 
-    pub fn wants(&self, c: &Candidate<'_>) -> bool {
-        (self.method.is_empty() || self.method.eq_ignore_ascii_case(c.method))
-            && (self.req_type.is_empty() || self.req_type == c.req_type)
-            && (self.on_site(c.host) || (self.third_party && self.on_site(&host_of(c.page))))
-            && (self.url.is_empty() || c.url.to_ascii_lowercase().contains(&self.url))
+    /// `page` is where the request came from, empty when it is not known.
+    pub fn wants(&self, request: &RequestFacts<'_>, page: &str) -> bool {
+        (self.method.is_empty() || self.method.eq_ignore_ascii_case(request.method))
+            && (self.req_type.is_empty() || self.req_type == request.req_type)
+            && (self.on_site(request.host) || (self.third_party && self.on_site(&host_of(page))))
+            && (self.url.is_empty() || request.url.to_ascii_lowercase().contains(&self.url))
     }
 
     /// A DNS query has a name and nothing else the filter asks about.
@@ -92,18 +84,18 @@ mod tests {
         Filter::parse(raw.as_bytes()).unwrap()
     }
 
-    const IMAGE: Candidate<'static> = Candidate {
+    const IMAGE: RequestFacts<'static> = RequestFacts {
         method: "GET",
         req_type: "image",
         url: "https://cdn.other.net/Pic.png?x=1",
         host: "cdn.other.net",
-        page: "https://www.example.com/news",
     };
+    const PAGE: &str = "https://www.example.com/news";
 
     #[test]
     fn an_empty_filter_takes_everything() {
         let f = filter("{}");
-        assert!(f.wants(&IMAGE));
+        assert!(f.wants(&IMAGE, PAGE));
         assert!(f.wants_dns("anything.example"));
     }
 
@@ -116,26 +108,25 @@ mod tests {
             ("notexample.com", false),
             ("example.com.evil.net", false),
         ] {
-            assert_eq!(f.wants(&Candidate { host, ..IMAGE }), want, "{host}");
+            assert_eq!(f.wants(&RequestFacts { host, ..IMAGE }, PAGE), want, "{host}");
             assert_eq!(f.wants_dns(host), want, "dns {host}");
         }
     }
 
     #[test]
     fn what_the_site_loads_from_elsewhere_comes_along_unless_turned_off() {
-        assert!(filter(r#"{"site":"example.com"}"#).wants(&IMAGE));
-        assert!(!filter(r#"{"site":"example.com","third_party":false}"#).wants(&IMAGE));
-        let unknown_page = Candidate { page: "", ..IMAGE };
-        assert!(!filter(r#"{"site":"example.com"}"#).wants(&unknown_page));
+        assert!(filter(r#"{"site":"example.com"}"#).wants(&IMAGE, PAGE));
+        assert!(!filter(r#"{"site":"example.com","third_party":false}"#).wants(&IMAGE, PAGE));
+        assert!(!filter(r#"{"site":"example.com"}"#).wants(&IMAGE, ""));
     }
 
     #[test]
     fn every_filled_field_has_to_match() {
         let all = r#"{"site":"example.com","url":"PIC.png","type":"image","method":"get"}"#;
-        assert!(filter(all).wants(&IMAGE));
-        assert!(!filter(all).wants(&Candidate { method: "POST", ..IMAGE }));
-        assert!(!filter(all).wants(&Candidate { req_type: "script", ..IMAGE }));
-        assert!(!filter(all).wants(&Candidate { url: "https://cdn.other.net/", ..IMAGE }));
+        assert!(filter(all).wants(&IMAGE, PAGE));
+        assert!(!filter(all).wants(&RequestFacts { method: "POST", ..IMAGE }, PAGE));
+        assert!(!filter(all).wants(&RequestFacts { req_type: "script", ..IMAGE }, PAGE));
+        assert!(!filter(all).wants(&RequestFacts { url: "https://cdn.other.net/", ..IMAGE }, PAGE));
     }
 
     #[test]

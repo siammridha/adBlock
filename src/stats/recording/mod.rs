@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use super::{now_ms, DnsRecord, RequestFacts};
-use filter::{Candidate, Filter};
+use filter::Filter;
 
 mod filter;
 mod inflate;
@@ -53,7 +53,7 @@ pub struct CaptureFacts<'a> {
     pub page: &'a str,
     pub version: Version,
     pub headers: &'a HeaderMap,
-    /// The body holds something that must not be shown.
+    /// The request body holds something that must not be shown. It is dropped.
     pub body_hidden: bool,
 }
 
@@ -166,8 +166,7 @@ impl Recorder {
     pub fn capture(&self, facts: &CaptureFacts<'_>) -> Recording {
         let Some(session) = self.slot().clone() else { return Recording::default() };
         let RequestFacts { method, req_type, url, host } = facts.request;
-        let wanted =
-            session.filter.wants(&Candidate { method, req_type, url, host, page: facts.page });
+        let wanted = session.filter.wants(&facts.request, facts.page);
         if !wanted || (session.filter.first && session.claimed.swap(true, Ordering::Relaxed)) {
             return Recording::default();
         }
@@ -175,6 +174,7 @@ impl Recorder {
             id: session.next_id.fetch_add(1, Ordering::Relaxed),
             started: Instant::now(),
             session,
+            body_hidden: facts.body_hidden,
             carried: Carried::default(),
             switched: AtomicBool::new(false),
             ended: AtomicBool::new(false),
@@ -216,9 +216,14 @@ impl Recorder {
     }
 }
 
-/// Every header with its value, in order.
-fn listed(headers: &HeaderMap) -> Vec<(&str, std::borrow::Cow<'_, str>)> {
-    headers.iter().map(|(n, v)| (n.as_str(), String::from_utf8_lossy(v.as_bytes()))).collect()
+/// Every header with its value, in order. Credentials marks a real token as
+/// sensitive. None should reach this, and one that does is not shown.
+fn listed(headers: &HeaderMap) -> Vec<(&str, String)> {
+    let shown = |v: &hyper::header::HeaderValue| match v.is_sensitive() {
+        true => "(hidden)".to_string(),
+        false => String::from_utf8_lossy(v.as_bytes()).into_owned(),
+    };
+    headers.iter().map(|(n, v)| (n.as_str(), shown(v))).collect()
 }
 
 /// All the values of a header that may be split over several lines.
@@ -240,6 +245,7 @@ struct Live {
     session: Arc<Session>,
     id: u64,
     started: Instant,
+    body_hidden: bool,
     carried: Carried,
     /// The connection left HTTP, and its bytes are wanted.
     switched: AtomicBool,
@@ -295,9 +301,20 @@ impl Live {
 }
 
 impl Recording {
-    /// The client's request body.
+    /// `None` also once the page has left. A connection can outlast its capture
+    /// by hours, and would go on copying its bytes for nobody.
+    fn live(&self) -> Option<&Live> {
+        self.live.as_ref().filter(|live| !live.session.tx.is_closed())
+    }
+
+    /// What `make` gives, which is only built when a capture wants it.
+    pub fn when_wanted<T>(&self, make: impl FnOnce() -> T) -> Option<T> {
+        self.live().map(|_| make())
+    }
+
+    /// A piece of the client's request body.
     pub fn request_body(&self, bytes: &Bytes) {
-        if let Some(live) = &self.live {
+        if let Some(live) = self.live().filter(|live| !live.body_hidden) {
             live.body(Part::Request, bytes.clone());
         }
     }
@@ -305,7 +322,7 @@ impl Recording {
     /// The request as it goes to the server. The caller passes the headers from
     /// before a saved login was put in, and only says that one was.
     pub fn sent(&self, method: &str, url: &str, headers: &HeaderMap, login_swapped: bool) {
-        let Some(live) = &self.live else { return };
+        let Some(live) = self.live() else { return };
         live.frame(json!({
             "t": "sent",
             "method": method,
@@ -317,7 +334,7 @@ impl Recording {
 
     /// What the server answered.
     pub fn server_response(&self, status: StatusCode, version: Version, headers: &HeaderMap) {
-        let Some(live) = &self.live else { return };
+        let Some(live) = self.live() else { return };
         live.frame(json!({
             "t": "response",
             "side": "server",
@@ -328,15 +345,16 @@ impl Recording {
         live.open(Part::Response, headers);
     }
 
+    /// A piece of the server's body.
     pub fn server_body(&self, bytes: &Bytes) {
-        if let Some(live) = &self.live {
+        if let Some(live) = self.live() {
             live.body(Part::Response, bytes.clone());
         }
     }
 
     /// What the client gets. `body` is `None` when it is the server's.
     pub fn client_response(&self, status: StatusCode, headers: &HeaderMap, body: Option<&Bytes>) {
-        let Some(live) = &self.live else { return };
+        let Some(live) = self.live() else { return };
         live.frame(json!({
             "t": "response",
             "side": "client",
@@ -352,7 +370,7 @@ impl Recording {
 
     /// The connection stopped being HTTP. `headers` are the server's.
     pub fn switched(&self, headers: &HeaderMap) {
-        let Some(live) = &self.live else { return };
+        let Some(live) = self.live() else { return };
         live.switched.store(true, Ordering::Relaxed);
         live.session.send(Msg::Switched {
             id: live.id,
@@ -363,14 +381,14 @@ impl Recording {
 
     /// A tunnel opened that nobody can look into. Only its size is reported.
     pub fn tunnel_opened(&self) {
-        if let Some(live) = &self.live {
+        if let Some(live) = self.live() {
             live.session.open_tunnels().insert(live.id, live.carried.clone());
         }
     }
 
     /// Bytes went through a tunnel or a connection that left HTTP.
     pub fn carried(&self, from_client: bool, bytes: &[u8]) {
-        let Some(live) = self.live.as_ref().filter(|_| !bytes.is_empty()) else { return };
+        let Some(live) = self.live().filter(|_| !bytes.is_empty()) else { return };
         live.carried[usize::from(!from_client)].fetch_add(bytes.len() as u64, Ordering::Relaxed);
         if live.switched.load(Ordering::Relaxed) {
             live.session.send(Msg::Carried {
@@ -383,7 +401,7 @@ impl Recording {
     }
 
     pub fn finish(&self, outcome: Outcome, why: &str) {
-        if let Some(live) = &self.live {
+        if let Some(live) = self.live() {
             live.finish(outcome, why);
         }
     }
@@ -559,6 +577,28 @@ mod tests {
         assert!(recorder.start(b"{}").is_ok(), "the place is free before the page closes");
     }
 
+    #[test]
+    fn a_header_marked_sensitive_is_listed_without_its_value() {
+        let mut token = HeaderValue::from_static("Bearer real");
+        token.set_sensitive(true);
+        let headers = HeaderMap::from_iter([(hyper::header::AUTHORIZATION, token)]);
+        assert_eq!(listed(&headers), [("authorization", "(hidden)".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_outlasts_its_capture_stops_being_copied() {
+        let recorder = Arc::new(Recorder::default());
+        let stream = recorder.start(b"{}").unwrap();
+        let rec = begin(&recorder, "http://example.com/live", &HeaderMap::new());
+        rec.switched(&HeaderMap::new());
+        assert!(rec.when_wanted(|| ()).is_some());
+        drop(stream);
+        assert!(rec.when_wanted(|| panic!("built for nobody")).is_none());
+        let before = rec.live.as_ref().unwrap().session.waiting.load(Ordering::Relaxed);
+        rec.carried(true, b"more");
+        assert_eq!(rec.live.as_ref().unwrap().session.waiting.load(Ordering::Relaxed), before);
+    }
+
     #[tokio::test]
     async fn websocket_messages_are_read_and_both_directions_kept_apart() {
         let recorder = Arc::new(Recorder::default());
@@ -569,11 +609,10 @@ mod tests {
         rec.carried(false, &[0x81, 0x05, b'h', b'e']);
         rec.finish(Outcome::Forwarded, "");
         let got = drain(&mut stream).await;
-        assert_eq!(kinds(&got), ["begin", "ws", "ws", "note", "end"]);
+        assert_eq!(kinds(&got), ["begin", "ws", "ws", "end"]);
         assert_eq!((&got[1].head["from"], got[1].payload.as_slice()), (&json!("client"), &b"hi"[..]));
         assert_eq!(got[2].head["last"], false);
-        assert_eq!(got[3].head["part"], "server");
-        assert_eq!((&got[4].head["up"], &got[4].head["down"]), (&json!(8), &json!(4)));
+        assert_eq!((&got[3].head["up"], &got[3].head["down"]), (&json!(8), &json!(4)));
     }
 
     #[tokio::test]

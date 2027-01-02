@@ -28,6 +28,7 @@ struct Message {
 }
 
 /// One direction of a connection.
+#[derive(Default)]
 pub(super) struct Reader {
     input: BytesMut,
     /// Set when messages can be compressed. The decoder is kept from one message
@@ -57,37 +58,17 @@ impl Reader {
             inflate: deflate.map(|_| Decompress::new(false)),
             fresh_each_message: deflate
                 .is_some_and(|e| e.split(';').any(|p| p.trim() == no_context)),
-            ..Self::raw()
+            ..Self::default()
         }
-        .readable()
     }
 
     /// For a connection that switched to something other than WebSocket.
     pub fn raw() -> Self {
-        Self {
-            input: BytesMut::new(),
-            inflate: None,
-            fresh_each_message: false,
-            packed: BytesMut::new(),
-            message: None,
-            payload: None,
-            ending: false,
-            raw: true,
-        }
-    }
-
-    fn readable(mut self) -> Self {
-        self.raw = false;
-        self
+        Self { raw: true, ..Self::default() }
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
         self.input.extend_from_slice(bytes);
-    }
-
-    /// Whether the connection ended in the middle of a message.
-    pub fn partial(&self) -> bool {
-        !self.raw && (self.message.is_some() || !self.input.is_empty())
     }
 
     /// The next piece that is ready, `None` until more is pushed.
@@ -335,7 +316,6 @@ mod tests {
                     ],
                     "split at {split}"
                 );
-                assert!(!r.partial());
             }
         }
     }
@@ -400,13 +380,5 @@ mod tests {
         let mut r = Reader::websocket("", true);
         assert_eq!(read(&mut r, b"\xffnot frames", 100), [("raw", b"\xffnot frames".to_vec())]);
         assert_eq!(read(&mut Reader::raw(), b"abc", 100), [("raw", b"abc".to_vec())]);
-    }
-
-    #[test]
-    fn a_connection_lost_mid_message_says_so() {
-        let wire = frame(0x81, b"hello there", true);
-        let mut r = Reader::websocket("", true);
-        read(&mut r, &wire[..10], 100);
-        assert!(r.partial());
     }
 }

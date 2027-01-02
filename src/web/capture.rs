@@ -1,17 +1,17 @@
 //! Streams a capture to the page that asked for it.
 
+use http_body_util::{BodyExt, StreamBody};
+use hyper::body::Frame;
 use hyper::{Response, StatusCode};
-use http_body_util::BodyExt;
 use serde_json::json;
-use tokio::sync::mpsc;
 
 use crate::stats::api::{CaptureError, SharedState};
 
-use super::respond::{json_status, ChannelBody};
+use super::respond::json_status;
 use super::AdminResponse;
 
 pub(super) fn capture_stream(state: &SharedState, filter: &[u8]) -> AdminResponse {
-    let mut capture = match state.start_capture(filter) {
+    let capture = match state.start_capture(filter) {
         Ok(capture) => capture,
         Err(e) => {
             let status = match e {
@@ -21,24 +21,15 @@ pub(super) fn capture_stream(state: &SharedState, filter: &[u8]) -> AdminRespons
             return json_status(status, json!({ "error": e.to_string() }));
         }
     };
-    let (tx, rx) = mpsc::channel(4);
-    tokio::spawn(async move {
-        loop {
-            let frame = tokio::select! {
-                _ = tx.closed() => break,
-                frame = capture.next() => frame,
-            };
-            let Some(frame) = frame else { break };
-            if tx.send(frame).await.is_err() {
-                break;
-            }
-        }
+    // The body owns the capture, so a connection that closes ends it.
+    let frames = futures_util::stream::unfold(capture, |mut capture| async move {
+        capture.next().await.map(|frame| (Ok(Frame::data(frame)), capture))
     });
 
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "application/octet-stream")
         .header("cache-control", "no-store")
-        .body(ChannelBody(rx).boxed())
+        .body(StreamBody::new(frames).boxed())
         .unwrap()
 }

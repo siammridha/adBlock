@@ -314,9 +314,9 @@ impl Proxy {
     }
 
     /// Count, log, and record a blocked request.
-    fn record_block(&self, facts: RequestFacts<'_>, host: &str, by: &str) {
+    fn record_block(&self, facts: RequestFacts<'_>, by: &str) {
         let state = &self.inner.state;
-        state.count_block(Metric::Blocked, host);
+        state.count_block(Metric::Blocked, facts.host);
         let label = if facts.method == "CONNECT" { "CONNECT" } else { facts.req_type };
         if state.log_actions() {
             state.log_event(EventKind::Blocked, format!("{label}  {}  [{by}]", facts.url));
@@ -362,7 +362,7 @@ impl Proxy {
                 url: &plan.url,
                 host: &plan.host,
             };
-            self.record_block(facts, &plan.host, blocked_by);
+            self.record_block(facts, blocked_by);
             capture(facts).finish(Outcome::Blocked, blocked_by);
             return Err(Box::new(BlockedDropped));
         }
@@ -483,25 +483,26 @@ impl Proxy {
         // it, including what kind of resource it decided this is.
         let decision = self.inner.adblock.check_request(&plan.url, &req, client_of(&req));
 
+        let facts = request_facts(&plan, &decision.req_type);
+
         // A login sent to the dashboard through this proxy is refused, but the
         // refused request is captured too, and its real token must not be.
-        let body_hidden = req.uri().path() == EDIT_PATH;
         let recording = state.capture(&CaptureFacts {
-            request: request_facts(&plan, &decision.req_type),
+            request: facts,
             page: &decision.page,
             version: req.version(),
             headers: req.headers(),
-            body_hidden,
+            body_hidden: req.uri().path() == EDIT_PATH,
         });
 
         // Collected before anything is decided: Adblock reads the body of its own
         // requests, and a capture shows the body of a blocked one.
         let (mut parts, body) = req.into_parts();
         let client_upgrade = parts.extensions.remove::<hyper::upgrade::OnUpgrade>();
+        let body = body.map_frame(|piece| reported(piece, |bytes| recording.request_body(bytes)));
         let req_bytes = body.collect().await.map_err(Into::into)?.to_bytes();
         parts.headers.remove(hyper::header::TRANSFER_ENCODING);
         parts.headers.remove(hyper::header::CONTENT_LENGTH);
-        recording.request_body(&if body_hidden { Bytes::new() } else { req_bytes.clone() });
 
         // Some requests are Adblock asking itself something — the scripts it put
         // into the page calling home. It answers those; the proxy only sends the
@@ -512,7 +513,7 @@ impl Proxy {
 
         if decision.blocked {
             let by = decision.attribution.display();
-            self.record_block(request_facts(&plan, &decision.req_type), &plan.host, &by);
+            self.record_block(facts, &by);
             // Dropping the connection or answering on it is the proxy's call,
             // and it only drops when the whole host is blocked and Adblock has
             // no stand-in to serve: a path-level block gets an answer so the
@@ -533,7 +534,7 @@ impl Proxy {
         if self.inner.blackhole.is_blackholed(&plan.host, plan.port).await {
             // A blackholed host resolves to nowhere, so the whole host is
             // effectively blocked: drop the connection.
-            self.record_block(request_facts(&plan, &decision.req_type), &plan.host, "DNS blackhole");
+            self.record_block(facts, "DNS blackhole");
             recording.finish(Outcome::Blocked, "DNS blackhole");
             return Err(Box::new(BlockedDropped));
         }
@@ -543,17 +544,20 @@ impl Proxy {
         // proxy hands over the request and forwards what comes back.
         self.inner.adblock.filter_request(&decision, &mut parts);
 
-        // After the headers were copied for the capture and after Adblock,
-        // so neither sees the real token.
-        let shown_headers = capture::headers_sent(&parts, req_bytes.len());
+        // Copied for the capture before the real token goes in, and the token goes in
+        // after Adblock, so neither sees it.
+        let shown = recording.when_wanted(|| {
+            (plan.url_sent(&parts.uri), capture::headers_sent(&parts, req_bytes.len()))
+        });
         let https = plan.scheme == "https";
         match self.inner.credentials.swap(&plan.host, https, &mut parts.headers) {
             Ok(swapped) => {
-                let url = plan.url_sent(&parts.uri);
-                recording.sent(parts.method.as_str(), &url, &shown_headers, swapped);
+                if let Some((url, headers)) = shown {
+                    recording.sent(parts.method.as_str(), &url, &headers, swapped);
+                }
             }
             Err(why) => {
-                self.record_block(request_facts(&plan, &decision.req_type), &plan.host, &why);
+                self.record_block(facts, &why);
                 let refusal = Response::builder()
                     .status(hyper::StatusCode::FORBIDDEN)
                     .header("content-type", "text/plain")
@@ -577,13 +581,13 @@ impl Proxy {
                 state.count(Metric::Errors, &plan.host);
                 let cause = format!("upstream {}: {}", plan.host, error_chain(e.as_ref()));
                 tracing::warn!(url = %plan.url, error = %cause, "upstream send failed");
-                state.record_failed(request_facts(&plan, &decision.req_type), &cause);
+                state.record_failed(facts, &cause);
                 recording.finish(Outcome::Failed, &cause);
                 return Err(e);
             }
         };
         let exchange = state.record_forwarded(
-            request_facts(&plan, &decision.req_type),
+            facts,
             upstream.status().as_u16(),
             ech,
         );
@@ -654,11 +658,11 @@ impl Proxy {
         }
 
         let collected = body
+            .map_frame(|piece| reported(piece, |bytes| recording.server_body(bytes)))
             .collect()
             .await
             .inspect_err(|e| recording.finish(Outcome::Failed, &error_chain(e)))?
             .to_bytes();
-        recording.server_body(&collected);
         // Held until the reply is built. If the client drops this request, the
         // future is dropped with it and the hang-up stops Adblock's work.
         let waiting = Waiting::new();
@@ -674,7 +678,7 @@ impl Proxy {
             tracing::info!(%url, %scriptlets, %blur, "injected into the page");
             exchange.injected(scriptlets, blur);
         }
-        let edited = edit.body.map(Bytes::from).filter(|b| *b != collected);
+        let edited = edit.body.map(Bytes::from);
         recording.client_response(parts.status, &parts.headers, edited.as_ref());
         recording.finish(Outcome::Forwarded, "");
         let out = edited.unwrap_or(collected);
@@ -701,6 +705,14 @@ fn full_body(bytes: Bytes) -> ResBody {
     Full::new(bytes).map_err(|e| match e {}).boxed()
 }
 
+/// Pass a piece of a body on, after telling a capture about it.
+fn reported(piece: Frame<Bytes>, report: impl Fn(&Bytes)) -> Frame<Bytes> {
+    if let Some(bytes) = piece.data_ref() {
+        report(bytes);
+    }
+    piece
+}
+
 /// Send on an answer that did not come from the server.
 fn answer(
     resp: Response<Vec<u8>>,
@@ -714,7 +726,7 @@ fn answer(
     resp.map(full_body)
 }
 
-fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+pub(super) fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
     let mut s = e.to_string();
     let mut cur = e.source();
     while let Some(c) = cur {
@@ -1209,6 +1221,26 @@ mod tests {
         let end = got.head("end");
         assert_eq!((&end["outcome"], &end["up"], &end["down"]), (&"forwarded".into(), &6.into(), &7.into()));
         assert!(!got.text().contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn a_capture_keeps_what_came_of_an_upload_that_was_cut_off() {
+        let upstream = CannedUpstream::new(StatusCode::OK, vec![], b"");
+        let (proxy, state) =
+            test_proxy(&[], upstream, FixedResolver::to(&["93.184.216.34:80"]));
+        let capture = capture_one(&state);
+        let pieces = [
+            Ok(Frame::data(Bytes::from_static(b"first half"))),
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ];
+        let req = Request::post("http://example.com/upload")
+            .body(StreamBody::new(futures_util::stream::iter(pieces)))
+            .unwrap();
+        assert!(proxy.handle_forward(req, false).await.is_err());
+
+        let got = captured(capture).await;
+        assert!(got.text().contains("first half"));
+        assert_eq!(got.head("end")["outcome"], "aborted");
     }
 
     #[tokio::test]

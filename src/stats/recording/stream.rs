@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::FutureExt;
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{interval, Interval, MissedTickBehavior};
 
@@ -66,10 +66,6 @@ fn side(from_client: bool) -> &'static str {
     } else {
         "server"
     }
-}
-
-fn note(id: u64, part: Value, note: &str) -> Bytes {
-    frame(&json!({ "t": "note", "id": id, "part": part, "note": note }).to_string(), &[])
 }
 
 impl CaptureStream {
@@ -163,7 +159,15 @@ impl CaptureStream {
                 }
                 self.work = Some(Work::Socket { id, from_client, at });
             }
-            Msg::End { id, head } => self.work = Some(Work::End { id, head }),
+            Msg::End { id, head } => {
+                self.sockets.remove(&id);
+                for part in Part::ALL {
+                    if let Some(body) = self.bodies.get_mut(&(id, part)) {
+                        body.finish();
+                    }
+                }
+                self.work = Some(Work::End { id, head });
+            }
             Msg::Done => {
                 self.ready.push_back(frame(&json!({ "t": "done" }).to_string(), &[]));
                 self.over = true;
@@ -197,30 +201,16 @@ impl CaptureStream {
                 });
                 Some(frame(&head.to_string(), &piece.bytes))
             }
-            Work::End { id, .. } => {
-                for part in Part::ALL {
-                    let Some(body) = self.bodies.get_mut(&(id, part)) else { continue };
-                    body.finish();
-                    if let Some(frame) = self.body_piece(id, part, None) {
-                        return Some(frame);
-                    }
-                    let trouble = self.bodies.remove(&(id, part)).and_then(|b| b.trouble());
-                    if let Some(trouble) = trouble {
-                        let what = match trouble {
-                            Trouble::Packed => "raw",
-                            Trouble::Cut => "cut",
-                        };
-                        return Some(note(id, json!(part), what));
-                    }
-                }
-                let readers = self.sockets.remove(&id)?;
-                for (reader, from_client) in readers.iter().zip([true, false]) {
-                    if reader.partial() {
-                        self.ready.push_back(note(id, json!(side(from_client)), "cut"));
-                    }
-                }
-                None
-            }
+            Work::End { id, .. } => Part::ALL.into_iter().find_map(|part| {
+                self.body_piece(id, part, None).or_else(|| {
+                    let note = match self.bodies.remove(&(id, part))?.trouble()? {
+                        Trouble::Packed => "raw",
+                        Trouble::Cut => "cut",
+                    };
+                    let head = json!({ "t": "note", "id": id, "part": part, "note": note });
+                    Some(frame(&head.to_string(), &[]))
+                })
+            }),
         }
     }
 

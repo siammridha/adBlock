@@ -307,11 +307,12 @@ impl Admin {
 }
 
 /// End the connection when sent data goes unconfirmed for this long, so a capture
-/// does not go on for a page that is gone. macOS has no such setting.
+/// does not go on for a page that is gone. A page too busy to read looks the same,
+/// so it gets a minute. macOS has no such setting.
 fn drop_when_silent(stream: &tokio::net::TcpStream) {
     #[cfg(target_os = "linux")]
     if let Err(e) = socket2::SockRef::from(stream)
-        .set_tcp_user_timeout(Some(std::time::Duration::from_secs(10)))
+        .set_tcp_user_timeout(Some(std::time::Duration::from_secs(60)))
     {
         tracing::debug!(error = %e, "admin conn keeps the default timeout");
     }
@@ -477,12 +478,8 @@ mod tests {
         assert!(first.body_mut().frame().await.is_some(), "the first one keeps going");
 
         drop(first);
-        let again = async {
-            while admin.route(start_capture("{}")).await.status() != StatusCode::OK {
-                tokio::task::yield_now().await;
-            }
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(5), again).await.unwrap();
+        let again = admin.route(start_capture("{}")).await;
+        assert_eq!(again.status(), StatusCode::OK, "the place is free at once");
     }
 
     async fn body_json(resp: AdminResponse) -> Value {

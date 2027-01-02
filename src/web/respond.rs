@@ -1,16 +1,10 @@
 //! Helpers for building admin API responses and parsing request bodies
 //! and query strings.
 
-use std::convert::Infallible;
-use std::pin::Pin;
-use std::task::{Context, Poll};
-
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Frame;
 use hyper::{Response, StatusCode};
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
 
 use super::AdminResponse;
 
@@ -51,21 +45,6 @@ pub(super) fn text_status(status: StatusCode, msg: &str) -> AdminResponse {
         .header("content-type", "text/plain")
         .body(Full::new(Bytes::from(msg.to_string())).boxed())
         .unwrap()
-}
-
-/// A response body whose pieces arrive over a channel.
-pub(super) struct ChannelBody(pub mpsc::Receiver<Bytes>);
-
-impl hyper::body::Body for ChannelBody {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<std::result::Result<Frame<Bytes>, Infallible>>> {
-        self.0.poll_recv(cx).map(|opt| opt.map(|b| Ok(Frame::data(b))))
-    }
 }
 
 pub(super) fn parse_query<'a>(query: &'a str, key: &str) -> Option<&'a str> {

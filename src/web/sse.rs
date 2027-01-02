@@ -1,17 +1,20 @@
 //! Server-sent events stream pushing live updates to the dashboard.
 
+use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
+use hyper::body::Frame;
 use hyper::{Response, StatusCode};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::stats::api::{SharedState, UiMsg};
 
-use super::respond::ChannelBody;
 use super::stats::stats_json;
 use super::AdminResponse;
 
@@ -43,6 +46,21 @@ pub(super) fn sse_stream(state: Arc<SharedState>, web_server_listen: String) -> 
         .header("cache-control", "no-store")
         .body(ChannelBody(rx).boxed())
         .unwrap()
+}
+
+/// A response body whose pieces arrive over a channel.
+struct ChannelBody(mpsc::Receiver<Bytes>);
+
+impl hyper::body::Body for ChannelBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Bytes>, Infallible>>> {
+        self.0.poll_recv(cx).map(|opt| opt.map(|b| Ok(Frame::data(b))))
+    }
 }
 
 fn ui_frame(msg: &UiMsg) -> Bytes {
