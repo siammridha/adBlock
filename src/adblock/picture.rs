@@ -2,11 +2,37 @@
 //! A file of a few kilobytes can hold a picture of gigabytes.
 
 use std::io::Cursor;
+use std::sync::{Condvar, Mutex};
 
+use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 
 const MAX_PIXELS: u64 = 8192 * 8192;
+const MAX_AT_ONCE: usize = 2;
 
+static OPEN: Mutex<usize> = Mutex::new(0);
+static CLOSED_ONE: Condvar = Condvar::new();
+
+/// The right to have a picture open, until this is dropped.
+pub(super) struct Turn;
+
+/// Take this before opening a picture, and keep it for as long as the picture is
+/// kept. Waits while two others are open.
+pub(super) fn wait_turn() -> Turn {
+    let open = OPEN.lock().expect("open pictures lock");
+    *CLOSED_ONE.wait_while(open, |open| *open >= MAX_AT_ONCE).expect("open pictures lock") += 1;
+    Turn
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *OPEN.lock().expect("open pictures lock") -= 1;
+        CLOSED_ONE.notify_one();
+    }
+}
+
+/// The picture the way up a browser shows it. A camera often saves it turned, with
+/// a note that says so.
 pub(super) fn open(bytes: &[u8]) -> Result<DynamicImage, String> {
     let reader =
         ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string())?;
@@ -14,10 +40,13 @@ pub(super) fn open(bytes: &[u8]) -> Result<DynamicImage, String> {
     if reader.format() == Some(ImageFormat::Avif) {
         check(avif_pixels(bytes)?)?;
     }
-    let decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
     let (w, h) = decoder.dimensions();
     check(u64::from(w) * u64::from(h))?;
-    DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    img.apply_orientation(orientation);
+    Ok(img)
 }
 
 fn check(pixels: u64) -> Result<(), String> {
@@ -181,6 +210,34 @@ mod tests {
             let data = sequence(&bits(&[start, &size[..]].concat()));
             assert_eq!(av1_pixels(&data), Some(1024 * 512));
         }
+    }
+
+    #[test]
+    fn a_turned_picture_is_put_upright() {
+        let mut jpeg = Cursor::new(Vec::new());
+        image::GrayImage::new(20, 10).write_to(&mut jpeg, ImageFormat::Jpeg).unwrap();
+        // An EXIF block with one entry: orientation 6, a quarter turn to the right.
+        let mut turned = b"\xff\xd8\xff\xe1\x00\x22Exif\0\0MM\0\x2a\0\0\0\x08\0\x01".to_vec();
+        turned.extend_from_slice(b"\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0");
+        turned.extend_from_slice(&jpeg.get_ref()[2..]);
+        let size = |bytes| open(bytes).map(|img| (img.width(), img.height()));
+        assert_eq!(size(jpeg.get_ref()), Ok((20, 10)));
+        assert_eq!(size(&turned), Ok((10, 20)));
+    }
+
+    #[test]
+    fn a_third_picture_waits_for_one_of_two_to_close() {
+        let (first, _second) = (wait_turn(), wait_turn());
+        let (tell, told) = std::sync::mpsc::channel();
+        let third = std::thread::spawn(move || {
+            let _turn = wait_turn();
+            tell.send(()).unwrap();
+        });
+        let wait = std::time::Duration::from_millis(100);
+        assert!(told.recv_timeout(wait).is_err(), "both places are taken");
+        drop(first);
+        told.recv_timeout(wait * 50).expect("its turn came");
+        third.join().unwrap();
     }
 
     #[test]

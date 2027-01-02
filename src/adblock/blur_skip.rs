@@ -21,7 +21,14 @@ pub(super) struct BlurSkipList {
 impl BlurSkipList {
     pub fn load(path: PathBuf) -> Self {
         let mut entries: Vec<BlurSkip> = Vec::new();
-        for line in std::fs::read_to_string(&path).unwrap_or_default().lines() {
+        // A damaged line is dropped on its own; the next save keeps all the others.
+        let saved = std::fs::read(&path).unwrap_or_else(|e| {
+            if e.kind() != std::io::ErrorKind::NotFound && !path.as_os_str().is_empty() {
+                tracing::warn!(path = %path.display(), error = %e, "reading the blur skip list");
+            }
+            Vec::new()
+        });
+        for line in String::from_utf8_lossy(&saved).lines() {
             let (url, enabled) = match line.trim().strip_prefix('!') {
                 Some(rest) => (rest, false),
                 None => (line, true),
@@ -87,10 +94,7 @@ impl BlurSkipList {
             text.push_str(&e.url);
             text.push('\n');
         }
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-        }
-        std::fs::write(&self.path, text).map_err(|e| format!("writing {}: {e}", self.path.display()))
+        super::disk::write_whole(&self.path, text.as_bytes())
     }
 }
 
@@ -141,6 +145,15 @@ fn glob(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_damaged_line_does_not_lose_the_others() {
+        let path = std::env::temp_dir().join(format!("blur-skip-damaged-{}.conf", std::process::id()));
+        std::fs::write(&path, b"a.example\n\xff\xfe\n!b.example\n").unwrap();
+        let urls: Vec<String> = BlurSkipList::load(path.clone()).list().into_iter().map(|e| e.url).collect();
+        assert_eq!(urls, ["a.example", "b.example"]);
+        std::fs::remove_file(path).unwrap();
+    }
 
     fn temp_path(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("blur-skip-{tag}-{}", std::process::id()));

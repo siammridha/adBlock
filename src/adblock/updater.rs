@@ -1,5 +1,6 @@
 //! Rebuilds the scriptlet resource file from the uBlock Origin source tarball.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,53 +25,62 @@ pub struct UboShellSource {
 impl ScriptletSource for UboShellSource {
     fn fetch(&self) -> BoxFuture<'_, std::result::Result<Vec<u8>, String>> {
         Box::pin(async move {
-            let tmp = std::env::temp_dir().join("proxy-ubo-update");
-            let _ = tokio::fs::remove_dir_all(&tmp).await;
-            tokio::fs::create_dir_all(&tmp)
+            let tmp = temp_folder();
+            // Not `create_dir_all`: that would also take a folder somebody else put there.
+            tokio::fs::create_dir(&tmp)
                 .await
                 .map_err(|e| format!("creating {}: {e}", tmp.display()))?;
-
-            let tarball = self
-                .client
-                .get_bytes(UBO_TARBALL_URL, 128 * 1024 * 1024)
-                .await
-                .map_err(|e| format!("download uBO: {e}"))?;
-            let tar_path = tmp.join("ubo.tar.gz");
-            tokio::fs::write(&tar_path, &tarball)
-                .await
-                .map_err(|e| format!("writing {}: {e}", tar_path.display()))?;
-            run_step(
-                "extract uBO",
-                "tar",
-                &[
-                    "xzf",
-                    &tar_path.to_string_lossy(),
-                    "-C",
-                    &tmp.to_string_lossy(),
-                ],
-            )
-            .await?;
-
-            let checkout = tmp.join("uBlock-master");
-            let tmp_out = tmp.join("scriptlets.json");
-            run_step(
-                "convert scriptlets",
-                &js_runtime(),
-                &[
-                    "tools/convert-ubo-scriptlets.mjs",
-                    &checkout.to_string_lossy(),
-                    &tmp_out.to_string_lossy(),
-                ],
-            )
-            .await?;
-
-            let bytes = tokio::fs::read(&tmp_out)
-                .await
-                .map_err(|e| format!("reading converter output: {e}"))?;
-            let _ = tokio::fs::remove_dir_all(&tmp).await;
-            Ok(bytes)
+            let made = self.make_in(&tmp).await;
+            if let Err(e) = tokio::fs::remove_dir_all(&tmp).await {
+                tracing::warn!(path = %tmp.display(), error = %e, "removing the uBO download");
+            }
+            made
         })
     }
+}
+
+impl UboShellSource {
+    async fn make_in(&self, tmp: &Path) -> std::result::Result<Vec<u8>, String> {
+        let tarball = self
+            .client
+            .get_bytes(UBO_TARBALL_URL, 128 * 1024 * 1024)
+            .await
+            .map_err(|e| format!("download uBO: {e}"))?;
+        let tar_path = tmp.join("ubo.tar.gz");
+        tokio::fs::write(&tar_path, &tarball)
+            .await
+            .map_err(|e| format!("writing {}: {e}", tar_path.display()))?;
+        run_step(
+            "extract uBO",
+            "tar",
+            &["xzf", &tar_path.to_string_lossy(), "-C", &tmp.to_string_lossy()],
+        )
+        .await?;
+
+        let checkout = tmp.join("uBlock-master");
+        let tmp_out = tmp.join("scriptlets.json");
+        run_step(
+            "convert scriptlets",
+            &js_runtime(),
+            &[
+                "tools/convert-ubo-scriptlets.mjs",
+                &checkout.to_string_lossy(),
+                &tmp_out.to_string_lossy(),
+            ],
+        )
+        .await?;
+
+        tokio::fs::read(&tmp_out).await.map_err(|e| format!("reading converter output: {e}"))
+    }
+}
+
+/// A new name every time, so two updates never share a folder and nobody can put
+/// files in it beforehand.
+fn temp_folder() -> PathBuf {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    std::env::temp_dir().join(format!("proxy-ubo-update-{}-{}", std::process::id(), now.as_nanos()))
 }
 
 fn js_runtime() -> String {
@@ -128,8 +138,7 @@ impl ScriptletUpdater {
     }
 
     pub async fn refresh(&self, curation: &Arc<ListCuration>) -> std::result::Result<usize, String> {
-        let out_path = curation.scriptlets().path().to_path_buf();
-        if out_path.as_os_str().is_empty() {
+        if curation.scriptlets().path().as_os_str().is_empty() {
             return Err("adblock.scriptlet_resources is not configured".into());
         }
         let bytes = self.source.fetch().await?;
@@ -139,12 +148,8 @@ impl ScriptletUpdater {
                 bytes.len()
             ));
         }
-        tokio::fs::write(&out_path, &bytes)
-            .await
-            .map_err(|e| format!("writing {}: {e}", out_path.display()))?;
-
         let c = curation.clone();
-        tokio::task::spawn_blocking(move || c.reload_scriptlet_resources())
+        tokio::task::spawn_blocking(move || c.install_scriptlet_resources(&bytes))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())
@@ -232,6 +237,42 @@ mod tests {
         let on_disk = std::fs::read_to_string(curation.scriptlets().path()).unwrap();
         assert!(on_disk.contains("initial.js"));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn refresh_keeps_the_old_file_when_the_new_one_cannot_be_read() {
+        let dir = temp_dir();
+        let curation = curation_with_resource_file(&dir);
+        let updater =
+            ScriptletUpdater::with_source(Box::new(CannedSource(Ok(vec![b'x'; 20_000]))));
+
+        assert!(updater.refresh(&curation).await.unwrap_err().contains("parsing"));
+        let on_disk = std::fs::read_to_string(curation.scriptlets().path()).unwrap();
+        assert!(on_disk.contains("initial.js"));
+        assert_eq!(curation.scriptlets().library()[0].name, "initial.js");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_damaged_resource_file_does_not_stop_the_start() {
+        let dir = temp_dir();
+        let cfg = AdblockConfig {
+            data_dir: dir.clone(),
+            scriptlet_resources: dir.join("resources.json"),
+            ..Default::default()
+        };
+        std::fs::write(&cfg.scriptlet_resources, b"[{\"name\": \xff").unwrap();
+        let (blocker, _) =
+            super::super::with_store(&cfg, Arc::new(MemoryListStore::new())).unwrap();
+        assert!(!blocker.scriptlets_enabled());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn every_update_has_its_own_folder() {
+        let first = temp_folder();
+        std::thread::sleep(Duration::from_millis(1));
+        assert_ne!(first, temp_folder());
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use crate::adblock::error::{Error, Result};
 
 use super::scriptlets::ScriptletLibrary;
 use super::store::{ListId, ListStore, StoredList};
-use super::{count_rules, EngineCore, ListEntry, CUSTOM_LIST, CUSTOM_SOURCE};
+use super::{count_rules, unusable_rule, EngineCore, ListEdit, ListEntry, CUSTOM_LIST, CUSTOM_SOURCE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RulesUpdate {
@@ -51,32 +51,52 @@ impl ListCuration {
     }
 
     pub fn add_list(&self, name: &str, source: &str, text: String) -> Result<ListEntry> {
+        self.put_list(self.core.edit(), name, source, text, &[])
+    }
+
+    /// Put a list in, in place of the one of that name and of the ones named in
+    /// `replaces`. Compiled and saved before anything old is given up, so a list
+    /// that cannot be either changes nothing.
+    fn put_list(
+        &self,
+        mut edit: ListEdit<'_>,
+        name: &str,
+        source: &str,
+        text: String,
+        replaces: &[String],
+    ) -> Result<ListEntry> {
         let name = sanitize_name(name);
         if name.is_empty() {
             return Err(Error::Config("blocklist name is empty".into()));
         }
-        let rules = count_rules(&text);
+        for (i, line) in text.lines().enumerate() {
+            if let Some(why) = unusable_rule(line) {
+                return Err(Error::Config(format!("line {} is {why}", i + 1)));
+            }
+        }
+        let id = ListId::of(&name);
+        let same = |l: &ListEntry| ListId::of(&l.name) == id;
         // Re-adding a list (a refresh, an auto-update) must not silently switch
         // a disabled list back on.
-        let enabled = self
-            .core
-            .read(|lists| lists.iter().find(|l| l.name == name).is_none_or(|l| l.enabled));
-
-        self.store
-            .persist(&ListId::of(&name), &format!("{}{text}", header(source, enabled)))?;
-
+        let old = edit.lists.iter().find(|l| same(l) || replaces.contains(&l.name));
+        let enabled = old.is_none_or(|l| l.enabled);
         let entry = ListEntry {
-            name: name.clone(),
+            name,
             source: source.to_string(),
-            rules,
+            rules: count_rules(&text),
             enabled,
-            text,
+            text: text.into(),
         };
-        self.core.mutate(|lists| {
-            lists.retain(|l| l.name != name);
-            lists.push(entry.clone());
-        });
-        tracing::info!(%name, %source, rules, "blocklist added, engine rebuilt");
+        edit.lists.retain(|l| !same(l) && !replaces.contains(&l.name));
+        edit.lists.push(entry.clone());
+        let compiled = edit.compile();
+
+        self.store.persist(&id, &stored_text(source, enabled, &entry.text))?;
+        for old in replaces.iter().map(|name| ListId::of(name)).filter(|old| *old != id) {
+            self.store.remove(&old);
+        }
+        edit.finish(compiled);
+        tracing::info!(name = %entry.name, %source, rules = entry.rules, "blocklist added, engine rebuilt");
         Ok(entry)
     }
 
@@ -93,52 +113,42 @@ impl ListCuration {
     }
 
     pub fn append_rules(&self, name: &str, source: &str, rules: &str) -> Result<ListEntry> {
-        let key = sanitize_name(name);
-        let existing = self
-            .core
-            .read(|lists| lists.iter().find(|l| l.name == key).map(|l| l.text.clone()));
-        let text = match existing {
-            Some(t) => format!("{t}\n{rules}"),
+        let edit = self.core.edit();
+        let id = ListId::of(&sanitize_name(name));
+        let text = match edit.lists.iter().find(|l| ListId::of(&l.name) == id) {
+            Some(l) => format!("{}\n{rules}", l.text),
             None => rules.to_string(),
         };
-        self.add_list(name, source, text)
+        self.put_list(edit, name, source, text, &[])
     }
 
     /// Switch one list off (its rules leave the engine) or back on. `false`
     /// when there is no such list.
     pub fn set_list_enabled(&self, name: &str, enabled: bool) -> Result<bool> {
-        let Some((source, text)) = self.core.read(|lists| {
-            lists
-                .iter()
-                .find(|l| l.name == name)
-                .map(|l| (l.source.clone(), l.text.clone()))
-        }) else {
+        let mut edit = self.core.edit();
+        let Some(list) = edit.lists.iter_mut().find(|l| l.name == name) else {
             return Ok(false);
         };
-        self.store
-            .persist(&ListId::of(&sanitize_name(name)), &format!("{}{text}", header(&source, enabled)))?;
-        self.core.mutate(|lists| {
-            if let Some(l) = lists.iter_mut().find(|l| l.name == name) {
-                l.enabled = enabled;
-            }
-        });
+        list.enabled = enabled;
+        let stored = stored_text(&list.source, enabled, &list.text);
+        let compiled = edit.compile();
+        self.store.persist(&ListId::of(name), &stored)?;
+        edit.finish(compiled);
         tracing::info!(%name, enabled, "blocklist switched, engine rebuilt");
         Ok(true)
     }
 
     pub fn remove_list(&self, name: &str) -> Result<bool> {
-        let present = self.core.read(|lists| lists.iter().any(|l| l.name == name));
-        let removed = present
-            && self.core.mutate(|lists| {
-                let before = lists.len();
-                lists.retain(|l| l.name != name);
-                lists.len() != before
-            });
-        let id = ListId::of(&sanitize_name(name));
-        if !id.is_empty() {
-            self.store.remove(&id);
+        let mut edit = self.core.edit();
+        let before = edit.lists.len();
+        edit.lists.retain(|l| l.name != name);
+        if edit.lists.len() == before {
+            return Ok(false);
         }
-        Ok(removed)
+        let compiled = edit.compile();
+        self.store.remove(&ListId::of(name));
+        edit.finish(compiled);
+        Ok(true)
     }
 
     pub fn install_downloaded(
@@ -161,28 +171,33 @@ impl ListCuration {
         if is_custom(&name) {
             name.push_str("-list");
         }
-        let sanitized = sanitize_name(&name);
-        let stale: Vec<String> = self.core.read(|lists| {
-            lists
-                .iter()
-                .filter(|l| (l.source == url || l.source == given_url) && l.name != sanitized)
-                .map(|l| l.name.clone())
-                .collect()
-        });
-        for old_name in stale {
-            let _ = self.remove_list(&old_name);
+        let edit = self.core.edit();
+        let (same_source, others): (Vec<&ListEntry>, Vec<&ListEntry>) =
+            edit.lists.iter().partition(|l| l.source == url || l.source == given_url);
+        // The name comes from the downloaded text, so a list could otherwise take
+        // the place of any other.
+        let id = ListId::of(&sanitize_name(&name));
+        if let Some(other) = others.iter().find(|l| ListId::of(&l.name) == id) {
+            return Err(Error::Config(format!(
+                "there is already a list called {} from {} — remove it first",
+                other.name, other.source
+            )));
         }
-        self.add_list(&name, url, text)
+        let stale: Vec<String> = same_source.iter().map(|l| l.name.clone()).collect();
+        self.put_list(edit, &name, url, text, &stale)
     }
 
     pub fn scriptlets(&self) -> &ScriptletLibrary {
         &self.core.scriptlets
     }
 
-    pub fn reload_scriptlet_resources(&self) -> Result<usize> {
-        let count = self.core.scriptlets.reload_from_disk()?;
-        self.core.mutate(|_| ());
-        tracing::info!(count, "scriptlet resources reloaded, engine rebuilt");
+    /// Replace the scriptlet resource file with a freshly made one.
+    pub fn install_scriptlet_resources(&self, file: &[u8]) -> Result<usize> {
+        let edit = self.core.edit();
+        let count = self.core.scriptlets.install(file)?;
+        let compiled = edit.compile();
+        edit.finish(compiled);
+        tracing::info!(count, "scriptlet resources replaced, engine rebuilt");
         Ok(count)
     }
 }
@@ -199,18 +214,22 @@ fn is_custom(name: &str) -> bool {
 
 pub(super) struct Reconciled {
     pub(super) custom_lines: Vec<String>,
+    pub(super) custom_enabled: bool,
     pub(super) remove: Vec<ListId>,
 }
 
 pub(super) fn reconcile(lists: &mut Vec<ListEntry>, stored: Vec<StoredList>) -> Reconciled {
     let mut custom_lines = Vec::new();
+    let mut custom_enabled = true;
     let mut remove = Vec::new();
     let mut loaded_ids: std::collections::HashMap<String, ListId> =
         std::collections::HashMap::new();
 
     for s in stored {
         if is_custom(s.id.as_str()) {
-            for line in strip_source_header(&s.text).lines() {
+            let (_, enabled, text) = split_header(&s.text);
+            custom_enabled &= enabled;
+            for line in text.lines() {
                 let t = line.trim();
                 if !t.is_empty() {
                     custom_lines.push(t.to_string());
@@ -221,7 +240,7 @@ pub(super) fn reconcile(lists: &mut Vec<ListEntry>, stored: Vec<StoredList>) -> 
             }
             continue;
         }
-        let entry = entry_from_text(s.id.as_str(), &s.origin, s.text.clone());
+        let entry = entry_from_text(s.id.as_str(), &s.origin, &s.text);
         if let Some(prev) = lists.iter().position(|l| l.name == entry.name) {
             if s.id == ListId::of(&entry.name) {
                 if let Some(old_id) = loaded_ids.get(&entry.name) {
@@ -240,6 +259,7 @@ pub(super) fn reconcile(lists: &mut Vec<ListEntry>, stored: Vec<StoredList>) -> 
 
     Reconciled {
         custom_lines,
+        custom_enabled,
         remove,
     }
 }
@@ -248,42 +268,41 @@ pub(super) fn reconcile(lists: &mut Vec<ListEntry>, stored: Vec<StoredList>) -> 
 /// stored but kept out of the engine.
 const DISABLED_MARK: &str = "! disabled\n";
 
-/// The header written above a stored list: where it came from, and whether it
-/// is switched off.
-fn header(source: &str, enabled: bool) -> String {
+/// A list as it is stored: a header saying where it came from and whether it is
+/// switched off, then its text.
+pub(super) fn stored_text(source: &str, enabled: bool, text: &str) -> String {
     let off = if enabled { "" } else { DISABLED_MARK };
-    format!("! source: {source}\n{off}")
+    format!("! source: {source}\n{off}{text}")
 }
 
-fn strip_source_header(text: &str) -> &str {
-    match text.strip_prefix("! source: ") {
-        Some(rest) => rest.split_once('\n').map(|(_, body)| body).unwrap_or(""),
-        None => text,
+/// The source, whether the list is on, and the text, as `stored_text` put them
+/// together.
+fn split_header(stored: &str) -> (Option<&str>, bool, &str) {
+    let (source, text) = match stored.strip_prefix("! source: ") {
+        Some(rest) => {
+            let (source, text) = rest.split_once('\n').unwrap_or((rest, ""));
+            (Some(source), text)
+        }
+        None => (None, stored),
+    };
+    match text.strip_prefix(DISABLED_MARK) {
+        Some(text) => (source, false, text),
+        None => (source, true, text),
     }
 }
 
-fn entry_from_text(fallback_name: &str, fallback_source: &str, text: String) -> ListEntry {
-    let (source, text) = match text.strip_prefix("! source: ") {
-        Some(rest) => {
-            let (src, body) = rest.split_once('\n').unwrap_or((rest, ""));
-            (src.to_string(), body.to_string())
-        }
-        None => (fallback_source.to_string(), text),
-    };
-    let (enabled, text) = match text.strip_prefix(DISABLED_MARK) {
-        Some(body) => (false, body.to_string()),
-        None => (true, text),
-    };
-    let name = list_title(&text)
+fn entry_from_text(fallback_name: &str, fallback_source: &str, stored: &str) -> ListEntry {
+    let (source, enabled, text) = split_header(stored);
+    let name = list_title(text)
         .map(|t| sanitize_name(&t))
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| fallback_name.to_string());
     ListEntry {
         name,
-        rules: count_rules(&text),
-        source,
+        rules: count_rules(text),
+        source: source.unwrap_or(fallback_source).to_string(),
         enabled,
-        text,
+        text: text.into(),
     }
 }
 
