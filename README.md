@@ -116,7 +116,7 @@ cargo build --release
 > resets that module to its defaults. `web_server_listen` is the one wiring-level knob
 > the root owns, not a module: it defaults to `127.0.0.1:8081` and is overridden
 > with the `WEB_SERVER_LISTEN` environment variable (set it empty to turn the
-> dashboard off).
+> dashboard off). `WEB_SERVER_HOSTS` lists extra names the dashboard answers to.
 
 One native dependency: **libdav1d 1.3.0+** (AVIF picture decoding, via the
 `image` crate's avif-native feature). The devcontainer and the release
@@ -264,7 +264,8 @@ To change the baked settings, mount your own files over
 `/app/data/settings/proxy-server.json` (or `dns-server.json`), or mount a whole
 data dir at `/app/data` that already contains them — a bind-mounted empty dir
 hides the baked files, and the modules would then write loopback defaults. Move
-the dashboard with `-e WEB_SERVER_LISTEN=…`. Behind a reverse proxy (Traefik +
+the dashboard with `-e WEB_SERVER_LISTEN=…`. To open it by a real domain name, add
+`-e WEB_SERVER_HOSTS=dash.example.com`. Behind a reverse proxy (Traefik +
 step-ca), don't publish ports — attach to its network and route a
 TCP-passthrough entrypoint to `adblock:8080`.
 
@@ -355,6 +356,14 @@ JSON API (all on `web_server_listen`):
 
 Bind it to `127.0.0.1` only (the default) — it exposes controls. Set
 `WEB_SERVER_LISTEN=""` to disable it entirely.
+
+The dashboard answers only to an IP address, a name without a dot (`localhost`,
+`nas`), and names ending in `.localhost`, `.local`, `.lan`, `.home`, `.internal`,
+`.home.arpa` or `.test`. Any other name gets a `403`. This stops a website from
+pointing its own name at this machine and using the dashboard through your browser.
+To open it by a real domain name, list the name in `WEB_SERVER_HOSTS`, for example
+`WEB_SERVER_HOSTS=dash.example.com,adblock.example.com`. The tester pages under
+`/test` work on any name.
 
 Every `POST` needs the header `content-type: application/json`, also when it has no
 body. Without it the answer is `415`. This stops other websites open in your browser

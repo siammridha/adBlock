@@ -154,6 +154,7 @@ async fn main() -> Result<()> {
             certs.clone(),
             Arc::new(Tester::load(&data_dir)),
             web_server_listen.clone(),
+            web::parse_hosts(&std::env::var("WEB_SERVER_HOSTS").unwrap_or_default()),
         );
         tokio::spawn(async move {
             if let Err(e) = admin.serve(addr).await {
