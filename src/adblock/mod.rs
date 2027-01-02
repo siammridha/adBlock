@@ -128,6 +128,30 @@ impl RuleOrigins {
         let at = self.by_rule.get(&Self::key(rule.trim()))?;
         self.names.get(usize::from(*at)).cloned()
     }
+
+    /// The `||name^` rule for the host or a domain above it, unless a
+    /// `$badfilter` rule cancels it.
+    fn plain_host_rule(&self, host: &str) -> Option<BlockAttribution> {
+        host_and_parents(host).find_map(|name| {
+            let rule = format!("||{name}^");
+            let list = self.list_of(&rule)?;
+            self.list_of(&format!("{rule}$badfilter"))
+                .is_none()
+                .then_some(BlockAttribution { rule: Some(rule), list: Some(list) })
+        })
+    }
+}
+
+fn host_and_parents(host: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(host), |name| name.split_once('.').map(|(_, parent)| parent))
+}
+
+/// Whether the rule is written for this host or a domain above it, as
+/// `||tracker.example^` is for `x.tracker.example`.
+fn names_host(rule: &str, host: &str) -> bool {
+    let Some(pattern) = rule.strip_prefix("||") else { return false };
+    let end = pattern.find(['^', '/', '|', '$']).unwrap_or(pattern.len());
+    host_and_parents(host).any(|name| name.eq_ignore_ascii_case(&pattern[..end]))
 }
 
 /// Rules ready to be put in use, and the key to cache their engine under when it
@@ -1114,12 +1138,24 @@ impl AdBlocker {
     /// What the rules say about `domain` once it turned out to be another name for
     /// `target`. A rule that allows `domain` wins, so there is a way to let one
     /// site through without allowing the tracker everywhere.
+    ///
+    /// Only a rule that names the target's domain counts. A general one such as
+    /// `://ads.` lists the sites it must leave alone by their own names, and
+    /// `ads.site.example.cdn.example` is not on that list.
     pub fn check_dns_alias(&self, domain: &str, target: &str) -> BlockDecision {
         let decision = self.check_dns(target);
-        if decision.blocked && self.allows_host(domain) {
+        if !decision.blocked || self.allows_host(domain) {
             return BlockDecision::pass();
         }
-        decision
+        if decision.attribution.rule.as_deref().is_some_and(|rule| names_host(rule, target)) {
+            return decision;
+        }
+        // The engine reports one matching rule, so a general one can hide the
+        // named one.
+        match self.core.rules().origins.plain_host_rule(target) {
+            Some(attribution) => BlockDecision { attribution, ..decision },
+            None => BlockDecision::pass(),
+        }
     }
 
     /// Whether an exception rule covers the host. The engine looks for one only
@@ -1948,6 +1984,35 @@ mod tests {
         assert_eq!(d.attribution.rule.as_deref(), Some("||tracker.example^"));
         assert!(!b.check_dns_alias("good.site.example", "x.tracker.example").blocked);
         assert!(!b.check_dns_alias("stats.site.example", "cdn.example").blocked);
+    }
+
+    #[test]
+    fn a_general_rule_does_not_block_a_name_through_where_it_leads() {
+        let (b, _) = blocker_with(&["://ads.$domain=~ads.site.example", "||ads.tracker.example^"]);
+        assert!(!b.check_dns("ads.site.example").blocked);
+        assert!(b.check_dns("ads.site.example.cdn.example").blocked);
+        assert!(!b.check_dns_alias("ads.site.example", "ads.site.example.cdn.example").blocked);
+
+        let d = b.check_dns_alias("stats.site.example", "ads.tracker.example");
+        assert!(d.blocked, "the general rule must not hide the named one");
+        assert_eq!(d.attribution.rule.as_deref(), Some("||ads.tracker.example^"));
+        assert_eq!(d.attribution.list.as_deref(), Some("custom"));
+    }
+
+    #[test]
+    fn a_cancelled_rule_does_not_block_a_name_through_where_it_leads() {
+        let (b, _) = blocker_with(&["://ads.", "||tracker.example^", "||tracker.example^$badfilter"]);
+        assert!(!b.check_dns_alias("stats.site.example", "ads.tracker.example").blocked);
+    }
+
+    #[test]
+    fn a_rule_names_a_host_or_a_domain_above_it() {
+        for rule in ["||tracker.example^", "||x.tracker.example", "||Tracker.example^$all"] {
+            assert!(names_host(rule, "x.tracker.example"), "{rule}");
+        }
+        for rule in ["://x.", "||x.", "||cker.example^", "||y.tracker.example^", "tracker.example"] {
+            assert!(!names_host(rule, "x.tracker.example"), "{rule}");
+        }
     }
 
     #[test]

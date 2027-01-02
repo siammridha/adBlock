@@ -457,7 +457,8 @@ per-request check reads the real type and the real referer.</p>
 <em>better</em> placed than uBO. uBO can only do <code>$cname</code> on Firefox, because only
 Firefox exposes DNS results to an extension. We own the DNS module and see the resolved answer
 before we open the connection. The DNS module already uses this: when a name turns out to be
-another name for a blocked host, it is blocked too. An <code>@@</code> rule for the first name
+another name for a blocked host, it is blocked too. Only rules that name the host's domain count
+here, not general ones like <code>://ads.</code>. An <code>@@</code> rule for the first name
 lets it through. Only the <code>$cname</code> option itself is missing, which turns this off for
 chosen rules.</p>
 
