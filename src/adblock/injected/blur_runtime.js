@@ -958,8 +958,16 @@
     });
   }
 
+  // Goes up each time the page puts another picture on the element. Work that
+  // began on an older one must not touch the element any more: it would put the
+  // old picture back, or uncover one nobody has looked at.
+  function turnOf(el) {
+    return el.__abTurn || 0;
+  }
+
   function bake(el, cells) {
     var src = el.__abBg || el.src;
+    var turn = turnOf(el);
     return fromUrl(src, BAKE_CAP)
       .then(function (bmp) {
         var W = bmp.width,
@@ -981,6 +989,7 @@
       })
       .then(dataUrl)
       .then(function (url) {
+        if (turnOf(el) !== turn) return;
         // Only the first bake records the original: what is on the element
         // during a re-bake is the last bake, not the page's picture.
         if (!el.__abBaked) {
@@ -1015,7 +1024,7 @@
         // then hand the failure on rather than swallow it: the caller marks
         // whatever this resolves to as blurred, and a bake that never happened
         // reported as one is how a blur that did nothing went unnoticed.
-        el.classList.add(CLASS);
+        if (turnOf(el) === turn) el.classList.add(CLASS);
         throw e;
       });
   }
@@ -1100,10 +1109,11 @@
 
   function checkImage(img) {
     mark(img, "looking");
-    console.log("blur: processing", img.__abBg || img.src);
+    var turn = turnOf(img);
     return snapshot(img)
       .then(findPeople)
       .then(function (people) {
+        if (turnOf(img) !== turn) return;
         // No answer means the pixels could not be read — the worker got the
         // frame but could not look at it. An image we could not check stays
         // covered, same as a read that failed outright below: we do not know
@@ -1125,10 +1135,11 @@
         // moment it lifts and the original never flashes. The CSS paths resolve
         // at once, so there is no wait for them.
         return hide(img, picked).then(function () {
-          mark(img, "blurred", note);
+          if (turnOf(img) === turn) mark(img, "blurred", note);
         });
       })
       .catch(function (e) {
+        if (turnOf(img) !== turn) return;
         // Either the read failed — the anonymous re-fetch was refused, so there
         // is nothing to look at — or the bake did, in which case it has already
         // put a whole-element blur on. Kept covered either way for the same
@@ -1238,6 +1249,7 @@
   // The same clean-out a video gets on `emptied`, for the pictures that have no
   // such event.
   function reset(el) {
+    el.__abTurn = turnOf(el) + 1;
     el.classList.remove(CLASS);
     // Drop the bake without repainting: the page has already put the new picture
     // on this node, so painting the old original back would wipe it out.
