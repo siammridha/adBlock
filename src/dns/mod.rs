@@ -3,6 +3,7 @@
 
 pub mod api;
 mod cache;
+mod check;
 pub mod commands;
 pub mod config;
 pub mod control;
@@ -39,6 +40,7 @@ use server::DnsHandles;
 use response::{base_response, error_response, finish_response, rcode_str, strip_ech_params, summarize_answers};
 
 pub use cache::CacheStatus;
+pub use check::{CheckOutcome, DomainCheck};
 use cache::DnsCache;
 pub use rewrites::{Rewrite, RewriteAnswer, RewriteStore};
 pub use settings::DnsOverrides;
@@ -450,14 +452,15 @@ impl DnsService {
     }
 
     pub async fn handle(&self, request: &Message) -> Message {
-        self.handle_from(request, false).await
+        self.handle_from(request, false).await.0
     }
 
-    pub async fn handle_proxy(&self, request: &Message) -> Message {
+    /// The answer for this app's own proxy, and why it was blocked, if it was.
+    async fn handle_proxy(&self, request: &Message) -> (Message, Option<String>) {
         self.handle_from(request, true).await
     }
 
-    async fn handle_from(&self, request: &Message, proxy: bool) -> Message {
+    async fn handle_from(&self, request: &Message, proxy: bool) -> (Message, Option<String>) {
         let started = Instant::now();
 
         let ipv6_enabled = self.live().settings.enable_ipv6;
@@ -465,13 +468,13 @@ impl DnsService {
             match plan::plan_query(request, &self.rewrites, &self.adblock, ipv6_enabled) {
                 plan::QueryPlan::Invalid(code) => {
                     self.state.count(Metric::DnsQueries, "");
-                    return error_response(request, code);
+                    return (error_response(request, code), None);
                 }
                 plan::QueryPlan::Answer { query, domain, verdict } => (query, domain, verdict),
             };
         let log = QueryLog { query: &query, domain: &domain, started, proxy };
 
-        match verdict {
+        let resp = match verdict {
             plan::Verdict::Nodata => {
                 self.state.count(Metric::DnsQueries, &domain);
                 let resp = base_response(request);
@@ -487,7 +490,7 @@ impl DnsService {
                 resp
             }
             plan::Verdict::Blocked { attribution } => {
-                self.block(request, &log, attribution)
+                return self.block(request, &log, attribution);
             }
             plan::Verdict::Resolve(key) => {
                 // Read once: the setting is live, and the cached and freshly
@@ -504,7 +507,7 @@ impl DnsService {
                     }
                     let resp = finish_response(cached, request);
                     self.record(&log, &resp, RecordedAs::Cached);
-                    return resp;
+                    return (resp, None);
                 }
                 match self.resolver().resolve(&query).await {
                     Ok((resp, upstream)) => {
@@ -533,7 +536,8 @@ impl DnsService {
                     }
                 }
             }
-        }
+        };
+        (resp, None)
     }
 
     /// Why an answer must not reach the client, if it must not. Checked on cached
@@ -552,15 +556,20 @@ impl DnsService {
         })
     }
 
-    fn block(&self, request: &Message, log: &QueryLog<'_>, attribution: String) -> Message {
+    fn block(
+        &self,
+        request: &Message,
+        log: &QueryLog<'_>,
+        attribution: String,
+    ) -> (Message, Option<String>) {
         self.state.count_block(Metric::DnsBlocked, log.domain);
         self.state.log_event(
             EventKind::Blocked,
             format!("DNS {} {} — {attribution}", log.query.query_type(), log.domain),
         );
         let resp = self.blocked_response(request, log.query);
-        self.record(log, &resp, RecordedAs::Blocked { attribution });
-        resp
+        self.record(log, &resp, RecordedAs::Blocked { attribution: attribution.clone() });
+        (resp, Some(attribution))
     }
 
     /// Whether the listener answers a client at this address.
@@ -629,17 +638,18 @@ impl DnsService {
     /// What a name that a local record points at resolves to. Not checked against
     /// the blocklists: the user's own record wins over them.
     async fn answer_for_target(&self, request: &Message, query: Query) -> Message {
-        let key = cache::Key::of(&query);
+        self.find(&query).await.unwrap_or_else(|_| error_response(request, ResponseCode::ServFail))
+    }
+
+    /// The answer from the cache or an upstream server, with no rule applied.
+    async fn find(&self, query: &Query) -> std::result::Result<Message, String> {
+        let key = cache::Key::of(query);
         if let Some(cached) = self.cache.get(&key) {
-            return cached;
+            return Ok(cached);
         }
-        match self.resolver().resolve(&query).await {
-            Ok((resp, _)) => {
-                self.cache.put(key, resp.clone());
-                Arc::unwrap_or_clone(resp)
-            }
-            Err(_) => error_response(request, ResponseCode::ServFail),
-        }
+        let (resp, _) = self.resolver().resolve(query).await?;
+        self.cache.put(key, resp.clone());
+        Ok(Arc::unwrap_or_clone(resp))
     }
 
     fn blocked_response(&self, request: &Message, query: &Query) -> Message {
@@ -1006,8 +1016,17 @@ mod tests {
         assert_eq!(svc.ech_config_list("fine.example.com").await, Some(vec![1, 2, 3]));
 
         let err = svc.resolve("ads.example.com", true).await.unwrap_err();
-        assert!(err.to_string().contains("blocked"), "err: {err}");
+        assert!(err.to_string().ends_with("by the DNS filter: ||ads.example.com^ — custom"), "{err}");
         assert!(m.dns_blocked_total.load(Ordering::Relaxed) >= 1);
+
+        let counted = || {
+            let of = |n: &std::sync::atomic::AtomicU64| n.load(Ordering::Relaxed);
+            (of(&m.dns_queries_total), of(&m.dns_blocked_total), of(&m.dns_cached_total))
+        };
+        let before = counted();
+        svc.check("fine.example.com").await.unwrap();
+        svc.check("ads.example.com").await.unwrap();
+        assert_eq!(counted(), before, "a check is not traffic");
     }
 
     #[tokio::test]
@@ -1226,8 +1245,18 @@ mod tests {
         assert_eq!(ask("evil.example.").await, blocked, "from the cache too");
         assert_eq!(ask("nas.lan.").await, router);
 
+        let reason = "private address 192.168.1.1 for a name on the internet";
+        let err = svc.resolve("evil.example", false).await.unwrap_err().to_string();
+        assert_eq!(err, format!("'evil.example' is blocked by the DNS filter: {reason}"));
+        let check = svc.check("Evil.example.").await.unwrap();
+        assert_eq!(check, DomainCheck { outcome: CheckOutcome::Blocked, detail: reason.into() });
+        let check = svc.check("nas.lan").await.unwrap();
+        assert_eq!(check, DomainCheck { outcome: CheckOutcome::Allowed, detail: "192.168.1.1".into() });
+
         svc.rewrites().add("mine.example", "192.168.1.1").unwrap();
         assert_eq!(ask("mine.example.").await, router);
+        let check = svc.check("mine.example").await.unwrap();
+        assert_eq!(check.outcome, CheckOutcome::Rewritten);
 
         let off = DnsOverrides { block_private_answers: Some(false), ..Default::default() };
         svc.apply_settings(off).unwrap();
@@ -1263,6 +1292,12 @@ mod tests {
         }
         let resp = svc.handle(&query_msg("good.site.example.", RecordType::A)).await;
         assert_eq!(resp.answers.len(), 2);
+
+        let reason = "CNAME x.tracker.example: ||tracker.example^ — custom";
+        let check = svc.check("stats.site.example").await.unwrap();
+        assert_eq!(check, DomainCheck { outcome: CheckOutcome::Blocked, detail: reason.into() });
+        let err = svc.resolve("stats.site.example", true).await.unwrap_err().to_string();
+        assert!(err.ends_with(&format!("is blocked by the DNS filter: {reason}")), "{err}");
     }
 
     #[tokio::test]

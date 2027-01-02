@@ -32,6 +32,27 @@ impl RewriteCommand {
     }
 }
 
+/// The domain to check, written the way the rules write it.
+#[derive(Debug, PartialEq)]
+pub struct DomainCheckCommand {
+    pub domain: String,
+}
+
+impl DomainCheckCommand {
+    pub fn parse(body: &[u8]) -> Result<Self, String> {
+        let v: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+        let domain = v
+            .get("domain")
+            .and_then(Value::as_str)
+            .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
+            .unwrap_or_default();
+        if domain.is_empty() {
+            return Err("missing 'domain'".into());
+        }
+        Ok(Self { domain })
+    }
+}
+
 /// One edit to the upstream server list. The web app posts the raw form
 /// fields; DNS decides what is a valid server.
 #[derive(Debug, PartialEq)]
@@ -153,6 +174,16 @@ impl DnsConfigCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_domain_to_check_is_normalized() {
+        assert_eq!(
+            DomainCheckCommand::parse(br#"{"domain": " Sub.ADS.example.com. "}"#).unwrap(),
+            DomainCheckCommand { domain: "sub.ads.example.com".into() }
+        );
+        assert_eq!(DomainCheckCommand::parse(b"{}").unwrap_err(), "missing 'domain'");
+        assert!(DomainCheckCommand::parse(b"not json").is_err());
+    }
 
     #[test]
     fn rewrite_commands_need_both_fields() {

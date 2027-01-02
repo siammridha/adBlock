@@ -123,28 +123,6 @@ impl CosmeticQuery {
     }
 }
 
-/// A DNS rule-tester request: the domain to check, normalized the way DNS
-/// matching normalizes (trimmed, trailing dot removed, lowercased).
-#[derive(Debug, PartialEq)]
-pub struct DnsRuleTest {
-    pub domain: String,
-}
-
-impl DnsRuleTest {
-    pub fn parse(body: &[u8]) -> Result<Self, String> {
-        let v: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-        let domain = v
-            .get("domain")
-            .and_then(Value::as_str)
-            .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
-            .unwrap_or_default();
-        if domain.is_empty() {
-            return Err("missing 'domain'".into());
-        }
-        Ok(DnsRuleTest { domain })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,15 +225,5 @@ mod tests {
         // Absent lists are simply empty, not an error.
         let q = CosmeticQuery::parse(br#"{"url": "https://x.test/"}"#).unwrap();
         assert!(q.classes.is_empty() && q.ids.is_empty());
-    }
-
-    #[test]
-    fn dns_rule_tests_normalize_the_domain() {
-        assert_eq!(
-            DnsRuleTest::parse(br#"{"domain": " Sub.ADS.example.com. "}"#).unwrap(),
-            DnsRuleTest { domain: "sub.ads.example.com".into() }
-        );
-        assert_eq!(DnsRuleTest::parse(br#"{}"#).unwrap_err(), "missing 'domain'");
-        assert!(DnsRuleTest::parse(b"not json").is_err());
     }
 }

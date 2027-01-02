@@ -692,14 +692,15 @@
     </div>
 
     <div class="panel">
-      <h2>Check domain <span class="hint">— test a domain against the DNS filter without sending a query</span></h2>
+      <h2>Check domain <span class="hint">— what the DNS server answers for a domain</span></h2>
       <div class="actions" style="flex-wrap:wrap">
         <input type="text" id="dt-domain" placeholder="ads.example.com" style="flex:1;min-width:220px">
         <button id="dt-run">Check domain</button>
         <span class="hint" id="dt-result"></span>
       </div>
-      <p class="hint">Hostname rules only (<code>||domain^</code>), as the DNS resolver applies
-        them — typed and <code>$third-party</code> options never match at this layer. To test a
+      <p class="hint">Looks the name up, because an answer can be blocked for the address or the
+        other name in it. The check is not counted or logged. Only hostname rules
+        (<code>||domain^</code>) apply here — typed and <code>$third-party</code> options never match. To test a
         full URL the way the HTTP proxy sees it, use the <b>Rule tester</b> tab.</p>
     </div>
   </section>
@@ -3435,13 +3436,14 @@ async function runDnsTest(){
   say($("dt-result"), "checking…");
   try {
     const d = await postJson("/api/dns/test", {domain});
-    $("dt-result").innerHTML = d.blocked
-      ? `<span class="k blocked">BLOCKED</span> <code></code>`
-      : `<span class="k ok">ALLOWED</span>`;
-    if(d.blocked){
-      const c = $("dt-result").querySelector("code");
-      c.textContent = d.filter + (d.list ? ` — ${d.list}` : "");
-    }
+    const [label, color] = {
+      allowed: ["ALLOWED", "ok"],
+      blocked: ["BLOCKED", "blocked"],
+      rewritten: ["YOUR DNS REWRITE", "ok"],
+      failed: ["LOOKUP FAILED", "error"],
+    }[d.outcome];
+    $("dt-result").innerHTML = `<span class="k ${color}">${label}</span> <code></code>`;
+    $("dt-result").querySelector("code").textContent = d.detail;
   } catch(e){ say($("dt-result"), "failed: " + e.message); }
 }
 $("dt-run").addEventListener("click", runDnsTest);

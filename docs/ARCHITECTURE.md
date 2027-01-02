@@ -246,8 +246,8 @@ read the real one back.
 
 ## DNS
 
-**Exposes to the Web App:** APIs to change settings and to read/update the rewrite
-list.
+**Exposes to the Web App:** APIs to change settings, to read/update the rewrite
+list, and to check what it would answer for a name.
 
 **Calls:** the Adblock API for block decisions; the Stats API to report queries and
 blocking events.
