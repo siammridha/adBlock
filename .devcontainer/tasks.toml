@@ -15,6 +15,6 @@ icon = "hammer"
 
 # Runs on the Mac, because the container has no Docker.
 [tasks.release-build]
-cmd  = 'printf "Version: "; read -r v; docker build -t "adblock:$v" -t adblock:latest .'
+cmd  = "./scripts/build-image.sh"
 icon = "hammer"
 host = true

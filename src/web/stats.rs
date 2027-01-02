@@ -10,6 +10,12 @@ use crate::stats::api::{EventKind, SharedState};
 use super::respond::json_ok;
 use super::AdminResponse;
 
+/// Set when a release image is built.
+const VERSION: &str = match option_env!("ADBLOCK_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 pub(super) async fn stats_json(
     state: &SharedState,
     proxy: &ProxyRuntime,
@@ -27,7 +33,7 @@ pub(super) async fn stats_json(
     };
     json!({
         "info": {
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": VERSION,
             "listen": proxy.status().await.listen,
             "web_server_listen": web_server_listen,
         },

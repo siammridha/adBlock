@@ -226,8 +226,13 @@ build context):
 docker build -t adblock:latest .
 ```
 
-In Lookout, the `release-build` task runs this on the Mac. It asks for a version
-and tags the image with that version and `latest`.
+In Lookout, the `release-build` task runs `scripts/build-image.sh` on the Mac. It
+shows the newest version among the `adblock` images on that machine and suggests
+the next one; press Enter to take it, or type another. The image is tagged with that
+version and `latest`, and the dashboard shows the version at the top. Nothing is
+pushed anywhere. To set the version by hand, add
+`--build-arg ADBLOCK_VERSION=1.2.3` to the command above; without it the dashboard
+shows the version in `Cargo.toml`.
 
 The image bakes in this checkout's own `data/certs`, `data/settings`
 (without saved logins), `data/blocklists`, `data/scriptlets/scriptlets.json`, and `data/blur-model`, and

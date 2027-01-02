@@ -27,6 +27,8 @@ COPY . .
 # Rust links statically on Alpine by default, and a static program can't load
 # onnxruntime (the server-side blur's library) at runtime.
 ENV RUSTFLAGS="-C target-feature=-crt-static"
+# The version the dashboard shows. Without it, the one in Cargo.toml.
+ARG ADBLOCK_VERSION
 RUN cargo build --release
 
 # ---- LLRT (scriptlet-refresh runtime) --------------------------------------
