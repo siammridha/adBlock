@@ -321,6 +321,11 @@ impl Proxy {
             let place = places.acquire_owned().await.expect("never closed");
             match listener.accept().await {
                 Ok((stream, peer)) => {
+                    // Otherwise the end of an answer can wait about 40 ms for the client
+                    // to confirm the part before it.
+                    if let Err(e) = stream.set_nodelay(true) {
+                        tracing::debug!(error = %e, "client connection: no delay");
+                    }
                     let conn = OpenConnection { _place: Arc::new(place), listener: running.clone() };
                     let client = Client { ip: peer.ip(), conn: Some(conn) };
                     let proxy = self.clone();
