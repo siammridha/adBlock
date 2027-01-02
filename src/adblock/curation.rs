@@ -191,12 +191,13 @@ impl ListCuration {
         &self.core.scriptlets
     }
 
-    pub fn reload_scriptlet_resources(&self) -> Result<usize> {
+    /// Replace the scriptlet resource file with a freshly made one.
+    pub fn install_scriptlet_resources(&self, file: &[u8]) -> Result<usize> {
         let edit = self.core.edit();
-        let count = self.core.scriptlets.reload_from_disk()?;
+        let count = self.core.scriptlets.install(file)?;
         let compiled = edit.compile();
         edit.finish(compiled);
-        tracing::info!(count, "scriptlet resources reloaded, engine rebuilt");
+        tracing::info!(count, "scriptlet resources replaced, engine rebuilt");
         Ok(count)
     }
 }

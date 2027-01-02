@@ -400,7 +400,7 @@ pub fn with_store(
     cfg: &AdblockConfig,
     store: Arc<dyn ListStore>,
 ) -> Result<(Arc<AdBlocker>, Arc<ListCuration>)> {
-    let scriptlets = Scriptlets::from_config(cfg)?;
+    let scriptlets = Scriptlets::from_config(cfg);
 
     let mut lists = Vec::new();
 

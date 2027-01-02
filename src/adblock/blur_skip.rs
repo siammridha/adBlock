@@ -146,6 +146,15 @@ fn glob(pattern: &str, text: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_damaged_line_does_not_lose_the_others() {
+        let path = std::env::temp_dir().join(format!("blur-skip-damaged-{}.conf", std::process::id()));
+        std::fs::write(&path, b"a.example\n\xff\xfe\n!b.example\n").unwrap();
+        let urls: Vec<String> = BlurSkipList::load(path.clone()).list().into_iter().map(|e| e.url).collect();
+        assert_eq!(urls, ["a.example", "b.example"]);
+        std::fs::remove_file(path).unwrap();
+    }
+
     fn temp_path(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("blur-skip-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
