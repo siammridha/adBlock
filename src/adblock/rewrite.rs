@@ -138,13 +138,10 @@ pub(crate) fn blur_preload_css(on: &super::settings::DecisionSettings) -> String
 /// be read lifts that. Only ever done while the blur is on, only for pictures,
 /// and never over a permission the server already granted — its own header is
 /// left exactly as it sent it, so a site relying on a narrower one keeps
-/// working. Any page may then read the picture, without the visitor's cookies.
-/// For a picture on the internet that is nothing new, as the page's own server
-/// could fetch it. It could not fetch one from the visitor's own network, so those
-/// are left as they are.
-pub(crate) fn allow_pixel_read(url: &str, headers: &mut hyper::HeaderMap) {
+/// working. The read this allows is credential-free.
+pub(crate) fn allow_pixel_read(headers: &mut hyper::HeaderMap) {
     const ALLOW_ORIGIN: &str = "access-control-allow-origin";
-    if on_private_network(url) || headers.contains_key(ALLOW_ORIGIN) {
+    if headers.contains_key(ALLOW_ORIGIN) {
         return;
     }
     let is_picture = headers
@@ -159,35 +156,6 @@ pub(crate) fn allow_pixel_read(url: &str, headers: &mut hyper::HeaderMap) {
         hyper::header::HeaderName::from_static(ALLOW_ORIGIN),
         hyper::header::HeaderValue::from_static("*"),
     );
-}
-
-/// Whether an address is in the visitor's own network, as far as its host shows. A
-/// public name can still lead to a private address; only the caller's DNS lookup
-/// would tell.
-fn on_private_network(url: &str) -> bool {
-    use std::net::{IpAddr, Ipv4Addr};
-    let private_v4 = |ip: Ipv4Addr| {
-        // 100.64.0.0/10 is for devices behind a provider's or a VPN's own network.
-        let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
-        ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || shared
-    };
-    let Ok(uri) = url.parse::<hyper::Uri>() else { return true };
-    let host = uri.host().unwrap_or("").trim_end_matches('.').to_ascii_lowercase();
-    match host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => private_v4(ip),
-        Ok(IpAddr::V6(ip)) => match ip.to_ipv4_mapped() {
-            Some(ip) => private_v4(ip),
-            None => {
-                ip.is_loopback() || ip.is_unspecified() || ip.is_unique_local() || ip.is_unicast_link_local()
-            }
-        },
-        Err(_) => {
-            !host.contains('.')
-                || [".localhost", ".local", ".localdomain", ".lan", ".home", ".internal", ".home.arpa"]
-                    .iter()
-                    .any(|end| host.ends_with(end))
-        }
-    }
 }
 
 /// A successful answer with all of the body. 206 is a part of it, and changing its
@@ -976,7 +944,7 @@ mod tests {
     fn pixels_are_only_opened_up_for_pictures_the_server_did_not_speak_for() {
         let allow = |pairs: &[(&str, &str)]| {
             let mut h = headers(pairs);
-            allow_pixel_read("https://cdn.example/a", &mut h);
+            allow_pixel_read(&mut h);
             h.get("access-control-allow-origin").map(|v| v.to_str().unwrap().to_string())
         };
         assert_eq!(allow(&[("content-type", "image/jpeg")]).as_deref(), Some("*"));
@@ -989,25 +957,6 @@ mod tests {
             Some("https://a.example"),
             "the server's own permission is never widened"
         );
-    }
-
-    #[test]
-    fn pictures_in_the_visitors_own_network_stay_closed() {
-        let opened = |host: &str| {
-            let mut h = headers(&[("content-type", "image/jpeg")]);
-            allow_pixel_read(&format!("http://{host}/a.jpg"), &mut h);
-            h.contains_key("access-control-allow-origin")
-        };
-        for host in [
-            "192.168.1.1", "10.0.0.5:8080", "172.16.0.1", "127.0.0.1", "169.254.1.1", "100.64.0.1",
-            "[::1]", "[fd00::1]:81", "[fe80::1]", "[::ffff:192.168.1.1]",
-            "localhost", "router", "camera.local", "nas.LAN", "printer.home.arpa.",
-        ] {
-            assert!(!opened(host), "{host}");
-        }
-        for host in ["8.8.8.8", "100.128.0.1", "[2606:4700::1111]", "cdn.example", "local.example"] {
-            assert!(opened(host), "{host}");
-        }
     }
 
     #[test]

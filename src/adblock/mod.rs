@@ -845,7 +845,7 @@ impl AdBlocker {
         // runtime to read anything and no reason to loosen the response.
         let on = self.decisions.settings();
         if on.enabled && on.blurring() {
-            rewrite::allow_pixel_read(url, &mut parts.headers);
+            rewrite::allow_pixel_read(&mut parts.headers);
         }
         // Appended rather than set, because two CSP headers are enforced
         // together and the site's own policy has to keep applying. This happens
