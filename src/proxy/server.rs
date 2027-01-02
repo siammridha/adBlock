@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsAcceptor;
 
-use crate::adblock::api::{AdBlocker, Hangup, Waiting};
+use crate::adblock::api::{AdBlocker, BlockDecision, Hangup, Waiting};
 use crate::credentials::api::{Credentials, EDIT_PATH};
 use crate::proxy::error::{Error, Result};
 use crate::proxy::exclusions::ExclusionStore;
@@ -613,21 +613,7 @@ impl Proxy {
             let by = decision.attribution.display();
             self.record_block(facts, &by);
             discard_rest(&held, body, &recording).await?;
-            // Dropping the connection or answering on it is the proxy's call,
-            // and it only drops when the whole host is blocked and Adblock has
-            // no stand-in to serve: a path-level block gets an answer so the
-            // other requests sharing this connection keep working.
-            let stand_in = decision.redirect.is_some();
-            if !stand_in && decision.host_wide {
-                recording.finish(Outcome::Blocked, &by);
-                return Err(Box::new(BlockedDropped));
-            }
-            if stand_in {
-                tracing::debug!(url = %plan.url, "serving redirect resource");
-            }
-            // What a block looks like is Adblock's; the proxy only sends it.
-            let blocked = self.inner.adblock.blocked_response(decision);
-            return Ok(answer(blocked, &recording, Outcome::Blocked, &by));
+            return self.block(decision, &plan.url, &by, &recording);
         }
 
         if self.inner.blackhole.is_blackholed(&plan.host, plan.port).await {
@@ -670,41 +656,12 @@ impl Proxy {
 
         state.count(Metric::Requests, &plan.host);
 
-        let upload = match held {
-            Held::Whole(bytes) => Upload::whole(bytes),
-            Held::Start(start) => {
-                let recording = recording.clone();
-                let rest = body
-                    .map_frame(move |piece| reported(piece, |bytes| recording.request_body(bytes)))
-                    .map_err(Into::into);
-                Upload::Streamed(Resumed::new(start, rest).boxed_unsync())
-            }
-        };
-        let fwd = Request::from_parts(parts, upload);
-
-        let (upstream, ech) = match self
-            .inner
-            .client
-            .send(fwd, &plan.host, plan.port, https)
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                state.count(Metric::Errors, &plan.host);
-                let cause = format!("upstream {}: {}", plan.host, error_chain(e.as_ref()));
-                tracing::warn!(url = %plan.url, error = %cause, "upstream send failed");
-                state.record_failed(facts, &cause);
-                if is_dns_block(&cause) {
-                    recording.finish(Outcome::Failed, &cause);
-                    return Err(e);
-                }
-                let failure = Response::builder()
-                    .status(hyper::StatusCode::BAD_GATEWAY)
-                    .header("content-type", "text/plain; charset=utf-8")
-                    .body(format!("the proxy could not reach this site: {cause}\n").into_bytes())?;
-                return Ok(answer(failure, &recording, Outcome::Failed, &cause));
-            }
-        };
+        let fwd = Request::from_parts(parts, to_upload(held, body, &recording));
+        let (upstream, ech) =
+            match self.inner.client.send(fwd, &plan.host, plan.port, https).await {
+                Ok(r) => r,
+                Err(e) => return self.unreachable(facts, e, &recording),
+            };
         let exchange = state.record_forwarded(
             facts,
             upstream.status().as_u16(),
@@ -726,6 +683,53 @@ impl Proxy {
         self.filter_response(upstream, &plan.url, &decision, exchange, recording).await
     }
 
+    /// Dropping the connection or answering on it is the proxy's call, and it only
+    /// drops when the whole host is blocked and Adblock has no stand-in to serve: a
+    /// path-level block gets an answer so the other requests sharing this
+    /// connection keep working.
+    fn block(
+        &self,
+        decision: BlockDecision,
+        url: &str,
+        by: &str,
+        recording: &Recording,
+    ) -> std::result::Result<Response<ResBody>, BoxError> {
+        let stand_in = decision.redirect.is_some();
+        if !stand_in && decision.host_wide {
+            recording.finish(Outcome::Blocked, by);
+            return Err(Box::new(BlockedDropped));
+        }
+        if stand_in {
+            tracing::debug!(%url, "serving redirect resource");
+        }
+        // What a block looks like is Adblock's; the proxy only sends it.
+        let blocked = self.inner.adblock.blocked_response(decision);
+        Ok(answer(blocked, recording, Outcome::Blocked, by))
+    }
+
+    /// The site could not be reached: say so in the log and in the answer.
+    fn unreachable(
+        &self,
+        facts: RequestFacts<'_>,
+        e: BoxError,
+        recording: &Recording,
+    ) -> std::result::Result<Response<ResBody>, BoxError> {
+        let state = &self.inner.state;
+        state.count(Metric::Errors, facts.host);
+        let cause = format!("upstream {}: {}", facts.host, error_chain(e.as_ref()));
+        tracing::warn!(url = %facts.url, error = %cause, "upstream send failed");
+        state.record_failed(facts, &cause);
+        if is_dns_block(&cause) {
+            recording.finish(Outcome::Failed, &cause);
+            return Err(e);
+        }
+        let failure = Response::builder()
+            .status(hyper::StatusCode::BAD_GATEWAY)
+            .header("content-type", "text/plain; charset=utf-8")
+            .body(format!("the proxy could not reach this site: {cause}\n").into_bytes())?;
+        Ok(answer(failure, recording, Outcome::Failed, &cause))
+    }
+
     /// The server agreed to switch protocols (a WebSocket): send its `101` on,
     /// then carry bytes both ways until either side closes. The response still
     /// goes past Adblock; only its body is skipped, as a `101` has none.
@@ -734,7 +738,7 @@ impl Proxy {
         mut upstream: Response<ResBody>,
         (upgrade, client): (hyper::upgrade::OnUpgrade, Option<Client>),
         url: &str,
-        decision: &crate::adblock::api::BlockDecision,
+        decision: &BlockDecision,
         exchange: Box<dyn ExchangeHandle>,
         recording: Recording,
     ) -> Response<ResBody> {
@@ -764,7 +768,7 @@ impl Proxy {
         &self,
         resp: Response<ResBody>,
         url: &str,
-        decision: &crate::adblock::api::BlockDecision,
+        decision: &BlockDecision,
         exchange: Box<dyn ExchangeHandle>,
         recording: Recording,
     ) -> std::result::Result<Response<ResBody>, BoxError> {
@@ -896,6 +900,24 @@ where
         }
     }
     Ok(())
+}
+
+/// The request body to send: what was held, and whatever is still coming in.
+fn to_upload<B>(held: Held, body: B, recording: &Recording) -> Upload
+where
+    B: hyper::body::Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<BoxError>,
+{
+    match held {
+        Held::Whole(bytes) => Upload::whole(bytes),
+        Held::Start(start) => {
+            let recording = recording.clone();
+            let rest = body
+                .map_frame(move |piece| reported(piece, |bytes| recording.request_body(bytes)))
+                .map_err(Into::into);
+            Upload::Streamed(Resumed::new(start, rest).boxed_unsync())
+        }
+    }
 }
 
 /// Pass a piece of a body on, after telling a capture about it.

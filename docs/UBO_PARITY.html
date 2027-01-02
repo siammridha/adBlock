@@ -571,9 +571,9 @@ rows require writing a filter parser.</p>
     <code>FilterSet::add_filter</code> (<code>:247</code>) are public and return a typed error for
     one rule. We can see exactly which rules are rejected, and why, at load time — that is how the
     4,157 figure on this page was produced.</li>
-  <li><code>src/adblock/mod.rs:444</code> already builds <code>FilterSet::new(true)</code>, so
+  <li><code>src/adblock/engine.rs</code> already builds <code>FilterSet::new(true)</code>, so
     <code>BlockerResult.filter</code> comes back carrying the text of the rule that matched.
-    <code>attribution()</code> at <code>mod.rs:381</code> already uses it.</li>
+    <code>BlockAttribution::of</code> in <code>src/adblock/request.rs</code> already uses it.</li>
 </ul>
 
 <p>That is enough for the obvious approach: at load, strip the option the crate refuses, give the
@@ -947,7 +947,7 @@ the <code>adblock</code> 0.9.8 source in the Cargo registry.</p>
     instead. The four actions are <code>CosmeticFilterAction</code> at
     <code>filters/cosmetic.rs:51–75</code>. Both reach us through
     <code>UrlSpecificResources.procedural_actions</code>, and
-    <code>AdBlocker::procedural_injection</code> (<code>src/adblock/mod.rs:354</code>) hands the
+    <code>PageRules::procedural</code> (<code>src/adblock/page.rs</code>) hands the
     evaluator everything <code>as_css()</code> cannot express. Stand-in file types are <code>MimeType</code>
     at <code>src/resources/mod.rs:199–226</code>; the converter emits all of them.</li>
   <li><strong>Which rules are dropped, and why, per rule:</strong> <code>parse_filter</code> at
