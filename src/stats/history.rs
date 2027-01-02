@@ -63,6 +63,11 @@ const BUCKET_SECS: u64 = 600;
 const BUCKETS_PER_HOUR: usize = 6;
 const WINDOW_BUCKETS: usize = 24 * BUCKETS_PER_HOUR;
 const TOP_N: usize = 25;
+/// How many names are counted one by one, in a bucket and in the whole window. A
+/// name that no longer fits is only part of the totals, so a flood of made-up
+/// names cannot fill the memory.
+const BUCKET_NAMES: usize = 2_000;
+const WINDOW_NAMES: usize = 50_000;
 
 struct Bucket {
     idx: u64,
@@ -136,8 +141,11 @@ impl History {
                 Table::Queried => (&mut bucket.queried, &mut inner.queried),
                 Table::Blocked => (&mut bucket.blocked, &mut inner.blocked),
             };
-            *in_bucket.entry(domain.to_string()).or_insert(0) += 1;
-            *in_window.entry(domain.to_string()).or_insert(0) += 1;
+            if has_room(in_bucket, domain, BUCKET_NAMES) && has_room(in_window, domain, WINDOW_NAMES)
+            {
+                *in_bucket.entry(domain.to_string()).or_insert(0) += 1;
+                *in_window.entry(domain.to_string()).or_insert(0) += 1;
+            }
         }
     }
 
@@ -200,6 +208,10 @@ impl Inner {
     }
 }
 
+fn has_room(names: &HashMap<String, u64>, domain: &str, most: usize) -> bool {
+    names.len() < most || names.contains_key(domain)
+}
+
 fn subtract(window: &mut HashMap<String, u64>, expired: &HashMap<String, u64>) {
     for (domain, n) in expired {
         if let Some(count) = window.get_mut(domain) {
@@ -212,10 +224,14 @@ fn subtract(window: &mut HashMap<String, u64>, expired: &HashMap<String, u64>) {
 }
 
 fn top(map: &HashMap<String, u64>) -> Vec<(String, u64)> {
-    let mut v: Vec<(String, u64)> = map.iter().map(|(d, n)| (d.clone(), *n)).collect();
-    v.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    v.truncate(TOP_N);
-    v
+    let order = |a: &(&String, &u64), b: &(&String, &u64)| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0));
+    let mut v: Vec<(&String, &u64)> = map.iter().collect();
+    if v.len() > TOP_N {
+        v.select_nth_unstable_by(TOP_N, order);
+        v.truncate(TOP_N);
+    }
+    v.sort_unstable_by(order);
+    v.into_iter().map(|(d, n)| (d.clone(), *n)).collect()
 }
 
 fn now_secs() -> u64 {
@@ -276,6 +292,28 @@ mod tests {
 
         let s = h.snapshot_at(earlier + WINDOW_BUCKETS as u64 * BUCKET_SECS);
         assert_eq!(s.totals[Metric::Requests.index()], 0);
+    }
+
+    #[test]
+    fn a_flood_of_names_is_counted_but_not_kept() {
+        let h = History::new();
+        h.record_at(T0, Metric::Requests, "real.example");
+        let sent = BUCKET_NAMES + 500;
+        for i in 0..sent {
+            h.record_at(T0, Metric::Requests, &format!("made-up-{i}.example"));
+        }
+        h.record_at(T0, Metric::Requests, "real.example");
+        {
+            let g = h.0.lock().unwrap();
+            assert_eq!(g.queried.len(), BUCKET_NAMES);
+            assert_eq!(g.buckets[0].queried.len(), BUCKET_NAMES);
+        }
+        let s = h.snapshot_at(T0);
+        assert_eq!(s.totals[Metric::Requests.index()], sent as u64 + 2);
+        assert_eq!(s.top_queried[0], ("real.example".to_string(), 2));
+
+        h.snapshot_at(T0 + WINDOW_BUCKETS as u64 * BUCKET_SECS);
+        assert!(h.0.lock().unwrap().queried.is_empty());
     }
 
     #[test]

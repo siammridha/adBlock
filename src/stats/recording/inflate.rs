@@ -149,7 +149,7 @@ impl Codec for Brotli {
 /// Zstd works in blocks. Each is handed over only once all of it is here, as the
 /// decoder cannot pick up in the middle of one.
 ///
-/// Until a frame ends the decoder holds back its window (up to 8 MB), which
+/// Until a frame ends the decoder holds back its window (up to 100 MB), which
 /// later blocks may refer to. So a zstd body shows up later than others do.
 #[derive(Default)]
 struct Zstd {

@@ -78,7 +78,7 @@ allowed dependency edges, and how they are enforced are in
 | `proxy`   | The accept loop, plain-HTTP forwarding, CONNECT/MITM, WebSocket upgrades (`ws://` and MITM'd `wss://`, spliced over a dedicated HTTP/1.1 upstream connection), the signing CA and managed cert store, MITM exclusions, its pooled upstream HTTP client (HTTP/1.1 or HTTP/2 by ALPN, with a Chrome-ordered TLS handshake and HTTP/2 settings, close to a browser's but not identical), egress policy (resolver-only, IPv6). Request header names go upstream with the case and order the client wrote (`Host`, not `host`), because some sites reset a connection that differs from a browser's. It changes no request and no response: every one goes past the adblock API and whatever comes back is what it forwards, with the real token put in by `credentials` when a login is used. |
 | `credentials` | The saved logins: real tokens, the fake token for each, the sites each may go to, and the swap of one for the other. |
 | `dns`     | The DNS listener, cache, upstream pool (UDP/TCP/DoT/DoH) and health, rewrites, ECH stripping and probing. |
-| `stats`   | Counters, the rolling 24 h window, the event log, the request/query logs and their rotating files on disk, body capture storage and decoding, retention. |
+| `stats`   | Counters, the rolling 24 h window, the event log, the request/query logs and their rotating files on disk, retention, and on-demand captures, which are never stored. |
 | `tester`  | The rule-type test page at `/test`, the filter list it serves, its test assets, and the record of which of them arrived. Calls nothing — every verdict is reached in the browser, so the page reports on whichever blocker is running. |
 | `web`     | Nothing of its own. It instantiates the modules, calls their APIs, and renders the dashboard + JSON API on `web_server_listen`. |
 
@@ -298,7 +298,8 @@ With `web_server_listen` set (default `127.0.0.1:8081`), open
   type, URL). New rows stream in live; older ones page back through the log
   files on disk. Blocked requests show status `BLK`; opened tunnels show `OPEN`
   and flip to closed when the tunnel ends. The **Capture** button records
-  requests in full; see [Capturing requests](#capturing-requests).
+  requests in full; see [Capturing requests](#capturing-requests). A search reads
+  back through the newest 50,000 rows.
 - **Queries** — the same, for DNS: name, type, answer, upstream, cache hit,
   block decision.
 - **Rewrites** — local DNS records the resolver answers itself. When a record
@@ -331,7 +332,8 @@ With `web_server_listen` set (default `127.0.0.1:8081`), open
 - **Rule tester** — check any URL against the current rules without sending
   traffic; reports the outcome and matching rule.
 - **Statistics** — log retention, rotation, and the domains kept out of the
-  logs entirely.
+  logs entirely. A log file is also rotated when it reaches 1 GB. One older file
+  is kept, so each log takes at most 2 GB.
 - **Certificates** — the managed CAs, which one is active, and a **Download**
   link so a client can trust it.
 - **Setup** — the proxy address and the root-CA download.
@@ -385,6 +387,9 @@ pointing its own name at this machine and using the dashboard through your brows
 To open it by a real domain name, list the name in `WEB_SERVER_HOSTS`, for example
 `WEB_SERVER_HOSTS=dash.example.com,adblock.example.com`. The tester pages under
 `/test` work on any name.
+
+The dashboard serves at most 256 connections at once, and closes one that sends no
+request for 30 seconds.
 
 Every `POST` needs the header `content-type: application/json`, also when it has no
 body. Without it the answer is `415`. This stops other websites open in your browser

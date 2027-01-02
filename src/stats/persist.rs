@@ -2,7 +2,8 @@
 //! a JSON settings-override file (`OverrideStore`). Each module keeps its own
 //! copy — no shared helpers.
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 use serde::de::DeserializeOwned;
@@ -23,9 +24,7 @@ pub struct PersistedSet<T> {
 
 impl<T: Entry + Clone> PersistedSet<T> {
     pub fn load(path: PathBuf, header: &'static str, normalize: impl FnOnce(&mut Vec<T>)) -> Self {
-        let mut entries: Vec<T> = std::fs::read_to_string(&path)
-            .map(|t| parse_lines(&t))
-            .unwrap_or_default();
+        let mut entries: Vec<T> = read(&path).map(|t| parse_lines(&t)).unwrap_or_default();
         normalize(&mut entries);
         Self { entries: RwLock::new(entries), path, header }
     }
@@ -59,7 +58,7 @@ impl<T: Entry + Clone> PersistedSet<T> {
             self.header,
             entries.iter().map(Entry::format).collect::<Vec<_>>().join("\n")
         );
-        std::fs::write(&self.path, body)
+        replace_file(&self.path, &body)
             .map_err(|e| Error::Config(format!("writing {}: {e}", self.path.display())))
     }
 }
@@ -75,10 +74,11 @@ impl<T: Default + Serialize + DeserializeOwned> OverrideStore<T> {
     }
 
     pub fn load(&self) -> T {
-        std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        let Some(text) = read(&self.path) else { return T::default() };
+        serde_json::from_str(&text).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, path = %self.path.display(), "damaged settings file, using the defaults");
+            T::default()
+        })
     }
 
     pub fn save(&self, overrides: &T) -> std::result::Result<(), String> {
@@ -87,7 +87,7 @@ impl<T: Default + Serialize + DeserializeOwned> OverrideStore<T> {
                 .map_err(|e| format!("creating {}: {e}", dir.display()))?;
         }
         let body = serde_json::to_string_pretty(overrides).map_err(|e| e.to_string())?;
-        std::fs::write(&self.path, body)
+        replace_file(&self.path, &body)
             .map_err(|e| format!("writing {}: {e}", self.path.display()))
     }
 
@@ -99,6 +99,45 @@ impl<T: Default + Serialize + DeserializeOwned> OverrideStore<T> {
             let _ = self.save(default);
         }
     }
+}
+
+/// The file's text, or nothing when there is no file. A file that is there but
+/// cannot be read is logged.
+fn read(path: &Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(error = %e, path = %path.display(), "settings file not readable, using the defaults");
+            }
+            None
+        }
+    }
+}
+
+/// Put `body` in place of the file in one step, so a crash leaves the old file or
+/// the new one, never half of one. Where that is not possible, such as for a file
+/// mounted on its own, it is written in place.
+pub(super) fn replace_file(path: &Path, body: &str) -> std::io::Result<()> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    swap_file(&path, body).or_else(|_| std::fs::write(&path, body))
+}
+
+fn swap_file(path: &Path, body: &str) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    if let Ok(old) = std::fs::metadata(path) {
+        file.set_permissions(old.permissions())?;
+    }
+    file.write_all(body.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)
 }
 
 fn parse_lines<T: Entry>(text: &str) -> Vec<T> {

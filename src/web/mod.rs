@@ -3,15 +3,18 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::service::service_fn;
+use hyper::header::HeaderValue;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::json;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 
 use crate::adblock::api::ScriptletUpdater;
 use crate::adblock::api::{AdBlocker, ListCuration};
@@ -136,21 +139,40 @@ impl Admin {
         })
     }
 
-    pub async fn serve(self: Arc<Self>, addr: SocketAddr) -> Result<()> {
+    /// Serve the dashboard. Returns only when the address cannot be bound.
+    pub async fn serve(self: Arc<Self>, addr: SocketAddr) -> Result<Infallible> {
         let listener = TcpListener::bind(addr).await?;
         tracing::info!(%addr, "admin web UI listening — open http://{addr}/");
 
+        self.accept_on(listener).await
+    }
+
+    async fn accept_on(self: Arc<Self>, listener: TcpListener) -> ! {
+        let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         loop {
-            let (stream, _peer) = listener.accept().await?;
+            let slot = slots.clone().acquire_owned().await.expect("semaphore is never closed");
+            let stream = match listener.accept().await {
+                Ok((stream, _peer)) => stream,
+                Err(e) => {
+                    // Out of file handles, most likely. The next try would fail
+                    // at once too, so give connections time to end.
+                    tracing::warn!(error = %e, "accepting a dashboard connection");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
             drop_when_silent(&stream);
             let admin = self.clone();
             tokio::spawn(async move {
+                let _slot = slot;
                 let io = TokioIo::new(stream);
                 let svc = service_fn(move |req| {
                     let admin = admin.clone();
                     async move { Ok::<_, Infallible>(admin.route(req).await) }
                 });
                 if let Err(e) = hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(HEADER_TIMEOUT)
                     .serve_connection(io, svc)
                     .await
                 {
@@ -165,10 +187,6 @@ impl Admin {
         B: hyper::body::Body<Data = Bytes> + Send,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let method = req.method().clone();
-        let path = req.uri().path().to_string();
-        let query = req.uri().query().unwrap_or("").to_string();
-
         let host = req
             .headers()
             .get(hyper::header::HOST)
@@ -177,10 +195,30 @@ impl Admin {
 
         // The rule-type tester owns everything under /test. It is a module like
         // any other: we hand it the request and render what it returns.
-        if let Some(res) = self.tester.route(&method, &path, &query, &host) {
+        if let Some(res) = self.tester.route(
+            req.method(),
+            req.uri().path(),
+            req.uri().query().unwrap_or(""),
+            &host,
+        ) {
             return res;
         }
-        if !self.answers_to(&host) {
+        let mut res = self.answer(req, &host).await;
+        res.headers_mut()
+            .insert(hyper::header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        res
+    }
+
+    async fn answer<B>(&self, req: Request<B>, host: &str) -> AdminResponse
+    where
+        B: hyper::body::Body<Data = Bytes> + Send,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let method = req.method().clone();
+        let path = req.uri().path().to_string();
+        let query = req.uri().query().unwrap_or("").to_string();
+
+        if !self.answers_to(host) {
             return text_status(
                 StatusCode::FORBIDDEN,
                 "The dashboard does not answer to this name. Open it by IP address, or add the name to WEB_SERVER_HOSTS.",
@@ -203,8 +241,8 @@ impl Admin {
             (&Method::GET, "/api/stream") => {
                 sse_stream(self.state.clone(), self.web_server_listen.clone())
             }
-            (&Method::GET, "/api/requests") => logs::requests_page(&self.state, &query),
-            (&Method::GET, "/api/queries") => logs::queries_page(&self.state, &query),
+            (&Method::GET, "/api/requests") => logs::requests_page(&self.state, &query).await,
+            (&Method::GET, "/api/queries") => logs::queries_page(&self.state, &query).await,
             (&Method::GET, "/api/stats") => {
                 json_ok(stats_json(&self.state, &self.web_server_listen))
             }
@@ -344,7 +382,7 @@ impl Admin {
 fn drop_when_silent(stream: &tokio::net::TcpStream) {
     #[cfg(target_os = "linux")]
     if let Err(e) = socket2::SockRef::from(stream)
-        .set_tcp_user_timeout(Some(std::time::Duration::from_secs(60)))
+        .set_tcp_user_timeout(Some(Duration::from_secs(60)))
     {
         tracing::debug!(error = %e, "admin conn keeps the default timeout");
     }
@@ -356,6 +394,13 @@ pub fn parse_addr(s: &str) -> Result<SocketAddr> {
     s.parse()
         .map_err(|e| Error::Config(format!("invalid web_server_listen '{s}': {e}")))
 }
+
+/// How long a connection may take to send a request's headers, or stay open
+/// without asking for anything. An answer already being sent has no such limit.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Connections served at once. The others wait until one ends.
+const MAX_CONNECTIONS: usize = 256;
 
 /// The most the dashboard may send at once. Above the size of the biggest list
 /// that can be downloaded.
@@ -523,6 +568,35 @@ mod tests {
         assert_eq!(admin.tester.enabled(), before);
         admin.route(post("/api/tester/config", &body)).await;
         assert_eq!(admin.tester.enabled(), !before, "the dashboard still can");
+    }
+
+    #[tokio::test]
+    async fn a_browser_does_not_guess_the_type_of_an_answer() {
+        let admin = admin(&[], Arc::new(CannedDownloader("")));
+        let resp = admin.route(get("/api/stats")).await;
+        assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_connection_ends_but_a_live_stream_goes_on() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let admin = admin(&[], Arc::new(CannedDownloader("")));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(admin.accept_on(listener));
+
+        let mut live = tokio::net::TcpStream::connect(addr).await.unwrap();
+        live.write_all(b"GET /api/stream HTTP/1.1\r\nhost: localhost\r\n\r\n").await.unwrap();
+        let mut silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+        silent.write_all(b"GET / HTTP/1.1\r\nhost: loc").await.unwrap();
+        let mut got = Vec::new();
+        silent.read_to_end(&mut got).await.unwrap();
+
+        let started = tokio::time::Instant::now();
+        let mut buf = vec![0; 64 * 1024];
+        while started.elapsed() < HEADER_TIMEOUT * 3 {
+            assert!(live.read(&mut buf).await.unwrap() > 0, "the live stream was cut");
+        }
     }
 
     #[tokio::test]
