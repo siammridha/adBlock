@@ -116,11 +116,24 @@ fn read(path: &Path) -> Option<String> {
 }
 
 /// Put `body` in place of the file in one step, so a crash leaves the old file or
-/// the new one, never half of one. Where that is not possible, such as for a file
-/// mounted on its own, it is written in place.
+/// the new one, never half of one.
 pub(super) fn replace_file(path: &Path, body: &str) -> std::io::Result<()> {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    swap_file(&path, body).or_else(|_| std::fs::write(&path, body))
+    swap_file(&path, body).or_else(|e| match only_writable_in_place(&e) {
+        true => std::fs::write(&path, body),
+        false => Err(e),
+    })
+}
+
+/// A file mounted on its own, or in a folder that is closed to us, can only be
+/// written to, not replaced. After any other failure, such as a full disk, writing
+/// to it would lose the old content too.
+fn only_writable_in_place(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        e.kind(),
+        ErrorKind::ResourceBusy | ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+    )
 }
 
 fn swap_file(path: &Path, body: &str) -> std::io::Result<()> {

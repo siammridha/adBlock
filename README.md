@@ -303,8 +303,8 @@ With `web_server_listen` set (default `127.0.0.1:8081`), open
 - **Queries** — the same, for DNS: name, type, answer, upstream, cache hit,
   block decision.
 - **Rewrites** — local DNS records the resolver answers itself. When a record
-  points at another name, that name goes through the local records, the
-  blocklists and the cache too.
+  points at another name, that name goes through the local records and the cache
+  too. It is not blocked, because your own record wins over the blocklists.
 - **Settings** (DNS) — upstream servers and mode (failover / load-balance),
   bootstrap resolvers, cache size, TTL bounds, and the ECH switches, with live
   per-upstream health.

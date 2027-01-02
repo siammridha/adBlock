@@ -569,7 +569,7 @@ impl DnsService {
             }
             answers = self.rewrites.matching(&target);
             if answers.is_empty() {
-                let found = self.answer_for_target(request, &target, Query::query(name, qtype)).await;
+                let found = self.answer_for_target(request, Query::query(name, qtype)).await;
                 resp.metadata.response_code = found.metadata.response_code;
                 resp.add_answers(found.answers);
                 return resp;
@@ -579,12 +579,9 @@ impl DnsService {
         error_response(request, ResponseCode::ServFail)
     }
 
-    /// What a name that a local record points at resolves to, filtered and cached
-    /// like a name the client asked for.
-    async fn answer_for_target(&self, request: &Message, domain: &str, query: Query) -> Message {
-        if self.adblock.check_dns(domain).blocked {
-            return self.blocked_response(request, &query);
-        }
+    /// What a name that a local record points at resolves to. Not checked against
+    /// the blocklists: the user's own record wins over them.
+    async fn answer_for_target(&self, request: &Message, query: Query) -> Message {
         let key = cache::Key::of(&query);
         if let Some(cached) = self.cache.get(&key) {
             return cached;
@@ -1142,7 +1139,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_name_a_record_points_at_is_filtered_and_followed_like_any_other() {
+    async fn a_name_a_record_points_at_is_followed_and_never_blocked() {
         let up = fake_upstream(std::net::Ipv4Addr::new(10, 7, 7, 7)).await;
         let dir = std::env::temp_dir().join("proxy-dns-svc-rw-follow");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1165,7 +1162,8 @@ mod tests {
         let ask = async |name: &str| svc.handle(&query_msg(name, RecordType::A)).await;
         let address = |ip: [u8; 4]| RData::A(A(ip.into()));
 
-        assert_eq!(ask("to-ads.lab.").await.metadata.response_code, ResponseCode::NXDomain);
+        assert_eq!(ask("ads.example.").await.metadata.response_code, ResponseCode::NXDomain);
+        assert_eq!(ask("to-ads.lab.").await.answers.last().unwrap().data, address([10, 7, 7, 7]));
         assert_eq!(ask("one.lab.").await.answers.last().unwrap().data, address([10, 9, 9, 9]));
         assert_eq!(ask("x.wild.lab.").await.answers.last().unwrap().data, address([10, 7, 7, 7]));
         assert_eq!(ask("loop-a.lab.").await.metadata.response_code, ResponseCode::ServFail);

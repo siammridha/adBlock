@@ -119,23 +119,37 @@ fn write_file(path: &Path, body: &[u8]) -> std::result::Result<(), String> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     }
+    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let replaced = std::fs::File::create(&tmp)
         .and_then(|mut file| {
+            if let Ok(old) = std::fs::metadata(path) {
+                file.set_permissions(old.permissions())?;
+            }
             file.write_all(body)?;
             file.sync_all()
         })
         .and_then(|()| std::fs::rename(&tmp, path));
     let written = match replaced {
-        // A file mounted into the container cannot be replaced, only written to.
-        Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy => {
+        Err(e) => {
             let _ = std::fs::remove_file(&tmp);
-            std::fs::write(path, body)
+            if only_writable_in_place(&e) { std::fs::write(path, body) } else { Err(e) }
         }
-        other => other,
+        Ok(()) => Ok(()),
     };
     written.map_err(|e| format!("writing {}: {e}", path.display()))
+}
+
+/// A file mounted on its own, or in a folder that is closed to us, can only be
+/// written to, not replaced. After any other failure, such as a full disk, writing
+/// to it would lose the old content too.
+fn only_writable_in_place(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        e.kind(),
+        ErrorKind::ResourceBusy | ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+    )
 }
 
 fn parse_lines<T: Entry>(path: &Path, text: &str) -> Vec<T> {
