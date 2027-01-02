@@ -526,8 +526,7 @@ fn line_seq(line: &str) -> Option<u64> {
     serde_json::from_str::<Line>(line).ok().map(|l| l.seq)
 }
 
-/// Close the log folder and the logs from before to other users, as they hold
-/// every address visited. Delete the body log that older versions kept.
+/// Delete the body log that older versions kept.
 fn delete_body_log(dir: &std::path::Path) {
     for name in ["request-detail.jsonl", "request-detail.old.jsonl"] {
         let path = dir.join(name);
