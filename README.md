@@ -627,7 +627,9 @@ filtering at all.
 a stylesheet cannot express, and **action rules** (`:remove()`,
 `:remove-attr()`, `:remove-class()`) do something CSS cannot do — CSS can make
 an element invisible, it cannot take it out of the document, and some
-anti-adblock code checks for presence rather than visibility.
+anti-adblock code checks for presence rather than visibility. An operator can
+come first (`:matches-path(/search) .ad`), and more CSS can follow one
+(`.ad:upward(2) > .label`).
 
 Both need a live page, so adblock puts a small evaluator
 (`src/adblock/injected/procedural_runtime.js`) into the page with the page's own rules

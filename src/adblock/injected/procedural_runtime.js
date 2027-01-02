@@ -14,17 +14,8 @@
   var FILTERS = __PROCEDURAL_FILTERS__;
   var DEBOUNCE_MS = 50;
 
-  // The engine only ever puts a plain CSS selector first in a chain. Anything
-  // else is a shape we do not know how to walk, and matching nothing is the
-  // safe reading of a rule we cannot read.
   FILTERS = FILTERS.filter(function (f) {
-    var ops = f.selector || [];
-    return (
-      ops.length > 0 &&
-      ops.every(function (op, i) {
-        return i === 0 || op.type !== "css-selector";
-      })
-    );
+    return f.selector && f.selector.length > 0;
   });
   if (FILTERS.length === 0) return;
 
@@ -76,11 +67,28 @@
     };
   }
 
-  function qsa(selector) {
+  function qsa(selector, root) {
     try {
-      return Array.prototype.slice.call(document.querySelectorAll(selector));
+      return Array.prototype.slice.call((root || document).querySelectorAll(selector));
     } catch (e) {
       return [];
+    }
+  }
+
+  // The selector that follows an operator, as in `:upward(2) > .ad`. It keeps
+  // its leading combinator; without one it describes the element itself.
+  function relative(el, selector) {
+    if (/^\s*[+~]/.test(selector)) {
+      var parent = el.parentElement;
+      if (!parent) return [];
+      var nth = Array.prototype.indexOf.call(parent.children, el) + 1;
+      return qsa(":scope > :nth-child(" + nth + ")" + selector, parent);
+    }
+    if (/^[\s>]/.test(selector)) return qsa(":scope" + selector, el);
+    try {
+      return el.matches("*" + selector) ? el : null;
+    } catch (e) {
+      return null;
     }
   }
 
@@ -157,6 +165,11 @@
     return out;
   }
 
+  // A page-level test: a rule applies to this address or it does not.
+  function onPath(arg) {
+    return contains(arg)(location.pathname + location.search);
+  }
+
   // One operator: narrow the current set, or move it.
   function step(nodes, op) {
     var arg = op.arg;
@@ -172,8 +185,7 @@
           return el.textContent.length >= min;
         });
       case "matches-path":
-        // A page-level test: either every element stays or none do.
-        return contains(arg)(location.pathname + location.search) ? nodes : [];
+        return onPath(arg) ? nodes : [];
       case "matches-attr":
         return nodes.filter(attrTest(arg));
       case "matches-css":
@@ -190,14 +202,28 @@
         return walk(nodes, function (el) {
           return xpath(el, arg);
         });
+      case "css-selector":
+        return walk(nodes, function (el) {
+          return relative(el, arg);
+        });
     }
     return [];
   }
 
   function select(ops) {
-    var first = ops[0].type === "css-selector";
-    var nodes = qsa(first ? ops[0].arg : "*");
-    for (var i = first ? 1 : 0; i < ops.length && nodes.length > 0; i++) {
+    // Checked before any element is looked up, so a rule for another path
+    // costs nothing and one for this path starts from its own selector.
+    var i = 0;
+    for (; i < ops.length && ops[i].type === "matches-path"; i++) {
+      if (!onPath(ops[i].arg)) return [];
+    }
+    var start = "*";
+    if (i < ops.length && ops[i].type === "css-selector") {
+      start = (i === 0 ? "" : "*") + ops[i].arg;
+      i++;
+    }
+    var nodes = qsa(start);
+    for (; i < ops.length && nodes.length > 0; i++) {
       nodes = step(nodes, ops[i]);
     }
     return nodes;
