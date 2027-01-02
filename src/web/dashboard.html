@@ -1392,7 +1392,7 @@ $("ov-reset").addEventListener("click", async ()=>{
   const b = $("ov-reset");
   b.disabled = true;
   try {
-    const r = await fetch("/api/stats/reset", {method:"POST"});
+    const r = await fetch("/api/stats/reset", {method:"POST", headers:{"content-type":"application/json"}});
     const d = await r.json();
     if(!r.ok) throw new Error(d.error || r.status);
     renderStats(d); // the response is a fresh stats document — repaint now
@@ -1792,7 +1792,7 @@ async function loadErrors(){
 }
 
 $("err-clear").addEventListener("click", ()=>{
-  fetch("/api/errors/clear", {method:"POST"}).catch(()=>{});
+  fetch("/api/errors/clear", {method:"POST", headers:{"content-type":"application/json"}}).catch(()=>{});
   $("errors").innerHTML = ""; errorTotal = 0;
   $("err-empty").style.display = ""; $("err-count").textContent = "";
   $("err-badge").textContent = "0"; $("err-badge").classList.remove("bad");
@@ -3431,7 +3431,7 @@ $("dns-flush").addEventListener("click", async ()=>{
   const b = $("dns-flush");
   b.disabled = true;
   try {
-    const r = await fetch("/api/dns/flush", {method:"POST"});
+    const r = await fetch("/api/dns/flush", {method:"POST", headers:{"content-type":"application/json"}});
     const d = await r.json();
     if(!r.ok) throw new Error(d.error || r.status);
     b.textContent = `flushed ${d.cleared} entries`;
@@ -3579,7 +3579,7 @@ $("ech-probe").addEventListener("click", async ()=>{
   b.disabled = true;
   say($("ech-status"), "probing every enabled upstream…");
   try {
-    const r = await fetch("/api/dns/ech-probe", {method:"POST"});
+    const r = await fetch("/api/dns/ech-probe", {method:"POST", headers:{"content-type":"application/json"}});
     const d = await r.json();
     if(!r.ok) throw new Error(d.error || r.status);
     say($("ech-status"), `${d.answered} upstream(s) answered`);
@@ -3743,7 +3743,7 @@ $("sl-update").addEventListener("click", async ()=>{
   const b = $("sl-update");
   b.disabled = true; b.textContent = "updating… (downloads uBO, ~30 s)";
   try {
-    const r = await fetch("/api/scriptlets/update", {method:"POST"});
+    const r = await fetch("/api/scriptlets/update", {method:"POST", headers:{"content-type":"application/json"}});
     const d = await r.json();
     if(!r.ok) throw new Error(d.error || r.status);
     b.textContent = `updated — ${d.loaded} resources`;

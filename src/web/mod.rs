@@ -177,17 +177,18 @@ impl Admin {
             return res;
         }
 
-        // A page of another site can post any other content type here without
-        // being asked first, and could keep the one capture to itself.
+        // A page of another site can post any other content type here without the
+        // browser asking first, and could change settings or save a login.
         let is_json = req
             .headers()
             .get(hyper::header::CONTENT_TYPE)
             .is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
 
         match (&method, path.as_str()) {
-            (&Method::POST, "/api/capture") if !is_json => {
-                text_status(StatusCode::UNSUPPORTED_MEDIA_TYPE, "send application/json")
-            }
+            (&Method::POST, _) if !is_json => json_status(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                json!({"error": "send content-type: application/json"}),
+            ),
             (&Method::GET, "/") => html(dashboard()),
             (&Method::GET, "/api/stream") => {
                 sse_stream(self.state.clone(), self.web_server_listen.clone())
@@ -452,33 +453,45 @@ mod tests {
         Request::builder()
             .method(Method::POST)
             .uri(path)
+            .header("content-type", "application/json")
             .body(Full::new(Bytes::from(body.to_string())))
             .unwrap()
     }
 
-    fn start_capture(filter: &str) -> Request<Full<Bytes>> {
-        let mut req = post("/api/capture", filter);
-        req.headers_mut().insert("content-type", "application/json".parse().unwrap());
-        req
+    #[tokio::test]
+    async fn a_post_that_another_site_could_send_changes_nothing() {
+        let admin = admin(&[], Arc::new(CannedDownloader("")));
+        let before = admin.tester.enabled();
+        let body = format!(r#"{{"enabled":{}}}"#, !before);
+        for content_type in [None, Some("text/plain"), Some("text/plain; application/json")] {
+            let mut req = post("/api/tester/config", &body);
+            req.headers_mut().remove("content-type");
+            if let Some(t) = content_type {
+                req.headers_mut().insert("content-type", t.parse().unwrap());
+            }
+            let resp = admin.route(req).await;
+            assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE, "{content_type:?}");
+        }
+        assert_eq!(admin.tester.enabled(), before);
+        admin.route(post("/api/tester/config", &body)).await;
+        assert_eq!(admin.tester.enabled(), !before, "the dashboard still can");
     }
 
     #[tokio::test]
     async fn only_one_page_captures_at_a_time() {
         let admin = admin(&[], Arc::new(CannedDownloader("")));
-        let plain = admin.route(post("/api/capture", "{}")).await;
-        assert_eq!(plain.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        let bad = admin.route(start_capture(r#"{"site":"a b"}"#)).await;
+        let bad = admin.route(post("/api/capture", r#"{"site":"a b"}"#)).await;
         assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 
-        let mut first = admin.route(start_capture("{}")).await;
+        let mut first = admin.route(post("/api/capture", "{}")).await;
         assert_eq!(first.status(), StatusCode::OK);
-        let second = admin.route(start_capture("{}")).await;
+        let second = admin.route(post("/api/capture", "{}")).await;
         assert_eq!(second.status(), StatusCode::CONFLICT);
         assert!(body_json(second).await["error"].as_str().unwrap().contains("already capturing"));
         assert!(first.body_mut().frame().await.is_some(), "the first one keeps going");
 
         drop(first);
-        let again = admin.route(start_capture("{}")).await;
+        let again = admin.route(post("/api/capture", "{}")).await;
         assert_eq!(again.status(), StatusCode::OK, "the place is free at once");
     }
 
