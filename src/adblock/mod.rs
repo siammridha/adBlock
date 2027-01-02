@@ -2,6 +2,7 @@
 //! behind it.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -878,7 +879,10 @@ impl AdBlocker {
         {
             if on.keep_csp {
                 csp::open_headers(&mut parts.headers, &self.ours(url, &on));
-            } else if !self.page_script(&on, self.rules_to_inject(url, &on).as_ref()).js.is_empty() {
+            } else if on.runtime
+                || on.blurring()
+                || !self.page_script(&on, self.rules_to_inject(url, &on).as_ref()).js.is_empty()
+            {
                 csp::loosen_headers(&mut parts.headers);
             }
         }
@@ -947,15 +951,12 @@ impl AdBlocker {
         let procedural = rules.filter(|_| on.cosmetic).and_then(PageRules::procedural).unwrap_or_default();
         // Not a filter rule but the same kind of edit: a script Adblock puts
         // into the page, on Adblock's own switch. The caller never asks for it.
-        let blur = match on.blurring() {
-            true => rewrite::blur_runtime(on),
-            false => String::new(),
-        };
+        let blur = on.blurring().then(|| rewrite::blur_runtime(on));
         let js = [
             scriptlets.as_ref().map_or("", |i| i.js.as_str()),
             procedural.as_str(),
             runtime,
-            blur.as_str(),
+            blur.as_deref().unwrap_or_default(),
         ]
         .into_iter()
         .filter(|part| !part.is_empty())
@@ -981,7 +982,8 @@ impl AdBlocker {
         // back into the page, so a mangled character just means one rule misses.
         let mut css = match cosmetic {
             Some(page) => {
-                let (classes, ids) = rewrite::html_classes_and_ids(&String::from_utf8_lossy(body));
+                let html = String::from_utf8_lossy(body);
+                let (classes, ids) = rewrite::html_classes_and_ids(&html);
                 page.css(&classes, &ids)
             }
             None => String::new(),
@@ -1219,7 +1221,7 @@ struct PageRules {
 }
 
 impl PageRules {
-    fn css(&self, classes: &[String], ids: &[String]) -> String {
+    fn css(&self, classes: &[impl AsRef<str>], ids: &[impl AsRef<str>]) -> String {
         let PageRules { rules, found } = self;
         let mut selectors: std::collections::BTreeSet<String> =
             found.hide_selectors.iter().cloned().collect();
@@ -1510,16 +1512,19 @@ fn save_cached_engine(path: &Path, key: u64, engine: Arc<Engine>) {
     // The write below is the slow part; a replaced engine need not outlive it.
     drop(engine);
     let started = std::time::Instant::now();
-    let mut buf = key.to_le_bytes().to_vec();
-    buf.extend_from_slice(&body);
     // Write beside the target and rename, so an interrupted write leaves the
     // previous cache in place instead of a half-written one.
     let tmp = path.with_extension(format!("{key:x}.tmp"));
-    let written = std::fs::write(&tmp, &buf).and_then(|()| std::fs::rename(&tmp, path));
+    let written = std::fs::File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(&key.to_le_bytes())?;
+            file.write_all(&body)
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
     match written {
         Ok(()) => tracing::info!(
             path = %path.display(),
-            bytes = buf.len(),
+            bytes = size_of_val(&key) + body.len(),
             ms = started.elapsed().as_millis(),
             "engine cached"
         ),

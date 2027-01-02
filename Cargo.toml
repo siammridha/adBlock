@@ -55,6 +55,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 hickory-proto = "0.26"
 lru = "0.19"
+# Finds the next place a tag or a name could start in a page, many bytes at a time.
+memchr = "2"
 
 # Server-side picture blur: runs the person detector on the way through
 # instead of in the visitor's browser. ort (ONNX Runtime bindings) with
