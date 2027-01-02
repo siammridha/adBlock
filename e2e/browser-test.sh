@@ -84,6 +84,12 @@ second() { curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST "$ADMIN/api/captu
   -H 'content-type: application/json' -d '{}'; }
 dashboard open "$ADMIN/" >/dev/null
 dashboard eval "document.querySelector('[data-pane=pane-requests]').click()" >/dev/null
+# A quiet proxy has no rows to show, and a new one takes a moment to be drawn.
+curl -s -m 5 -o /dev/null -x "$PROXY" http://example.com/
+for _ in $(seq 20); do
+  [ "$(dashboard eval "!!document.querySelector('#rq-log .vrow')")" = true ] && break
+  sleep 0.25
+done
 check "a live log row opens nothing" "true false" \
   "$(dashboard eval "(()=>{const r=document.querySelector('#rq-log .vrow');r?.click();return !!r+' '+document.getElementById('drawer').classList.contains('open')})()")"
 dashboard click "#cap-btn" >/dev/null
