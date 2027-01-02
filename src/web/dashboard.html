@@ -206,7 +206,7 @@
   tr.st-warn td { background:rgba(249,115,22,.07); }
   tr.st-err td  { background:rgba(239,68,68,.08); }
   #errors td    { background:rgba(239,68,68,.06); }
-  /* error rows expand like request rows: full message + occurrence times */
+  /* error rows expand in place: full message + occurrence times */
   #errors tr.err { cursor:pointer; }
   #errors tr.err:hover td { background:var(--panel2); }
   #errors tr.rq-detail td { background:var(--panel2); }
@@ -217,15 +217,13 @@
   .rq-detail pre { margin:0; padding:8px 10px; background:var(--bg); border:1px solid var(--border);
     border-radius:6px; max-height:240px; overflow:auto; white-space:pre-wrap; word-break:break-all;
     font:12px/1.45 ui-monospace,Menlo,Consolas,monospace; color:var(--fg); }
-  /* network-tab detail: general info, then request | response side by side */
+  /* a list of names and values, above the sections */
   .rq-detail .gen { display:grid; grid-template-columns:90px 1fr; gap:2px 12px;
     margin-bottom:4px; }
   .rq-detail .gen .gl { color:var(--muted); font-size:10px; text-transform:uppercase;
     letter-spacing:.06em; padding-top:2px; }
   .rq-detail .gen .gv { word-break:break-all;
     font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; }
-  .rq-detail .cols { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr));
-    gap:0 16px; }
   /* tab bar: Requests is home; everything else lives one click away */
   .tabs { display:flex; gap:4px; border-bottom:1px solid var(--border); }
   .tabs .tab { background:none; border:none; border-bottom:2px solid transparent;
@@ -242,8 +240,7 @@
   /* ---- virtual logs: fixed-height rows drawn only within the viewport ---- */
   /* A tall spacer (.vinner) holds the full height; only ~1 screen of rows is
      ever in the DOM, positioned by transform. DNS rows are one clipped line;
-     request rows are taller so the URL can wrap. Full request/response detail
-     opens in the drawer, not inline. */
+     request rows are taller so the URL can wrap. */
   .vhead, .vrow { display:grid; align-items:center; gap:10px; padding:0 8px; }
   .rqcols  { grid-template-columns:108px 66px 72px 104px minmax(0,1fr) 74px; }
   .dnscols { grid-template-columns:84px 76px minmax(0,1.1fr) 50px minmax(0,1.1fr) 150px 40px 74px; }
@@ -287,14 +284,13 @@
   .vrow .act { text-align:right; }
   .vrow .domcell { display:flex; align-items:center; gap:6px; overflow:hidden; min-width:0; }
   .vrow .domcell .dom { overflow:hidden; text-overflow:ellipsis; }
-  /* ---- request detail drawer: fetched on demand when a row is clicked ---- */
+  /* ---- drawer: one captured request in full ---- */
   .drawer-back { position:fixed; inset:0; background:rgba(0,0,0,.4); z-index:60; display:none; }
   .drawer-back.open { display:block; }
-  .drawer { position:fixed; top:0; right:0; height:100%; width:min(620px,94vw); z-index:61;
+  .drawer { position:fixed; top:0; right:0; height:100%; width:min(1100px,94vw); z-index:61;
     background:var(--panel); border-left:1px solid var(--border); box-shadow:-10px 0 30px rgba(0,0,0,.4);
     transform:translateX(100%); transition:transform .18s ease; display:flex; flex-direction:column; }
   .drawer.open { transform:none; }
-  .drawer.wide { width:min(1100px,94vw); }
   .drawer-head { display:flex; align-items:center; gap:10px; padding:12px 16px;
     border-bottom:1px solid var(--border); flex-shrink:0; }
   .drawer-head .dt { font-size:13px; font-weight:600; text-transform:uppercase; letter-spacing:.06em;
@@ -302,15 +298,7 @@
   .drawer-head .drawer-copy { margin-left:auto; }
   .drawer-body { padding:14px 16px; overflow:auto; flex:1; }
   .drawer-body .rq-detail { font-size:12px; }
-  /* skeleton shimmer: shown in the drawer while a request's detail loads */
-  .skel { display:block; border-radius:6px;
-    background:linear-gradient(90deg,var(--panel2) 25%,var(--border) 37%,var(--panel2) 63%);
-    background-size:400% 100%; animation:skel 1.2s ease-in-out infinite; }
-  .skel-line { height:11px; margin:7px 0; }
-  .skel-box { height:120px; margin:2px 0; }
-  @keyframes skel { 0%{background-position:100% 50%} 100%{background-position:0 50%} }
-  @media (prefers-reduced-motion: reduce){ .skel{ animation:none } }
-  /* a section label carrying its "decompress"/"copy" controls on the right */
+  /* a section label carrying its controls on the right */
   .rq-detail .lbl.row { display:flex; align-items:center; gap:8px; }
   .rq-detail .lbl .tools { margin-left:auto; display:flex; align-items:center; gap:6px; }
   /* ---- capture ---- */
@@ -329,7 +317,7 @@
   .vrow .cap-tag.chg { color:var(--blocked); border-color:rgba(249,115,22,.35); }
   .rq-detail ins { background:rgba(34,197,94,.22); text-decoration:none; }
   .rq-detail del { background:rgba(239,68,68,.25); }
-  .drawer.wide .rq-detail pre { max-height:420px; }
+  .drawer .rq-detail pre { max-height:420px; }
   .rq-detail .tools button.on { border-color:var(--accent); color:var(--accent); }
   .rq-detail .tools .hint, .rq-detail .tools a { text-transform:none; letter-spacing:0; }
   .cap-gap { background:none; border:1px dashed var(--border); color:var(--muted); font-size:11px; padding:0 8px; }
@@ -1236,8 +1224,7 @@
 </main>
 </div>
 
-<!-- request detail drawer: the captured headers/bodies are fetched on demand
-     (GET /api/request?seq=…) the first time a request row is opened. -->
+<!-- one captured request in full -->
 <div class="drawer-back" id="drawer-back"></div>
 <aside class="drawer" id="drawer">
   <div class="drawer-head">
@@ -2282,7 +2269,7 @@ function makeVirtualList(scroller, render, onNearBottom, rowH, onTop){
 
 // ==== request log ==========================================================
 let rqAll = [];             // loaded records, newest-first
-const rqBySeq = new Map();  // seq → record (dedup + drawer/attach lookup)
+const rqBySeq = new Map();  // seq → record (dedup + live updates)
 let rqOldest = null;        // smallest seq pulled from history (paging cursor)
 let rqDone = false, rqLoading = false;
 let rqQuery = "";
@@ -2392,8 +2379,7 @@ function rqRender(rec, el){
   let tint = "";
   if(s!==0) tint = s<300?"st-ok":s<400?"st-info":s<500?"st-warn":"st-err";
   else if(rec.kind!=="tunnel") tint = "st-err";
-  el.className = "vrow click rqcols" + (tint ? " " + tint : "");
-  el.dataset.seq = rec.seq;
+  el.className = "vrow rqcols" + (tint ? " " + tint : "");
   el.innerHTML = rqRowHTML(rec);
 }
 
@@ -2437,13 +2423,12 @@ function onLiveRequest(rec){
     rqSync();
   }
 }
-function onLiveAttach(a){
-  const rec = rqBySeq.get(a.seq);
+function onLiveInjected(i){
+  const rec = rqBySeq.get(i.seq);
   if(!rec) return;
-  rec[a.slot] = a.text;
-  rec._detail = true; // captures now live in memory; no fetch needed
-  if(rqDrawerSeq === a.seq) renderDrawer(rec);
-  rqVL.redraw(); // a scriptlet/ech annotation may have landed on a visible row
+  rec.scriptlets = i.scriptlets;
+  rec.injected = i.blur;
+  rqVL.redraw();
 }
 // A tunnel finished: flip its row from OPEN to CLOSED. Live only — a row
 // reloaded from the request log has no close time and stays OPEN.
@@ -2460,46 +2445,19 @@ function rqFlush(){
   rqSync(); rqChip(); rqVL.toTop();
 }
 
-// ---- detail drawer (fetched on demand) ------------------------------------
-let rqDrawerSeq = null;
-function hasCaptures(rec){
-  return !!(rec.req_headers || rec.resp_headers || rec.req_body || rec.resp_body
-    || rec.scriptlets || rec.injected);
-}
-function openDrawer(seq){
-  const rec = rqBySeq.get(seq);
-  if(!rec) return;
-  capLeave();
-  rqDrawerSeq = seq;
-  $("drawer").classList.add("open");
-  $("drawer-back").classList.add("open");
-  if(rec._detail || hasCaptures(rec)){ renderDrawer(rec); return; }
-  renderDrawer(rec, true); // spinner while the capture is fetched
-  fetch("/api/request?seq=" + seq).then(r=>r.json()).then(d=>{
-    for(const k of ["req_headers","resp_headers","req_body","resp_body","scriptlets","injected"])
-      if(d[k]) rec[k] = d[k];
-    rec._detail = true;
-    if(rqDrawerSeq === seq) renderDrawer(rec);
-  }).catch(()=>{ if(rqDrawerSeq === seq) renderDrawer(rec); });
-}
+// ---- drawer ---------------------------------------------------------------
 function closeDrawer(){
-  if(capOpen) $("drawer-body").replaceChildren();
+  $("drawer-body").replaceChildren();
   capLeave();
-  rqDrawerSeq = null;
   $("drawer").classList.remove("open");
   $("drawer-back").classList.remove("open");
 }
 // Copy the open drawer as plain text. Read back out of the DOM so whatever is
-// on screen is what gets copied — including a body that was decompressed.
+// on screen is what gets copied.
 function drawerText(){
   const c = $("drawer-body"), out = [];
   const gen = c.querySelectorAll(".gen > *");
   for(let i=0; i+1<gen.length; i+=2) out.push(gen[i].textContent + ": " + gen[i+1].textContent);
-  for(const [sel,label] of [[".qh","Request headers"], [".qb","Request body"],
-                            [".sh","Response headers"], [".sb","Response body"]]){
-    const pre = c.querySelector(sel);
-    if(pre) out.push("\n" + label + "\n" + pre.textContent);
-  }
   for(const pre of c.querySelectorAll("pre[data-label]"))
     out.push("\n" + pre.dataset.label + "\n" + pre.textContent);
   return out.join("\n");
@@ -2525,64 +2483,6 @@ $("drawer-x").addEventListener("click", closeDrawer);
 $("drawer-back").addEventListener("click", closeDrawer);
 document.addEventListener("keydown", e=>{ if(e.key === "Escape") closeDrawer(); });
 
-// Render the network-tab detail: general info, then request | response
-// (headers + body) side by side. `loading` swaps in skeleton blocks until the
-// captured data arrives. A compressed body shows a "decompress" button that
-// decodes it on demand (GET /api/request/body).
-function renderDrawer(d, loading){
-  const cell = $("drawer-body");
-  const st0 = d.kind==="failed" ? "failed (dropped)" : d.blocked_by ? "blocked (dropped)" : "—";
-  const gen = [["URL", d.url], ["Method", d.method], ["Status", d.status || st0],
-    ["Type", d.type], ["Time", fmtTime(d.ts_ms)]];
-  if(d.blocked_by) gen.push([d.kind==="tunnel" ? "Tunnel" : d.kind==="failed" ? "Error" : "Blocked by", d.blocked_by]);
-  if(d.scriptlets) gen.push(["Scriptlets", d.scriptlets]);
-  if(d.injected) gen.push(["Blur injected", d.injected]);
-  if(d.ech) gen.push(["SNI", "hidden — Encrypted Client Hello (ECH config from DNS)"]);
-
-  cell.innerHTML =
-    `<div class="rq-detail"><div class="gen"></div>`+
-    `<div class="cols">`+
-      `<div><div class="lbl row">Request headers<span class="tools qh-tools"></span></div><pre class="qh"></pre>`+
-           `<div class="lbl row">Request body<span class="tools qb-tools"></span></div><pre class="qb"></pre></div>`+
-      `<div><div class="lbl row">Response headers<span class="tools sh-tools"></span></div><pre class="sh"></pre>`+
-           `<div class="lbl row">Response body<span class="tools sb-tools"></span></div><pre class="sb"></pre></div>`+
-    `</div></div>`;
-  const g = cell.querySelector(".gen");
-  for(const [l,v] of gen){
-    const gl = document.createElement("span"); gl.className = "gl"; gl.textContent = l;
-    const gv = document.createElement("span"); gv.className = "gv"; gv.textContent = v;
-    if(l === "Status" && d.status) gv.style.color = statusColor(d.status);
-    if(l === "Blocked by") gv.style.color = "var(--blocked)";
-    if(l === "Error") gv.style.color = "var(--error)";
-    if(l === "Tunnel" && v.startsWith("excluded:")){
-      gv.textContent = "";
-      const pre = document.createElement("span");
-      pre.textContent = "excluded:"; pre.style.color = "var(--blocked)";
-      gv.append(pre, document.createTextNode(v.slice(9)));
-    }
-    g.append(gl, gv);
-  }
-
-  if(loading){
-    cell.querySelector(".qh").innerHTML = skelLines(3);
-    cell.querySelector(".sh").innerHTML = skelLines(3);
-    cell.querySelector(".qb").innerHTML = skelBox();
-    cell.querySelector(".sb").innerHTML = skelBox();
-    return;
-  }
-
-  const none = d.kind==="failed" ? "(no response — upstream failed)"
-    : d.blocked_by ? "(request dropped — never sent upstream)" : "(none)";
-  cell.querySelector(".qh").textContent = d.req_headers || "(none)";
-  cell.querySelector(".sh").textContent = d.resp_headers || none;
-  fillBody(d.seq, "req", cell.querySelector(".qb"), cell.querySelector(".qb-tools"), d.req_body || "(empty)");
-  fillBody(d.seq, "resp", cell.querySelector(".sb"), cell.querySelector(".sb-tools"),
-    d.resp_body || (d.blocked_by ? none : "(empty)"));
-
-  // One copy button per section, copying just that block as it stands.
-  for(const s of ["qh","qb","sh","sb"]) addCopyBtn(cell.querySelector("."+s), cell.querySelector("."+s+"-tools"));
-}
-
 // Copy control for a single headers/body block. Skipped when the block holds
 // only a placeholder like "(none)" — nothing worth copying.
 function addCopyBtn(pre, tools){
@@ -2594,65 +2494,7 @@ function addCopyBtn(pre, tools){
   tools.appendChild(btn);
 }
 
-function skelLines(n){
-  let s = "";
-  for(let i=0;i<n;i++) s += `<span class="skel skel-line" style="width:${60+Math.floor(Math.random()*35)}%"></span>`;
-  return s;
-}
-function skelBox(){ return `<span class="skel skel-box"></span>`; }
-
-// A compressed or binary body is stored as a short placeholder; the raw bytes
-// stay on the backend and are decoded (by Stats) only when this button is
-// clicked. A compressed body offers "decompress"; an already-binary body offers
-// "view bytes".
-const COMPRESSED_RE = /^\[compressed body — /;
-const BINARY_RE = /^\[binary body — /;
-function fillBody(seq, slot, pre, tools, text){
-  pre.textContent = text;
-  tools.textContent = "";
-  const compressed = COMPRESSED_RE.test(text);
-  const binary = BINARY_RE.test(text);
-  if(!compressed && !binary) return;
-  const btn = document.createElement("button");
-  btn.className = "ghost mini";
-  btn.textContent = compressed ? "decompress" : "view bytes";
-  btn.addEventListener("click", ()=>decompressBody(seq, slot, pre, btn));
-  tools.appendChild(btn);
-}
-// Stats decodes the body and returns either JSON text (a text body) or the raw
-// decoded bytes as application/octet-stream (a binary body). We tell them apart
-// by content-type and only *render* the result — no decoding happens here.
-function decompressBody(seq, slot, pre, btn){
-  btn.disabled = true; btn.textContent = "decompressing…";
-  fetch(`/api/request/body?seq=${seq}&slot=${slot}`).then(async r=>{
-    const ct = r.headers.get("content-type") || "";
-    if(ct.includes("application/json")){
-      const j = await r.json();
-      if(typeof j.text === "string"){ pre.textContent = j.text; btn.remove(); }
-      else { btn.disabled = false; btn.textContent = "retry"; btn.title = j.error || "decode failed"; }
-      return;
-    }
-    const buf = await r.arrayBuffer();
-    showBinaryBody(seq, slot, pre, btn, new Uint8Array(buf));
-  }).catch(e=>{ btn.disabled = false; btn.textContent = "retry"; btn.title = String(e); });
-}
-
-// A binary body arrived as real bytes. Offer a download and show a hex preview.
-function showBinaryBody(seq, slot, pre, btn, bytes){
-  const tools = btn.parentNode;
-  btn.remove();
-  const blob = new Blob([bytes], {type:"application/octet-stream"});
-  const dl = document.createElement("a");
-  dl.className = "ghost mini";
-  dl.textContent = "download";
-  dl.href = URL.createObjectURL(blob);
-  dl.download = `body-${slot}-${seq}.bin`;
-  tools.appendChild(dl);
-  pre.textContent = `[binary body — ${bytes.length} bytes]\n\n` + hexDump(bytes, 4096);
-}
-
-// Classic offset | hex | ascii dump of up to `max` bytes. Pure rendering of
-// bytes the server already decoded.
+// Classic offset | hex | ascii dump of up to `max` bytes.
 function hexDump(bytes, max){
   const n = Math.min(bytes.length, max);
   let out = "";
@@ -2673,12 +2515,9 @@ function hexDump(bytes, max){
   return out;
 }
 
-// Row clicks: the block button toggles a filter; anywhere else opens the drawer.
 $("rq-log").addEventListener("click", e=>{
   const btn = e.target.closest(".rq-block");
-  if(btn){ e.stopPropagation(); rqBlockClick(btn); return; }
-  const row = e.target.closest(".vrow");
-  if(row && row.dataset.seq) openDrawer(+row.dataset.seq);
+  if(btn) rqBlockClick(btn);
 });
 async function rqBlockClick(btn){
   const host = btn.dataset.host, blocked = btn.dataset.blocked === "1";
@@ -3075,7 +2914,6 @@ function capLeave(){
   for(const u of capUrls) URL.revokeObjectURL(u);
   for(const f of capFonts) document.fonts.delete(f);
   capUrls = []; capFonts = [];
-  $("drawer").classList.remove("wide");
 }
 function capUrl(blob){ const u = URL.createObjectURL(blob); capUrls.push(u); return u; }
 const capBlob = (b, type) => new Blob(b.chunks, {type});
@@ -3244,8 +3082,8 @@ const CAP_OUTCOMES = { forwarded:"complete", blocked:"blocked", failed:"failed",
   unfinished:"not finished when the capture stopped" };
 async function capDrawer(it){
   capLeave();
-  rqDrawerSeq = null; capOpen = it;
-  $("drawer").classList.add("open", "wide");
+  capOpen = it;
+  $("drawer").classList.add("open");
   $("drawer-back").classList.add("open");
   const root = capEl("div", "rq-detail"), gen = capEl("div", "gen");
   root.append(gen);
@@ -3935,14 +3773,14 @@ $("sl-update").addEventListener("click", async ()=>{
 
 // ---- live stream ----------------------------------------------------------
 // One SSE connection replaces the old 2 s polls. The server pushes stats /
-// request / attach / event frames only while this page is connected; nothing
+// request / injected / event frames only while this page is connected; nothing
 // is buffered for us while we're away. EventSource reconnects on its own, and
 // each reconnect simply resumes from "now" — existing rows stay put.
 const es = new EventSource("/api/stream");
 es.addEventListener("stats", e => renderStats(JSON.parse(e.data)));
 es.addEventListener("event", e => handleEvent(JSON.parse(e.data)));
 es.addEventListener("request", e => onLiveRequest(JSON.parse(e.data)));
-es.addEventListener("attach", e => onLiveAttach(JSON.parse(e.data)));
+es.addEventListener("injected", e => onLiveInjected(JSON.parse(e.data)));
 es.addEventListener("closed", e => onLiveClosed(JSON.parse(e.data)));
 es.addEventListener("dns", e => onLiveDns(JSON.parse(e.data)));
 es.onerror = () => {

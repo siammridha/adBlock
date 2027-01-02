@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
@@ -14,9 +14,7 @@ use crate::stats::persist::OverrideStore;
 use history::{History, Metric};
 
 pub mod api;
-mod capture;
 pub mod config;
-mod decode;
 mod errors;
 pub mod error;
 mod exclude;
@@ -28,12 +26,9 @@ mod recording;
 
 use errors::ErrorLog;
 pub use config::LoggingConfig;
-pub use decode::BodyDecode;
 pub use exclude::{StatsExclusionCommand, StatsExclusions};
 use logs::RotatingLog;
-pub use records::{
-    CaptureSlot, DnsOutcome, DnsRecord, RequestDetail, RequestKind, RequestRecord, UiMsg,
-};
+pub use records::{DnsOutcome, DnsRecord, RequestKind, RequestRecord, UiMsg};
 use recording::Recorder;
 pub use recording::{CaptureError, CaptureFacts, CaptureStream, Outcome, Recording};
 
@@ -155,7 +150,6 @@ pub struct SharedState {
     next_seq: AtomicU64,
     errors: ErrorLog,
     request_log: Option<RotatingLog>,
-    request_detail: Option<RotatingLog>,
     query_log: Option<RotatingLog>,
     settings_store: Option<OverrideStore<StatsOverrides>>,
     log_rotate_hours: std::sync::atomic::AtomicU32,
@@ -176,7 +170,6 @@ impl SharedState {
             next_seq: AtomicU64::new(1),
             errors: ErrorLog::memory(),
             request_log: None,
-            request_detail: None,
             query_log: None,
             settings_store: None,
             log_rotate_hours: std::sync::atomic::AtomicU32::new(DEFAULT_LOG_ROTATE_HOURS),
@@ -213,18 +206,15 @@ impl SharedState {
         self.history.set_retention_hours(retention);
         self.log_rotate_hours = std::sync::atomic::AtomicU32::new(rotate);
         self.request_log = Some(RotatingLog::open(logs.join("request-log.jsonl"), rotate));
-        self.request_detail = Some(RotatingLog::open(logs.join("request-detail.jsonl"), rotate));
         self.query_log = Some(RotatingLog::open(logs.join("query-log.jsonl"), rotate));
-        // A seq is a row's identity in the UI and the key the detail sidecar is
-        // looked up by, but the counter only lives in this process. Restarting
-        // from 1 would hand out seqs the logs already contain, and a detail
-        // fetch would then match an earlier run's request. Resume above what is
-        // already on disk. Records are appended in seq order, so the newest line
-        // carries the highest seq.
-        let on_disk = [&self.request_log, &self.request_detail, &self.query_log]
+        // A seq is a row's identity in the UI, but the counter only lives in this
+        // process. Restarting from 1 would hand out seqs the logs already contain.
+        // Resume above what is already on disk. Records are appended in seq
+        // order, so the newest line carries the highest seq.
+        let on_disk = [&self.request_log, &self.query_log]
             .into_iter()
             .flatten()
-            .filter_map(|log| line_seq(&log.find(|_| true)?))
+            .filter_map(|log| line_seq(log.page(None, 1, line_seq).first()?))
             .max()
             .unwrap_or(0);
         self.next_seq = AtomicU64::new(on_disk + 1);
@@ -277,10 +267,7 @@ impl SharedState {
         }
         if let Some(h) = change.log_rotate_hours {
             self.log_rotate_hours.store(h, Ordering::Relaxed);
-            for log in [&self.request_log, &self.request_detail, &self.query_log]
-                .into_iter()
-                .flatten()
-            {
+            for log in [&self.request_log, &self.query_log].into_iter().flatten() {
                 log.set_rotate_hours(h);
             }
         }
@@ -416,8 +403,7 @@ impl SharedState {
         }
     }
 
-    /// Open a tunnel record. A tunnel never carries captured bodies, so the
-    /// caller keeps the exchange only to report the close.
+    /// Open a tunnel record. The caller keeps the exchange to report the close.
     pub fn record_tunnel(
         self: &Arc<Self>,
         facts: RequestFacts<'_>,
@@ -426,11 +412,9 @@ impl SharedState {
         self.begin(RequestKind::Tunnel, facts, 0, attribution.to_string(), false)
     }
 
-    // Open a request record. The lean line lands in the request log now; the
-    // heavy captures accumulate on the returned `Exchange` and flush to the
-    // detail sidecar when it drops. The exchange stays inert (captures nothing,
-    // broadcasts nothing) when logging is off, or when nothing would consume the
-    // record — no live dashboard and no persistence.
+    // Open a request record. The exchange stays inert (broadcasts nothing) when
+    // logging is off, or when nothing would consume the record — no live
+    // dashboard and no persistence.
     fn begin(
         self: &Arc<Self>,
         kind: RequestKind,
@@ -442,7 +426,7 @@ impl SharedState {
         let live = self.ui_connected();
         let persist = self.request_log.is_some();
         if !self.log_requests || (!live && !persist) || self.stats_excluded(facts.host) {
-            return Exchange { state: self.clone(), seq: 0, live: false, captures: None };
+            return Exchange { state: self.clone(), seq: 0, live: false };
         }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let record = RequestRecord {
@@ -455,7 +439,6 @@ impl SharedState {
             url: facts.url.to_string(),
             blocked_by,
             ech,
-            ..Default::default()
         };
         if let Some(log) = &self.request_log {
             if let Ok(line) = serde_json::to_string(&record) {
@@ -463,21 +446,9 @@ impl SharedState {
             }
         }
         if live {
-            let _ = self.ui.send(UiMsg::Request(Arc::new(record.clone())));
+            let _ = self.ui.send(UiMsg::Request(Arc::new(record)));
         }
-        Exchange { state: self.clone(), seq, live, captures: Some(Mutex::new(record)) }
-    }
-
-    fn attach(&self, seq: u64, slot: CaptureSlot, text: String) {
-        let _ = self.ui.send(UiMsg::Attach { seq, slot, text: text.into() });
-    }
-
-    fn persist_detail(&self, record: &RequestRecord) {
-        let Some(log) = &self.request_detail else { return };
-        let Some(detail) = RequestDetail::from_record(record) else { return };
-        if let Ok(line) = serde_json::to_string(&detail) {
-            log.append(record.ts_ms, &line);
-        }
+        Exchange { state: self.clone(), seq, live }
     }
 
     /// A page of persisted request records, newest first. `before` is the
@@ -489,47 +460,6 @@ impl SharedState {
             .iter()
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect()
-    }
-
-    /// The captured headers/bodies/scriptlets for one request, fetched on
-    /// demand. Returns an empty detail (only the seq) when nothing was captured.
-    ///
-    /// The raw compressed prefixes are left out: they are large, and the only
-    /// thing that reads them is [`decode_captured_body`](Self::decode_captured_body).
-    /// The display bodies carry a `[compressed body — …]` placeholder instead,
-    /// which is what tells a caller a decode is on offer.
-    pub fn request_detail(&self, seq: u64) -> RequestDetail {
-        RequestDetail {
-            req_body_raw: String::new(),
-            resp_body_raw: String::new(),
-            ..self.stored_detail(seq)
-        }
-    }
-
-    fn stored_detail(&self, seq: u64) -> RequestDetail {
-        let found = self.request_detail.as_ref().and_then(|log| {
-            log.find(|l| line_seq(l) == Some(seq))
-                .and_then(|l| serde_json::from_str(&l).ok())
-        });
-        found.unwrap_or(RequestDetail { seq, ..Default::default() })
-    }
-
-    /// Decompress one captured body on demand. `slot` is `req` or `resp`. Stats
-    /// owns the stored capture, so it owns turning the raw compressed prefix
-    /// back into text; the web app renders whatever variant comes back.
-    pub fn decode_captured_body(&self, seq: u64, slot: &str) -> BodyDecode {
-        let detail = self.stored_detail(seq);
-        let raw = match slot {
-            "req" => detail.req_body_raw,
-            "resp" => detail.resp_body_raw,
-            _ => return BodyDecode::UnknownSlot,
-        };
-        if raw.is_empty() {
-            return BodyDecode::NoData;
-        }
-        // Stats owns the decode: it returns `Text` for text bodies and `Binary`
-        // (real bytes) for non-text ones. The web app only renders the result.
-        decode::decode_captured(&raw)
     }
 
     /// A page of persisted DNS query records, newest first. Cursor semantics
@@ -547,127 +477,33 @@ impl SharedState {
     }
 }
 
-// A single request in flight. It carries the captured artifacts (headers,
-// bodies, scriptlet names) as they land, streams each one live to a connected
-// dashboard, and — on drop — writes them to the detail sidecar so they can be
-// fetched on demand later. `captures` is `None` for an inert exchange, which
-// short-circuits every capture path.
+/// A request in the log whose row a later report can still update. Nothing
+/// reported here is persisted: the log line was already written, so this only
+/// updates a watching dashboard.
 pub struct Exchange {
     state: Arc<SharedState>,
     seq: u64,
     live: bool,
-    captures: Option<Mutex<RequestRecord>>,
 }
 
 impl Exchange {
-    /// Whether captured artifacts should be collected at all — true when the
-    /// record is live (a dashboard is watching) or being persisted for later
-    /// on-demand fetch. An inert exchange has none of either.
-    fn is_active(&self) -> bool {
-        self.captures.is_some()
-    }
-
-    /// How many bytes of a response body this exchange wants kept. Zero when
-    /// nothing is being captured, so a caller streaming a body knows to hold
-    /// none of it. The size limit is Stats' to set — it is what ends up in the
-    /// record.
-    pub fn response_body_cap(&self) -> usize {
-        match self.is_active() {
-            true => capture::RESP_BODY_CAP,
-            false => 0,
-        }
-    }
-
-    /// Store the request body. `prefix` is what the caller kept of a
-    /// `total`-byte body, as it arrived under `content_encoding` (the raw header
-    /// value, empty when there was none). Stats decides how it is stored.
-    pub fn capture_request_body(&self, prefix: &[u8], total: usize, content_encoding: &str) {
-        self.capture_body(
-            CaptureSlot::ReqBody,
-            CaptureSlot::ReqBodyRaw,
-            prefix,
-            total,
-            capture::REQ_BODY_CAP,
-            content_encoding,
-        );
-    }
-
-    /// Store the response body. See [`capture_request_body`](Self::capture_request_body).
-    pub fn capture_response_body(&self, prefix: &[u8], total: usize, content_encoding: &str) {
-        self.capture_body(
-            CaptureSlot::RespBody,
-            CaptureSlot::RespBodyRaw,
-            prefix,
-            total,
-            capture::RESP_BODY_CAP,
-            content_encoding,
-        );
-    }
-
-    fn capture_body(
-        &self,
-        disp: CaptureSlot,
-        raw: CaptureSlot,
-        prefix: &[u8],
-        total: usize,
-        cap: usize,
-        content_encoding: &str,
-    ) {
-        if !self.is_active() {
-            return;
-        }
-        let (body, packed) = capture::stored(prefix, total, cap, content_encoding);
-        self.attach(disp, || body);
-        // The raw prefix can be large; keep it off the live SSE stream and only
-        // in the record (and so the sidecar), where the decode endpoint reads it.
-        if let Some(packed) = packed {
-            self.attach_quiet(raw, || packed);
-        }
-    }
-
-    pub fn attach(&self, slot: CaptureSlot, text: impl FnOnce() -> String) {
-        let Some(captures) = &self.captures else { return };
-        let text = text();
-        if let Ok(mut record) = captures.lock() {
-            slot.apply(&mut record, text.clone());
-        }
+    /// Report the names of what Adblock put into the page.
+    pub fn injected(&self, scriptlets: String, blur: String) {
         if self.live {
-            self.state.attach(self.seq, slot, text);
+            let _ = self.state.ui.send(UiMsg::Injected { seq: self.seq, scriptlets, blur });
         }
     }
 
-    /// Like [`attach`](Self::attach) but keeps the value off the live SSE
-    /// stream — it lands only on the record (and so the persisted sidecar).
-    /// Used for the raw compressed body prefixes, which are large and only read
-    /// on demand by the decode endpoint.
-    /// Report that an open tunnel finished, `ms` after it opened. Nothing is
-    /// persisted — the row already exists in the log; this only updates a
-    /// watching dashboard.
+    /// Report that an open tunnel finished, `ms` after it opened.
     pub fn closed(&self, ms: u64) {
         if self.live {
             let _ = self.state.ui.send(UiMsg::Closed { seq: self.seq, ms });
         }
     }
-
-    pub fn attach_quiet(&self, slot: CaptureSlot, text: impl FnOnce() -> String) {
-        let Some(captures) = &self.captures else { return };
-        if let Ok(mut record) = captures.lock() {
-            slot.apply(&mut record, text());
-        }
-    }
-}
-
-impl Drop for Exchange {
-    fn drop(&mut self) {
-        let Some(captures) = &self.captures else { return };
-        if let Ok(record) = captures.lock() {
-            self.state.persist_detail(&record);
-        }
-    }
 }
 
 /// Pull the `seq` out of a raw JSONL log line without fully deserializing it —
-/// used to page and locate records by cursor.
+/// used to page records by cursor.
 fn line_seq(line: &str) -> Option<u64> {
     serde_json::from_str::<serde_json::Value>(line).ok()?.get("seq")?.as_u64()
 }
@@ -691,6 +527,7 @@ mod test_support {
             UiObserver {
                 rx: self.subscribe_ui(),
                 records: Vec::new(),
+                injected: Vec::new(),
                 dns: Vec::new(),
                 events: Vec::new(),
             }
@@ -699,10 +536,7 @@ mod test_support {
         /// Block until every queued log line has hit disk. Writes now happen on
         /// a background thread, so a test reading the files must wait first.
         pub fn flush_logs(&self) {
-            for log in [&self.request_log, &self.request_detail, &self.query_log]
-                .into_iter()
-                .flatten()
-            {
+            for log in [&self.request_log, &self.query_log].into_iter().flatten() {
                 log.flush();
             }
         }
@@ -711,6 +545,7 @@ mod test_support {
     pub struct UiObserver {
         rx: broadcast::Receiver<UiMsg>,
         records: Vec<RequestRecord>,
+        injected: Vec<(u64, String, String)>,
         dns: Vec<DnsRecord>,
         events: Vec<Event>,
     }
@@ -720,10 +555,8 @@ mod test_support {
             while let Ok(msg) = self.rx.try_recv() {
                 match msg {
                     UiMsg::Request(r) => self.records.push((*r).clone()),
-                    UiMsg::Attach { seq, slot, text } => {
-                        if let Some(r) = self.records.iter_mut().rev().find(|r| r.seq == seq) {
-                            slot.apply(r, text.to_string());
-                        }
+                    UiMsg::Injected { seq, scriptlets, blur } => {
+                        self.injected.push((seq, scriptlets, blur));
                     }
                     UiMsg::Closed { .. } => {}
                     UiMsg::Dns(d) => self.dns.push((*d).clone()),
@@ -735,6 +568,12 @@ mod test_support {
         pub fn records(&mut self) -> Vec<RequestRecord> {
             self.pump();
             self.records.clone()
+        }
+
+        /// Each page's `(seq, scriptlets, blur)`.
+        pub fn injected(&mut self) -> Vec<(u64, String, String)> {
+            self.pump();
+            self.injected.clone()
         }
 
         pub fn dns(&mut self) -> Vec<DnsRecord> {
@@ -773,10 +612,10 @@ mod tests {
     }
 
     #[test]
-    fn no_subscriber_means_no_recording_and_no_buffering() {
+    fn no_subscriber_means_no_recording() {
         let s = state();
         let ex = s.record_forwarded(doc("https://a.example/"), 200, false);
-        assert!(!ex.is_active(), "inert without a subscriber");
+        assert!(!ex.live, "inert without a subscriber");
         s.log_event(EventKind::Info, "dropped");
         let mut obs = s.observe();
         assert!(obs.records().is_empty());
@@ -820,59 +659,31 @@ mod tests {
     }
 
     #[test]
-    fn attaches_fold_onto_their_record() {
+    fn injected_names_reach_the_dashboard_under_their_records_seq() {
         let s = state();
         let mut obs = s.observe();
-        let a = s.record_forwarded(doc("https://a.example/"), 200, false);
+        s.record_forwarded(doc("https://a.example/"), 200, false);
         let b = s.record_forwarded(doc("https://b.example/"), 200, false);
-        let (sa, sb) = (a.seq, b.seq);
-        a.attach(CaptureSlot::ReqBody, || "body-a".into());
-        b.attach(CaptureSlot::RespHeaders, || "HTTP/1.1 200 OK".into());
-        a.attach(CaptureSlot::Scriptlets, || "set-constant.js, json-prune.js".into());
+        b.injected("set-constant.js, json-prune.js".into(), String::new());
 
-        let got = obs.records();
-        let ra = got.iter().find(|r| r.seq == sa).unwrap();
-        let rb = got.iter().find(|r| r.seq == sb).unwrap();
-        assert_eq!(ra.req_body, "body-a");
-        assert_eq!(ra.scriptlets, "set-constant.js, json-prune.js");
-        assert!(ra.resp_headers.is_empty());
-        assert_eq!(rb.resp_headers, "HTTP/1.1 200 OK");
+        assert_eq!(
+            obs.injected(),
+            [(b.seq, "set-constant.js, json-prune.js".to_string(), String::new())]
+        );
     }
 
     #[test]
-    fn capture_slots_name_real_serialized_record_fields() {
-        // Populate every slot so the lean serializer (which omits empty
-        // captures) still emits each key the dashboard's attach frames target.
-        let mut record = RequestRecord::default();
-        for slot in [
-            CaptureSlot::ReqBody,
-            CaptureSlot::RespBody,
-            CaptureSlot::ReqHeaders,
-            CaptureSlot::RespHeaders,
-            CaptureSlot::Scriptlets,
-        ] {
-            slot.apply(&mut record, "x".into());
-        }
-        let v = serde_json::to_value(&record).unwrap();
-        for slot in [
-            CaptureSlot::ReqBody,
-            CaptureSlot::RespBody,
-            CaptureSlot::ReqHeaders,
-            CaptureSlot::RespHeaders,
-            CaptureSlot::Scriptlets,
-        ] {
-            assert!(
-                v.get(slot.as_str()).is_some(),
-                "slot key '{}' names no field in the serialized record",
-                slot.as_str()
-            );
-        }
+    fn records_serialize_under_the_names_the_dashboard_reads() {
+        let v = serde_json::to_value(RequestRecord::default()).unwrap();
         assert!(v.get("type").is_some(), "the dashboard keys the type column on 'type'");
         assert_eq!(v["kind"], "forwarded", "kind serializes lowercase");
+    }
 
-        // And the lean line really does drop empty captures.
-        let lean = serde_json::to_value(RequestRecord::default()).unwrap();
-        assert!(lean.get("req_body").is_none(), "empty captures stay out of the list line");
+    #[test]
+    fn log_lines_with_fields_this_version_dropped_still_load() {
+        let old = r#"{"seq":7,"ts_ms":1,"url":"https://a.example/","req_body":"x","scriptlets":"y"}"#;
+        let r: RequestRecord = serde_json::from_str(old).unwrap();
+        assert_eq!((r.seq, r.url.as_str()), (7, "https://a.example/"));
     }
 
     #[test]
@@ -1038,13 +849,7 @@ mod tests {
             LoggingConfig { level: "info".into(), log_actions: true, log_requests: true, ..Default::default() };
         let s = Arc::new(SharedState::new(info, &logging).with_data_dir(&dir));
 
-        let ex = s.record_forwarded(doc("https://kept.example/"), 200, false);
-        // Persistence keeps the exchange active even with no dashboard, so its
-        // captures land in the detail sidecar for later on-demand fetch.
-        assert!(ex.is_active(), "persistence keeps the exchange capturing");
-        let seq = ex.seq;
-        ex.attach(CaptureSlot::ReqBody, || "hello-body".into());
-        drop(ex); // flushes the detail line
+        s.record_forwarded(doc("https://kept.example/"), 200, false);
         s.record_dns(DnsRecord {
             seq: 0,
             ts_ms: now_ms(),
@@ -1063,10 +868,6 @@ mod tests {
         let logs = dir.join("logs");
         let requests = std::fs::read_to_string(logs.join("request-log.jsonl")).unwrap();
         assert!(requests.contains("https://kept.example/"), "log: {requests}");
-        // The list line stays lean — the body lives only in the sidecar.
-        assert!(!requests.contains("hello-body"), "list line must not carry the body");
-        let detail = std::fs::read_to_string(logs.join("request-detail.jsonl")).unwrap();
-        assert!(detail.contains("hello-body"), "detail: {detail}");
         let queries = std::fs::read_to_string(logs.join("query-log.jsonl")).unwrap();
         assert!(queries.contains("kept-dns.example"), "log: {queries}");
 
@@ -1074,8 +875,6 @@ mod tests {
         let page = s.request_page(None, 100);
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].url, "https://kept.example/");
-        assert!(page[0].req_body.is_empty(), "the list record carries no body");
-        assert_eq!(s.request_detail(seq).req_body, "hello-body");
         assert_eq!(s.query_page(None, 100).len(), 1);
 
         let mut obs = s.observe();
@@ -1088,8 +887,8 @@ mod tests {
         );
     }
 
-    // A restart must not reissue seqs the logs already hold — a repeat would
-    // make the detail lookup for a new row return an older run's request.
+    // A restart must not reissue seqs the logs already hold — the dashboard
+    // would take a new row for one it already shows.
     #[test]
     fn seqs_resume_above_the_records_already_on_disk() {
         let dir = std::env::temp_dir().join("proxy-stats-seq-resume-test");
@@ -1103,10 +902,7 @@ mod tests {
             LoggingConfig { level: "info".into(), log_actions: true, log_requests: true, ..Default::default() };
 
         let s = Arc::new(SharedState::new(info(), &logging).with_data_dir(&dir));
-        let first = s.record_forwarded(doc("https://one.example/"), 200, false);
-        let first_seq = first.seq;
-        first.attach(CaptureSlot::ReqBody, || "first-run-body".into());
-        drop(first);
+        let first_seq = s.record_forwarded(doc("https://one.example/"), 200, false).seq;
         s.flush_logs();
 
         // Restart: a fresh state over the same data dir.
@@ -1121,10 +917,6 @@ mod tests {
             "",
         );
         assert!(second.seq > first_seq, "restart reissued seq {}", second.seq);
-        // A tunnel captures nothing, so its detail must come back empty rather
-        // than as whatever the previous run logged under that seq.
-        assert_eq!(s2.request_detail(second.seq).req_body, "");
-        assert_eq!(s2.request_detail(first_seq).req_body, "first-run-body");
     }
 
     #[test]
@@ -1245,7 +1037,7 @@ mod tests {
     }
 
     #[test]
-    fn an_inert_exchange_never_computes_or_attaches() {
+    fn an_inert_exchange_reports_nothing() {
         let info = StaticInfo {
             listen: String::new(),
             started: Instant::now(),
@@ -1256,9 +1048,9 @@ mod tests {
         ));
         let mut obs = s.observe();
         let ex = s.record_forwarded(doc("https://a.example/"), 200, false);
-        assert!(!ex.is_active(), "inert when log_requests is off");
-        ex.attach(CaptureSlot::ReqBody, || panic!("inert exchange must not render its text"));
+        ex.injected("set-constant.js".into(), String::new());
         assert!(obs.records().is_empty());
+        assert!(obs.injected().is_empty());
     }
 
     #[test]
@@ -1268,97 +1060,9 @@ mod tests {
             let _obs = s.observe();
             s.record_forwarded(doc("https://a.example/"), 200, false).seq
         };
-        assert!(!s.record_forwarded(doc("https://b.example/"), 200, false).is_active());
+        assert!(!s.record_forwarded(doc("https://b.example/"), 200, false).live);
         let _obs = s.observe();
         let second = s.record_forwarded(doc("https://c.example/"), 200, false).seq;
         assert!(second > first, "seq never reuses numbers across reconnects");
-    }
-
-    fn persisting_state(dir: &std::path::Path) -> Arc<SharedState> {
-        let info = StaticInfo {
-            listen: String::new(),
-            started: Instant::now(),
-        };
-        let logging =
-            LoggingConfig { level: "info".into(), log_actions: true, log_requests: true, ..Default::default() };
-        Arc::new(SharedState::new(info, &logging).with_data_dir(dir))
-    }
-
-    #[test]
-    fn compressed_capture_stores_placeholder_plus_decodable_raw() {
-        use flate2::{write::GzEncoder, Compression};
-        use std::io::Write;
-        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-        enc.write_all(b"console.log('hello world, compressed')").unwrap();
-        let gz = enc.finish().unwrap();
-
-        // A persisting state so the raw prefix (kept off the live stream) lands
-        // in the detail sidecar, where the decode endpoint reads it.
-        let dir = std::env::temp_dir().join("proxy-stats-capture-compressed-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let s = persisting_state(&dir);
-
-        let ex = s.record_forwarded(doc("https://a.example/app.js"), 200, false);
-        ex.capture_response_body(&gz, gz.len(), "gzip");
-        drop(ex); // flush the detail line
-        s.flush_logs();
-
-        let seq = s.request_page(None, 10)[0].seq;
-        let detail = s.request_detail(seq);
-        assert!(detail.resp_body.starts_with("[compressed body — gzip,"), "body: {}", detail.resp_body);
-        let BodyDecode::Text(text) = s.decode_captured_body(seq, "resp") else {
-            panic!("expected a decodable body");
-        };
-        assert_eq!(text, "console.log('hello world, compressed')");
-    }
-
-    #[test]
-    fn identity_binary_capture_keeps_decodable_raw_bytes() {
-        // An uncompressed (identity) binary body — e.g. a PNG — shows a
-        // placeholder inline but must keep its raw bytes so the decode endpoint
-        // can return them in full for a download / hex view.
-        let png: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x01, 0xff];
-
-        let dir = std::env::temp_dir().join("proxy-stats-capture-identity-binary-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let s = persisting_state(&dir);
-
-        let ex = s.record_forwarded(doc("https://a.example/logo.png"), 200, false);
-        ex.capture_response_body(png, png.len(), "");
-        drop(ex);
-        s.flush_logs();
-
-        let seq = s.request_page(None, 10)[0].seq;
-        let detail = s.request_detail(seq);
-        assert!(detail.resp_body.starts_with("[binary body —"), "body: {}", detail.resp_body);
-        let BodyDecode::Binary(bytes) = s.decode_captured_body(seq, "resp") else {
-            panic!("expected binary bytes back, not text/placeholder");
-        };
-        assert_eq!(bytes, png, "the full binary body must decode back");
-    }
-
-    #[test]
-    fn identity_text_body_keeps_no_raw_prefix() {
-        // Regression guard: a plain text identity body still shows inline with no
-        // raw sidecar (text bodies are unchanged by the binary work).
-        let dir = std::env::temp_dir().join("proxy-stats-capture-identity-text-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let s = persisting_state(&dir);
-
-        let ex = s.record_forwarded(doc("https://a.example/"), 200, false);
-        ex.capture_response_body(b"<html>plain</html>", 18, "");
-        drop(ex);
-        s.flush_logs();
-
-        let seq = s.request_page(None, 10)[0].seq;
-        let detail = s.request_detail(seq);
-        assert_eq!(detail.resp_body, "<html>plain</html>");
-        assert!(
-            matches!(s.decode_captured_body(seq, "resp"), BodyDecode::NoData),
-            "a text identity body keeps no raw prefix to decode"
-        );
     }
 }

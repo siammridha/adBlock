@@ -216,11 +216,10 @@ fake token. Credentials swaps it for the real one on the way out.
 site, whether the connection is HTTPS, and the headers. Credentials changes the
 `Authorization` header, leaves it alone, or answers that the request must not be sent.
 The Proxy then refuses it with a `403` and logs the reason. The copy of the
-headers for the log and for a capture is taken before the call, so it shows the fake
-token. The answer also says whether a token was put in, which is all a capture shows
-of it. Credentials also names
-the one path whose request body must not be logged, because the dashboard posts real
-tokens there.
+headers for a capture is taken before the call, so it shows the fake token. The
+answer also says whether a token was put in, which is all a capture shows of it.
+Credentials also names the one path whose request body must not be captured, because
+the dashboard posts real tokens there.
 
 **Exposes to the Web App:** APIs to list, add, change, switch on or off, and delete logins. A list never
 includes a real token.
@@ -272,10 +271,7 @@ a copy of the bytes of a WebSocket. It does not ask whether a capture is running
 **Owns internally:**
 
 - All log data and log files
-- Storage format, rotation, and retention — including the stored form of a
-  captured body: how much of it is kept, how one that cannot be shown inline is
-  described, and how it is packed to be decoded later. A caller hands over the
-  bytes it saw and the encoding they arrived under, and nothing else
+- Storage format, rotation, and retention
 - Aggregation and querying
 - Captures: checking the filter, allowing one at a time, unpacking bodies and
   WebSocket messages, and the format of the stream. A request that does not match is

@@ -8,7 +8,7 @@
 pub use super::error::{Error, Result};
 pub use super::history::Metric;
 pub use super::{
-    BodyDecode, CaptureError, CaptureFacts, CaptureSlot, CaptureStream, DnsOutcome, DnsRecord,
-    EventKind, Exchange, LoggingConfig, Outcome, Recording, RequestFacts, RequestKind, SharedState,
-    StaticInfo, StatsExclusionCommand, StatsExclusions, StatsOverrides, UiMsg,
+    CaptureError, CaptureFacts, CaptureStream, DnsOutcome, DnsRecord, EventKind, Exchange,
+    LoggingConfig, Outcome, Recording, RequestFacts, RequestKind, SharedState, StaticInfo,
+    StatsExclusionCommand, StatsExclusions, StatsOverrides, UiMsg,
 };

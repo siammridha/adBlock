@@ -51,9 +51,9 @@ fn ui_frame(msg: &UiMsg) -> Bytes {
             "request",
             &serde_json::to_value(&**r).expect("record serializes"),
         ),
-        UiMsg::Attach { seq, slot, text } => sse_frame(
-            "attach",
-            &json!({ "seq": seq, "slot": slot.as_str(), "text": &**text }),
+        UiMsg::Injected { seq, scriptlets, blur } => sse_frame(
+            "injected",
+            &json!({ "seq": seq, "scriptlets": scriptlets, "blur": blur }),
         ),
         UiMsg::Closed { seq, ms } => sse_frame("closed", &json!({ "seq": seq, "ms": ms })),
         UiMsg::Event(e) => sse_frame(

@@ -193,8 +193,6 @@ impl Admin {
                 sse_stream(self.state.clone(), self.web_server_listen.clone())
             }
             (&Method::GET, "/api/requests") => logs::requests_page(&self.state, &query),
-            (&Method::GET, "/api/request") => logs::request_detail(&self.state, &query),
-            (&Method::GET, "/api/request/body") => logs::request_body_decode(&self.state, &query),
             (&Method::GET, "/api/queries") => logs::queries_page(&self.state, &query),
             (&Method::GET, "/api/stats") => {
                 json_ok(stats_json(&self.state, &self.web_server_listen))
@@ -848,7 +846,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn log_endpoints_answer_with_page_and_detail_shapes() {
+    async fn log_endpoints_answer_with_the_page_shape() {
         let admin = admin(&[], Arc::new(CannedDownloader("")));
 
         // No data dir on the test state, so the pages are empty but well-formed.
@@ -859,29 +857,6 @@ mod tests {
             assert_eq!(v["records"].as_array().unwrap().len(), 0, "{path}");
             assert_eq!(v["done"], true, "{path}");
         }
-
-        // The detail endpoint echoes the seq even when nothing was captured.
-        let resp = admin.route(get("/api/request?seq=7")).await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(body_json(resp).await["seq"], 7);
-
-        // A detail request without a seq is a client error.
-        let resp = admin.route(get("/api/request")).await;
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
-    async fn body_decode_endpoint_validates_and_reports_missing_captures() {
-        let admin = admin(&[], Arc::new(CannedDownloader("")));
-        // Missing seq is a client error.
-        let resp = admin.route(get("/api/request/body?slot=resp")).await;
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        // An unknown slot is a client error.
-        let resp = admin.route(get("/api/request/body?seq=1&slot=nope")).await;
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        // Well-formed, but nothing was captured (no data dir) → not found.
-        let resp = admin.route(get("/api/request/body?seq=1&slot=resp")).await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

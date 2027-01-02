@@ -3,7 +3,7 @@
 //! Writes never touch the disk on the caller's thread. `append` hands the line
 //! to a dedicated writer thread over a channel and returns immediately, so the
 //! proxy's request path never blocks on (possibly slow) file I/O. Reads share a
-//! mutex with the writer so a page or lookup can't observe a half-done
+//! mutex with the writer so a page can't observe a half-done
 //! rotation.
 
 use std::fs::{File, OpenOptions};
@@ -115,19 +115,6 @@ impl RotatingLog {
             }
         }
         out
-    }
-
-    /// The newest line matching `pred`, or `None`. Scans current then rotated
-    /// file, back to front, so the most recent match wins.
-    pub(super) fn find(&self, pred: impl Fn(&str) -> bool) -> Option<String> {
-        let _g = self.shared.inner.lock().expect("log lock");
-        for path in [&self.shared.path, &self.shared.old_path] {
-            let text = std::fs::read_to_string(path).unwrap_or_default();
-            if let Some(line) = text.lines().rev().find(|l| pred(l)) {
-                return Some(line.to_string());
-            }
-        }
-        None
     }
 }
 
@@ -267,19 +254,6 @@ mod tests {
         // The cursor excludes seqs at or above it.
         let older = log.page(Some(3), 10, seq_of);
         assert_eq!(older.iter().filter_map(|l| seq_of(l)).collect::<Vec<_>>(), vec![2, 1]);
-    }
-
-    #[test]
-    fn find_returns_the_newest_matching_line() {
-        let d = dir("find");
-        let path = d.join("request-detail.jsonl");
-        let log = RotatingLog::open(path.clone(), 24);
-        log.append(0, r#"{"seq":1,"resp_body":"a"}"#);
-        log.append(1, r#"{"seq":2,"resp_body":"b"}"#);
-        log.flush();
-        let hit = log.find(|l| seq_of(l) == Some(2)).unwrap();
-        assert!(hit.contains("\"b\""));
-        assert!(log.find(|l| seq_of(l) == Some(99)).is_none());
     }
 
     #[test]

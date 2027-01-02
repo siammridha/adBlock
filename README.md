@@ -286,10 +286,8 @@ With `web_server_listen` set (default `127.0.0.1:8081`), open
 - **Requests** — searchable log of every forwarded request (method, status,
   type, URL). New rows stream in live; older ones page back through the log
   files on disk. Blocked requests show status `BLK`; opened tunnels show `OPEN`
-  and flip to closed when the tunnel ends. Clicking a row opens a drawer with
-  the captured headers and bodies (compressed bodies decode on demand), each
-  copyable. The **Capture** button records requests in full; see
-  [Capturing requests](#capturing-requests).
+  and flip to closed when the tunnel ends. The **Capture** button records
+  requests in full; see [Capturing requests](#capturing-requests).
 - **Queries** — the same, for DNS: name, type, answer, upstream, cache hit,
   block decision.
 - **Rewrites** — local DNS records the resolver answers itself.
@@ -320,14 +318,12 @@ JSON API (all on `web_server_listen`):
 
 | Endpoint                 | Method   | Purpose                                        |
 |--------------------------|----------|------------------------------------------------|
-| `/api/stream`            | GET      | SSE live feed: `stats` (2 s), `request`, `attach` (captured headers/bodies), `event`, `dns` |
+| `/api/stream`            | GET      | SSE live feed: `stats` (2 s), `request`, `injected` (scriptlets and blur put into a page), `closed` (a tunnel ended), `event`, `dns` |
 | `/api/stats`             | GET      | info + metrics + uptime + the 24 h `window` (totals, series, top domains) |
 | `/api/stats/reset`       | POST     | zero all counters, the 24 h window, and DNS upstream health |
 | `/api/stats/config`      | POST     | log retention and rotation hours               |
 | `/api/stats/exclusions`  | GET/POST | domains kept out of the logs and counters      |
 | `/api/requests`          | GET      | page back through the request log (`before=`, `limit=`) |
-| `/api/request?seq=`      | GET      | one request's captured headers, bodies, and scriptlets |
-| `/api/request/body`      | GET      | decode one captured body on demand (`seq=`, `slot=req\|resp`) |
 | `/api/capture`           | POST     | start a capture (`{site?,third_party?,url?,type?,method?,first?}`) and stream it until the connection closes; `409` while another one runs |
 | `/api/queries`           | GET      | page back through the DNS query log (`before=`, `limit=`) |
 | `/api/errors`            | GET      | the error log; `/api/errors/clear` (POST) empties it |
@@ -369,9 +365,9 @@ through the proxy. See [Adblock's own endpoints](#adblocks-own-endpoints).
 
 ### Capturing requests
 
-The live log keeps the first 16 KB of a request body and 64 KB of a response
-body. **Capture**, on the Requests tab, records requests and responses in full,
-with both versions of anything the proxy changed.
+The live log keeps no headers or bodies. **Capture**, on the Requests tab,
+records requests and responses in full, with both versions of anything the proxy
+changed.
 
 Click **Capture**, fill in any of the filter fields, and click **Start capture**.
 Click **Stop capture** to end it. Every field is optional, and a request has to
@@ -838,7 +834,7 @@ cosmetic injectability, deny/tunnel/MITM), which page a request is judged
 against (a navigation as its own source, the page a client was last on, and the
 stand-in used when there is none),
 the IO shell driven in-process through its seams (canned
-upstream/DNS/clock), request-log recording + capture (buffered and streaming),
+upstream/DNS/clock), request-log recording, captures (buffered and streaming),
 on-demand capture (filter, unpacking, WebSocket messages, both sides of a changed
 page, blocked and failed requests, excluded tunnels, one page at a time),
 DNS upstream parsing/health and listener control, the admin API end-to-end

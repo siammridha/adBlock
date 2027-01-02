@@ -84,6 +84,8 @@ second() { curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST "$ADMIN/api/captu
   -H 'content-type: application/json' -d '{}'; }
 dashboard open "$ADMIN/" >/dev/null
 dashboard eval "document.querySelector('[data-pane=pane-requests]').click()" >/dev/null
+check "a live log row opens nothing" "true false" \
+  "$(dashboard eval "(()=>{const r=document.querySelector('#rq-log .vrow');r?.click();return !!r+' '+document.getElementById('drawer').classList.contains('open')})()")"
 dashboard click "#cap-btn" >/dev/null
 dashboard fill "#cap-site" example.com >/dev/null
 dashboard click "#cap-start" >/dev/null
