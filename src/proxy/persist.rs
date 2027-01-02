@@ -99,7 +99,22 @@ fn replace_file(path: &Path, body: &str) -> std::result::Result<(), String> {
         file.sync_all()?;
         std::fs::rename(&tmp, &path)
     };
-    write().map_err(|e| format!("writing {}: {e}", path.display()))
+    let written = write().or_else(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        if only_writable_in_place(&e) { std::fs::write(&path, body) } else { Err(e) }
+    });
+    written.map_err(|e| format!("writing {}: {e}", path.display()))
+}
+
+/// A file mounted on its own, or in a folder that is closed to us, can only be
+/// written to, not replaced. After any other failure, such as a full disk, writing
+/// to it would lose the old content too.
+fn only_writable_in_place(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        e.kind(),
+        ErrorKind::ResourceBusy | ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+    )
 }
 
 /// Held from reading a settings file to writing it back: several settings groups
@@ -267,6 +282,20 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("not-a-dir"), "err: {err}");
         assert!(set.read(<[Kv]>::is_empty), "a rejected change must not be served");
+    }
+
+    #[test]
+    fn a_file_in_a_closed_folder_can_still_be_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_path("closed");
+        let dir = path.parent().unwrap();
+        replace_file(&path, "one").unwrap();
+        let set = |mode| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        set(0o555);
+        let saved = replace_file(&path, "two");
+        set(0o755);
+        saved.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
     }
 
     #[test]
