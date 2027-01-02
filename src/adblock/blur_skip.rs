@@ -21,7 +21,14 @@ pub(super) struct BlurSkipList {
 impl BlurSkipList {
     pub fn load(path: PathBuf) -> Self {
         let mut entries: Vec<BlurSkip> = Vec::new();
-        for line in std::fs::read_to_string(&path).unwrap_or_default().lines() {
+        // A damaged line is dropped on its own; the next save keeps all the others.
+        let saved = std::fs::read(&path).unwrap_or_else(|e| {
+            if e.kind() != std::io::ErrorKind::NotFound && !path.as_os_str().is_empty() {
+                tracing::warn!(path = %path.display(), error = %e, "reading the blur skip list");
+            }
+            Vec::new()
+        });
+        for line in String::from_utf8_lossy(&saved).lines() {
             let (url, enabled) = match line.trim().strip_prefix('!') {
                 Some(rest) => (rest, false),
                 None => (line, true),
@@ -87,10 +94,7 @@ impl BlurSkipList {
             text.push_str(&e.url);
             text.push('\n');
         }
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-        }
-        std::fs::write(&self.path, text).map_err(|e| format!("writing {}: {e}", self.path.display()))
+        super::disk::write_whole(&self.path, text.as_bytes())
     }
 }
 

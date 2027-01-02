@@ -211,10 +211,16 @@ impl DecisionPolicy {
     /// Load the switches, all on by default. An empty path means an in-memory
     /// policy that is never written.
     pub fn load(path: PathBuf) -> Self {
-        let saved: DecisionOverrides = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        let saved: DecisionOverrides = match path.exists() {
+            true => std::fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
+                .unwrap_or_else(|e| {
+                    tracing::warn!(path = %path.display(), error = %e, "unreadable adblock settings, using the defaults");
+                    DecisionOverrides::default()
+                }),
+            false => DecisionOverrides::default(),
+        };
         let policy = Self {
             enabled: AtomicBool::new(saved.enabled.unwrap_or(true)),
             redirect: AtomicBool::new(saved.redirect.unwrap_or(true)),
@@ -360,11 +366,8 @@ impl DecisionPolicy {
 }
 
 fn write(path: &Path, saved: &DecisionOverrides) -> std::result::Result<(), String> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    }
     let body = serde_json::to_string_pretty(saved).map_err(|e| e.to_string())?;
-    std::fs::write(path, body).map_err(|e| format!("writing {}: {e}", path.display()))
+    super::disk::write_whole(path, body.as_bytes())
 }
 
 #[cfg(test)]

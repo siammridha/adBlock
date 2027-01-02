@@ -21,6 +21,7 @@ mod classify;
 pub mod commands;
 pub mod config;
 mod curation;
+mod disk;
 pub mod error;
 pub mod fetch;
 mod hangup;
@@ -75,28 +76,111 @@ pub fn normalize_test_url(input: &str) -> String {
 
 struct EngineCore {
     enabled: bool,
-    engine: RwLock<Arc<Engine>>,
+    rules: RwLock<Arc<Rules>>,
     lists: Mutex<Vec<ListEntry>>,
+    /// Held for a whole edit, so edits happen one after the other. Nothing that
+    /// answers a request takes it.
+    editing: Mutex<()>,
     scriptlets: Scriptlets,
     engine_cache: Option<Arc<EngineCache>>,
 }
 
-impl EngineCore {
-    fn rebuild(&self, lists: &[ListEntry]) {
-        let resources = self.scriptlets.resources();
-        let (engine, unsaved) = build_engine(lists, &resources, self.engine_cache.as_ref().map(|c| c.path.as_path()));
-        let engine = Arc::new(engine);
-        *self.engine.write().expect("engine lock") = engine.clone();
-        if let Some(cache) = &self.engine_cache {
-            cache.save_in_background(unsaved, engine);
+/// The rules in use, with what has to be known about them while browsing. Made
+/// once per change of the lists and swapped in whole.
+struct Rules {
+    engine: Arc<Engine>,
+    origins: RuleOrigins,
+    /// The user's own `##selector` rules that name no site.
+    custom_generic: Vec<String>,
+}
+
+/// Which list each rule came from. Keyed by a hash of the rule, because a copy of
+/// every rule would take as much memory as the lists.
+struct RuleOrigins {
+    names: Vec<String>,
+    by_rule: HashMap<u64, u16>,
+}
+
+impl RuleOrigins {
+    fn new(lists: &[ListEntry]) -> Self {
+        let mut names = Vec::new();
+        let mut by_rule = HashMap::new();
+        for l in lists.iter().filter(|l| l.enabled) {
+            let at = names.len() as u16;
+            names.push(l.name.clone());
+            for line in rule_lines(&l.text) {
+                by_rule.entry(Self::key(line)).or_insert(at);
+            }
         }
+        by_rule.shrink_to_fit();
+        Self { names, by_rule }
     }
 
-    fn mutate<R>(&self, f: impl FnOnce(&mut Vec<ListEntry>) -> R) -> R {
-        let mut lists = self.lists.lock().expect("lists lock");
-        let out = f(&mut lists);
-        self.rebuild(&lists);
-        out
+    fn key(rule: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        rule.hash(&mut h);
+        h.finish()
+    }
+
+    fn list_of(&self, rule: &str) -> Option<String> {
+        let at = self.by_rule.get(&Self::key(rule.trim()))?;
+        self.names.get(usize::from(*at)).cloned()
+    }
+}
+
+/// Rules ready to be put in use, and the key to cache their engine under when it
+/// is not in the cache yet.
+struct Compiled {
+    rules: Rules,
+    unsaved: Option<u64>,
+}
+
+fn compile(lists: &[ListEntry], scriptlets: &Scriptlets, cache: Option<&EngineCache>) -> Compiled {
+    let (engine, unsaved) =
+        build_engine(lists, &scriptlets.resources(), cache.map(|c| c.path.as_path()));
+    Compiled {
+        rules: Rules {
+            engine: Arc::new(engine),
+            origins: RuleOrigins::new(lists),
+            custom_generic: custom_generic_selectors(lists),
+        },
+        unsaved,
+    }
+}
+
+/// One change of the lists. Made on a copy, so requests are answered with the old
+/// rules until `finish`, and dropping it changes nothing.
+struct ListEdit<'a> {
+    core: &'a EngineCore,
+    _turn: std::sync::MutexGuard<'a, ()>,
+    lists: Vec<ListEntry>,
+}
+
+impl ListEdit<'_> {
+    fn compile(&self) -> Compiled {
+        compile(&self.lists, &self.core.scriptlets, self.core.engine_cache.as_deref())
+    }
+
+    fn finish(self, compiled: Compiled) {
+        let engine = compiled.rules.engine.clone();
+        *self.core.rules.write().expect("rules lock") = Arc::new(compiled.rules);
+        *self.core.lists.lock().expect("lists lock") = self.lists;
+        if let Some(cache) = &self.core.engine_cache {
+            cache.save_in_background(compiled.unsaved, engine);
+        }
+    }
+}
+
+impl EngineCore {
+    fn rules(&self) -> Arc<Rules> {
+        self.rules.read().expect("rules lock").clone()
+    }
+
+    fn edit(&self) -> ListEdit<'_> {
+        let turn = self.editing.lock().expect("list edit lock");
+        let lists = self.read(<[ListEntry]>::to_vec);
+        ListEdit { core: self, _turn: turn, lists }
     }
 
     fn read<R>(&self, f: impl FnOnce(&[ListEntry]) -> R) -> R {
@@ -148,7 +232,7 @@ pub struct ListEntry {
     /// A disabled list stays stored and listed, but none of its rules reach the
     /// engine.
     pub enabled: bool,
-    text: String,
+    text: Arc<str>,
 }
 
 /// Where uBlock Origin publishes its own lists. Only its main branch: GitHub also
@@ -288,6 +372,10 @@ pub struct BlockAttribution {
 }
 
 impl BlockAttribution {
+    fn of(rule: Option<&str>, origins: &RuleOrigins) -> Self {
+        Self { rule: rule.map(str::to_string), list: rule.and_then(|r| origins.list_of(r)) }
+    }
+
     pub fn display(&self) -> String {
         let rule = self.rule.as_deref().unwrap_or("?");
         match &self.list {
@@ -342,27 +430,30 @@ pub fn with_store(
     let mut seen = std::collections::HashSet::new();
     custom_lines.retain(|l| seen.insert(l.clone()));
     let text = custom_lines.join("\n");
-    let _ = store.persist(&ListId::of(CUSTOM_LIST), &format!("! source: {CUSTOM_SOURCE}\n{text}"));
+    let enabled = outcome.custom_enabled;
+    if let Err(e) = store.persist(&ListId::of(CUSTOM_LIST), &curation::stored_text(CUSTOM_SOURCE, enabled, &text)) {
+        tracing::warn!(error = %e, "saving your own rules");
+    }
     lists.push(ListEntry {
         name: CUSTOM_LIST.into(),
         source: CUSTOM_SOURCE.into(),
         rules: count_rules(&text),
-        enabled: true,
-        text,
+        enabled,
+        text: text.into(),
     });
 
     let engine_cache = store.engine_cache().map(EngineCache::new);
     let started = std::time::Instant::now();
-    let (engine, unsaved) = build_engine(&lists, &scriptlets.resources(), engine_cache.as_ref().map(|c| c.path.as_path()));
+    let Compiled { rules, unsaved } = compile(&lists, &scriptlets, engine_cache.as_deref());
     tracing::info!(ms = started.elapsed().as_millis(), "engine ready");
-    let engine = Arc::new(engine);
     if let Some(cache) = &engine_cache {
-        cache.save_in_background(unsaved, engine.clone());
+        cache.save_in_background(unsaved, rules.engine.clone());
     }
     let core = Arc::new(EngineCore {
         enabled: cfg.enabled,
-        engine: RwLock::new(engine),
+        rules: RwLock::new(Arc::new(rules)),
         lists: Mutex::new(lists),
+        editing: Mutex::new(()),
         scriptlets,
         engine_cache,
     });
@@ -544,7 +635,8 @@ impl AdBlocker {
             Ok(r) => r,
             Err(_) => return BlockDecision::pass(),
         };
-        let engine = self.core.engine.read().expect("engine lock").clone();
+        let rules = self.core.rules();
+        let engine = &rules.engine;
         let result = engine.check_network_request(&request);
         let blocked = result.should_block();
         let allow = self.decisions.settings();
@@ -553,8 +645,9 @@ impl AdBlocker {
             blocked,
             // Filled in by `check`, which is the only way in here.
             host_wide: false,
-            attribution: self.attribution(
+            attribution: BlockAttribution::of(
                 result.filter.as_ref().and_then(|f| f.raw_line.as_deref()),
+                &rules.origins,
             ),
             redirect: (blocked && allow.redirect)
                 .then(|| result.redirect.as_deref().and_then(decode_redirect))
@@ -953,7 +1046,8 @@ impl AdBlocker {
         if !self.enabled() {
             return String::new();
         }
-        let engine = self.core.engine.read().expect("engine lock").clone();
+        let rules = self.core.rules();
+        let engine = &rules.engine;
         let resources = engine.url_cosmetic_resources(url);
         let mut selectors: std::collections::BTreeSet<String> =
             resources.hide_selectors.into_iter().collect();
@@ -964,9 +1058,11 @@ impl AdBlocker {
                 &resources.exceptions,
             ));
             selectors.extend(
-                self.custom_generic_selectors()
-                    .into_iter()
-                    .filter(|s| !resources.exceptions.contains(s)),
+                rules
+                    .custom_generic
+                    .iter()
+                    .filter(|s| !resources.exceptions.contains(*s))
+                    .cloned(),
             );
         }
         let mut css = hide_rules(selectors);
@@ -1000,7 +1096,8 @@ impl AdBlocker {
         if !self.enabled() || (classes.is_empty() && ids.is_empty()) {
             return String::new();
         }
-        let engine = self.core.engine.read().expect("engine lock").clone();
+        let rules = self.core.rules();
+        let engine = &rules.engine;
         let resources = engine.url_cosmetic_resources(url);
         if resources.generichide {
             return String::new();
@@ -1040,7 +1137,8 @@ impl AdBlocker {
         if !self.enabled() {
             return String::new();
         }
-        let engine = self.core.engine.read().expect("engine lock").clone();
+        let rules = self.core.rules();
+        let engine = &rules.engine;
         let mut rules: Vec<String> = engine
             .url_cosmetic_resources(url)
             .procedural_actions
@@ -1065,7 +1163,8 @@ impl AdBlocker {
         if !self.enabled() || !self.scriptlets_enabled() {
             return None;
         }
-        let engine = self.core.engine.read().expect("engine lock").clone();
+        let rules = self.core.rules();
+        let engine = &rules.engine;
         let js = engine.url_cosmetic_resources(url).injected_script;
         if js.is_empty() {
             return None;
@@ -1075,40 +1174,20 @@ impl AdBlocker {
         Some(ScriptletInjection { js, names })
     }
 
-    pub(crate) fn attribution(&self, filter: Option<&str>) -> BlockAttribution {
-        let rule = filter.map(str::to_string);
-        let list = rule.as_deref().and_then(|f| self.filter_origin(f));
-        BlockAttribution { rule, list }
-    }
+}
 
-    fn custom_generic_selectors(&self) -> Vec<String> {
-        self.core.read(|lists| {
-            let Some(custom) = lists.iter().find(|l| l.name == CUSTOM_LIST) else {
-                return Vec::new();
-            };
-            custom
-                .text
-                .lines()
-                .filter_map(|line| line.trim().strip_prefix("##"))
-                .filter(|sel| !sel.is_empty() && !sel.starts_with("+js(") && !sel.starts_with('^'))
-                .map(str::to_string)
-                .collect()
-        })
-    }
-
-    fn filter_origin(&self, filter: &str) -> Option<String> {
-        let needle = filter.trim();
-        if needle.is_empty() {
-            return None;
-        }
-        self.core.read(|lists| {
-            lists
-                .iter()
-                .filter(|l| l.enabled)
-                .find(|l| l.text.lines().any(|line| line.trim() == needle))
-                .map(|l| l.name.clone())
-        })
-    }
+fn custom_generic_selectors(lists: &[ListEntry]) -> Vec<String> {
+    let Some(custom) = lists.iter().find(|l| l.name == CUSTOM_LIST && l.enabled) else {
+        return Vec::new();
+    };
+    custom
+        .text
+        .lines()
+        .filter(|line| unusable_rule(line).is_none())
+        .filter_map(|line| line.trim().strip_prefix("##"))
+        .filter(|sel| !sel.is_empty() && !sel.starts_with("+js(") && !sel.starts_with('^'))
+        .map(str::to_string)
+        .collect()
 }
 
 /// `https://host/path?q` → `https://host/`. The URL a rule that blocks the whole
@@ -1202,7 +1281,7 @@ fn build_engine(
     let mut filter_set = FilterSet::new(true);
     for l in enabled_in_order(lists) {
         let permissions = if l.trusted() { scriptlets::TRUSTED } else { PermissionMask::default() };
-        filter_set.add_filter_list(l.text.clone(), ParseOptions { permissions, ..Default::default() });
+        filter_set.add_filter_list(usable_rules(l), ParseOptions { permissions, ..Default::default() });
     }
     // Not optimized: the rules are kept as written rather than combined, so a
     // matched rule can be reported as it was typed.
@@ -1334,11 +1413,51 @@ fn rule_categories(text: &str) -> (usize, usize, usize) {
     (network, cosmetic, exception)
 }
 
-pub(crate) fn count_rules(text: &str) -> usize {
+fn rule_lines(text: &str) -> impl Iterator<Item = &str> {
     text.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('!') && !l.starts_with('['))
-        .count()
+}
+
+pub(crate) fn count_rules(text: &str) -> usize {
+    rule_lines(text).count()
+}
+
+/// The longest rule in the lists people use is under 14,000 bytes, and the most
+/// deeply nested has 17 open brackets.
+const MAX_RULE_BYTES: usize = 128 * 1024;
+const MAX_RULE_DEPTH: usize = 100;
+
+/// Why a rule must not reach the engine, if it must not. The engine reads a
+/// selector by calling itself once per bracket, so one nested thousands deep
+/// uses up the stack and ends the whole program.
+fn unusable_rule(line: &str) -> Option<String> {
+    if line.len() > MAX_RULE_BYTES {
+        return Some(format!("longer than {MAX_RULE_BYTES} bytes"));
+    }
+    let mut depth = 0usize;
+    for b in line.bytes() {
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth > MAX_RULE_DEPTH {
+            return Some(format!("more than {MAX_RULE_DEPTH} brackets inside each other"));
+        }
+    }
+    None
+}
+
+/// A list's text without the rules `unusable_rule` names. Adding a list with one is
+/// refused; this is for a list that is already on the disk.
+fn usable_rules(list: &ListEntry) -> String {
+    let usable = |line: &&str| unusable_rule(line).is_none();
+    if list.text.lines().all(|line| usable(&line)) {
+        return list.text.to_string();
+    }
+    tracing::warn!(list = %list.name, "leaving out rules that are too long or too deeply nested");
+    list.text.lines().filter(usable).collect::<Vec<_>>().join("\n")
 }
 
 #[cfg(test)]
@@ -1873,7 +1992,7 @@ mod tests {
         let miss = b.check("https://cdn.example.org/logo.png", "", "image");
         assert!(!miss.blocked);
         assert_eq!(miss.attribution.display(), "?");
-        assert!(b.attribution(Some("||nowhere^")).list.is_none());
+        assert!(b.core.rules().origins.list_of("||nowhere^").is_none());
     }
 
     #[test]
@@ -1914,6 +2033,141 @@ mod tests {
 
         assert!(c2.set_list_enabled("ads", true).unwrap());
         assert!(b2.check("https://more.example/x", "", "image").blocked);
+    }
+
+    /// `##:not(:not(…))`, `levels` deep.
+    fn nested(levels: usize) -> String {
+        format!("##{}.ad{}", ":not(".repeat(levels), ")".repeat(levels))
+    }
+
+    #[test]
+    fn a_rule_that_would_crash_the_engine_is_refused_and_nothing_is_saved() {
+        let store = Arc::new(MemoryListStore::new());
+        let (b, c) = with_store(&cfg(&[]), store.clone()).unwrap();
+        for bad in [nested(5_000), format!("||{}^", "a".repeat(MAX_RULE_BYTES))] {
+            let err = c.add_list("l", "web ui", format!("||ok.example^\n{bad}")).unwrap_err();
+            assert!(err.to_string().contains("line 2"), "{err}");
+        }
+        assert!(store.get("l").is_none());
+        assert!(c.list("l").is_none());
+        assert!(!b.check("https://ok.example/x", "", "image").blocked);
+
+        c.add_list("l", "web ui", nested(MAX_RULE_DEPTH)).unwrap();
+    }
+
+    #[test]
+    fn a_stored_list_with_such_a_rule_still_starts() {
+        let store = Arc::new(MemoryListStore::new());
+        let text = format!("||ads.example^\n{}", nested(5_000));
+        store.seed("bad", &text);
+        store.seed("custom", &text);
+        let (b, c) = with_store(&cfg(&[]), store.clone()).unwrap();
+        assert!(b.check("https://ads.example/x", "", "image").blocked);
+        c.set_list_enabled("bad", false).unwrap();
+        assert!(b.check("https://ads.example/x", "", "image").blocked);
+        assert!(b.cosmetic_css("https://x.example/", &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn requests_and_list_reads_do_not_wait_for_an_edit() {
+        let (b, c) = blocker_with(&["||ads.example^"]);
+        let edit = b.core.edit();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (b2, c2) = (b.clone(), c.clone());
+        std::thread::spawn(move || {
+            let hit = b2.check("https://ads.example/x", "", "image");
+            tx.send((hit.attribution.display(), c2.lists().len())).unwrap();
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("waited for the edit");
+        assert_eq!(got, ("||ads.example^ — custom".to_string(), 1));
+        drop(edit);
+    }
+
+    #[test]
+    fn edits_made_at_the_same_time_are_all_kept() {
+        let (_, c) = blocker_with(&[]);
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let c = &c;
+                s.spawn(move || c.append_rules("custom", "web ui", &format!("||a{i}.example^")).unwrap());
+            }
+        });
+        assert_eq!(c.list("custom").unwrap().rules, 8);
+    }
+
+    #[test]
+    fn a_blocked_request_names_the_first_enabled_list_with_the_rule() {
+        let (b, c) = blocker_with(&[]);
+        c.add_list("one", "web ui", "! note\n  ||ads.example^  ".into()).unwrap();
+        c.add_list("two", "web ui", "||ads.example^".into()).unwrap();
+        let list = || b.check("https://ads.example/x", "", "image").attribution.list;
+        assert_eq!(list().as_deref(), Some("one"));
+        c.set_list_enabled("one", false).unwrap();
+        assert_eq!(list().as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn a_downloaded_list_cannot_take_the_name_of_another() {
+        let (_, c) = blocker_with(&[]);
+        let (a, b) = ("https://a.example/l.txt", "https://b.example/l.txt");
+        c.install_downloaded(a, a, "! Title: Nice List\n||a.com^".into()).unwrap();
+        let err = c.install_downloaded(b, b, "! Title: nice list\n||b.com^".into()).unwrap_err();
+        assert!(err.to_string().contains(a), "{err}");
+        assert_eq!(c.list("Nice-List").unwrap().text(), "! Title: Nice List\n||a.com^");
+        c.install_downloaded(a, a, "! Title: Nice List\n||a2.com^".into()).unwrap();
+    }
+
+    fn lists_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sp-lists-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_saved_leaves_the_old_one() {
+        let dir = lists_dir("unsaved");
+        let (b, c) = with_store(&cfg(&[]), Arc::new(DiskStore::new(dir.clone()))).unwrap();
+        let url = "https://x.example/l.txt";
+        c.install_downloaded(url, url, "||old.com^".into()).unwrap();
+        let too_long = format!("! Title: {}\n||new.com^", "a".repeat(300));
+        assert!(c.install_downloaded(url, url, too_long).is_err());
+        assert!(dir.join("l.txt").exists());
+        assert!(c.list("l").is_some());
+        assert!(b.check("https://old.com/x", "", "image").blocked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_custom_list_is_kept_and_its_readable_rules_still_work() {
+        let dir = lists_dir("damaged");
+        let damaged = b"! source: config + ui\n||ads.example^\n! caf\xe9\n";
+        std::fs::write(dir.join("custom.txt"), damaged).unwrap();
+        let (b, _) = with_store(&cfg(&[]), Arc::new(DiskStore::new(dir.clone()))).unwrap();
+        assert!(b.check("https://ads.example/x", "", "image").blocked);
+        let kept = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().contains("custom.unreadable-"))
+            .expect("the damaged file is kept");
+        assert_eq!(std::fs::read(kept).unwrap(), damaged);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn your_own_rules_stay_off_after_a_restart_and_all_of_them_are_off() {
+        let store = Arc::new(MemoryListStore::new());
+        let (b, c) = with_store(&cfg(&["##.ad", "||ads.example^"]), store.clone()).unwrap();
+        let css = |b: &AdBlocker| b.cosmetic_css("https://x.example/", &["ad".into()], &[]);
+        assert!(css(&b).contains(".ad"));
+        c.set_list_enabled("custom", false).unwrap();
+        assert!(css(&b).is_empty());
+
+        let (b, c) = with_store(&cfg(&[]), store).unwrap();
+        let custom = c.list("custom").unwrap();
+        assert!(!custom.enabled);
+        assert_eq!(custom.text(), "##.ad\n||ads.example^");
+        assert!(css(&b).is_empty());
+        assert!(!b.check("https://ads.example/x", "", "image").blocked);
     }
 
     #[test]
