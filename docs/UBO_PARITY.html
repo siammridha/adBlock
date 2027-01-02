@@ -55,8 +55,25 @@ td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: now
 code, uBO and the crate on 2026-08-01. Covers <strong>everything uBO supports</strong>,
 not only what your current lists happen to use. The uBO side was read from
 <code>src/js/static-filtering-parser.js</code> in uBO itself, which is uBO's own parser. Our side was
-read from <code>adblock-rust</code> 0.9.8 and this repository. Rule counts were taken from the
+read from <code>adblock-rust</code> 0.9.8 and this repository, and updated for 0.14.0 on 2027-01-01. Rule counts were taken from the
 15 lists in <code>data/blocklists/</code> as they stood on 2026-08-01 — 1,470,512 rules.</p>
+
+<div class="note">
+<p><strong>What changed on 2027-01-01.</strong> <code>adblock-rust</code> went from 0.9.8 to 0.14.0.
+Both versions were run over the same lists and nothing the old one accepted is refused now:</p>
+<ul>
+  <li><code>$to=</code> and <code>$rewrite=</code> now work.</li>
+  <li><code>$popup</code> is parsed. A rule that also names <code>$doc</code> blocks the page load. A
+    rule with only <code>$popup</code> still does nothing, because a proxy cannot tell a popup from
+    any other page load.</li>
+  <li><code>$method=</code> is parsed too, but the proxy does not tell the engine the method, so those
+    rules still do nothing.</li>
+  <li>Rules written with a CSS block, like <code>example.com##.ad {height:0px;}</code>, now work.</li>
+  <li><code>||www.example.com^</code> no longer matches <code>example.com</code> itself.</li>
+</ul>
+<p>The option tables and coverage figures include this. The counts of dropped rules below
+(4,157 and its breakdown) were measured with 0.9.8 and are now lower.</p>
+</div>
 
 <div class="note">
 <p><strong>What changed on 2026-08-01.</strong> Everything <code>adblock-rust</code> parsed and we
@@ -130,16 +147,15 @@ not always agree, and the difference is the cheapest work available.</p>
     <code>:style()</code>, all 9 procedural operators and all 4 cosmetic actions</td>
     <td class="num">1,466,355</td><td>Nothing.</td></tr>
 <tr><td><span class="tag full">supported, not used yet</span></td>
-    <td>Nothing left.</td>
-    <td class="num">0</td>
-    <td>Closed on 2026-08-01.</td></tr>
+    <td><code>$method=</code>, <code>$popup</code></td>
+    <td class="num">3,134</td>
+    <td>Tell the engine the request method. <code>$popup</code> needs a browser extension.</td></tr>
 <tr><td><span class="tag part">supported under a different name</span></td>
-    <td><code>$rewrite=</code> is <code>$redirect=</code>, <code>$queryprune=</code> is
-    <code>$removeparam=</code>; <code>$reason=</code> and <code>$_</code> affect nothing</td>
-    <td class="num">24</td>
+    <td><code>$queryprune=</code> is <code>$removeparam=</code>; <code>$reason=</code> and <code>$_</code> affect nothing</td>
+    <td class="num">14</td>
     <td>Text substitution before the list is handed over. ~3 lines.</td></tr>
 <tr><td><span class="tag none">not supported</span></td>
-    <td>25 network options and 6 cosmetic operators the crate has no case for</td>
+    <td>22 network options and 6 cosmetic operators the crate has no case for</td>
     <td class="num">3,881 network<br>213 cosmetic<br>63 other</td>
     <td>Still no parser. <code>parse_filter</code> reports the rejection per rule and
     <code>BlockerResult.filter</code> names the rule that matched, so the option can be stripped
@@ -160,8 +176,8 @@ and friends (10 rules). Neither is worth a parser.</p>
 </div>
 
 <div class="score">
-  <div class="card"><div class="big">100%</div><div class="lbl">of the rule types <code>adblock-rust</code> parses</div></div>
-  <div class="card"><div class="big">48%</div><div class="lbl">of uBO's 50 network options<br>50 → 24 → 24</div></div>
+  <div class="card"><div class="big">96%</div><div class="lbl">of the rule types <code>adblock-rust</code> parses</div></div>
+  <div class="card"><div class="big">50%</div><div class="lbl">of uBO's 50 network options<br>50 → 27 → 25</div></div>
   <div class="card"><div class="big">68%</div><div class="lbl">of uBO's 19 cosmetic operators<br>19 → 13 → 13</div></div>
   <div class="card"><div class="big">64%</div><div class="lbl">of uBO's 11 rule families<br>11 → 7 → 7</div></div>
 </div>
@@ -170,7 +186,7 @@ and friends (10 rules). Neither is worth a parser.</p>
 
 <p>Every table in this document, counted. <em>Covered</em> is full plus partial — a type where
 something happens. The last column is the one to read: it is 100% wherever
-<code>adblock-rust</code> is not the limit.</p>
+<code>adblock-rust</code> is the only limit.</p>
 
 <div class="tablewrap">
 <table>
@@ -178,9 +194,9 @@ something happens. The last column is the one to read: it is 100% wherever
 <tbody>
 <tr><td>Rule families (§1)</td><td class="num">11</td><td class="num">7</td><td class="num">0</td><td class="num">4</td><td class="num">64%</td><td class="num">100%</td></tr>
 <tr><td>Network: request type (§2.1)</td><td class="num">14</td><td class="num">12</td><td class="num">2</td><td class="num">0</td><td class="num">100%</td><td class="num">100%</td></tr>
-<tr><td>Network: scope and party (§2.2)</td><td class="num">9</td><td class="num">4</td><td class="num">0</td><td class="num">5</td><td class="num">44%</td><td class="num">100%</td></tr>
-<tr><td>Network: advanced matching (§2.3)</td><td class="num">5</td><td class="num">0</td><td class="num">0</td><td class="num">5</td><td class="num">0%</td><td class="num">n/a</td></tr>
-<tr><td>Network: actions (§2.4)</td><td class="num">16</td><td class="num">4</td><td class="num">0</td><td class="num">12</td><td class="num">25%</td><td class="num">100%</td></tr>
+<tr><td>Network: scope and party (§2.2)</td><td class="num">9</td><td class="num">5</td><td class="num">0</td><td class="num">4</td><td class="num">56%</td><td class="num">100%</td></tr>
+<tr><td>Network: advanced matching (§2.3)</td><td class="num">5</td><td class="num">0</td><td class="num">0</td><td class="num">5</td><td class="num">0%</td><td class="num">0%</td></tr>
+<tr><td>Network: actions (§2.4)</td><td class="num">16</td><td class="num">5</td><td class="num">0</td><td class="num">11</td><td class="num">31%</td><td class="num">83%</td></tr>
 <tr><td>Network: control and exceptions (§2.5)</td><td class="num">8</td><td class="num">3</td><td class="num">0</td><td class="num">5</td><td class="num">38%</td><td class="num">100%</td></tr>
 <tr><td>Cosmetic operators (§3)</td><td class="num">19</td><td class="num">13</td><td class="num">0</td><td class="num">6</td><td class="num">68%</td><td class="num">100%</td></tr>
 <tr><td>Ways to stop something (§5.1)</td><td class="num">19</td><td class="num">9</td><td class="num">1</td><td class="num">9</td><td class="num">53%</td><td class="num">100%</td></tr>
@@ -191,14 +207,14 @@ something happens. The last column is the one to read: it is 100% wherever
 
 <p class="legend">Two columns, two different questions. <em>Covered</em> measures us against uBO, so
 it is low wherever uBO can do something the crate never parses. <em>Of the crate</em> measures us
-against what <code>adblock-rust</code> actually hands over, and it is 100% everywhere — there is no
-row left where the crate gives us a rule and we ignore it. §2.3 is n/a because the crate parses
-none of those five, so there is nothing to have used.</p>
+against what <code>adblock-rust</code> actually hands over. Two options fall short there:
+<code>$method=</code> (§2.3) and <code>$popup</code> (§2.4).</p>
 
 <p class="legend">Read each row left to right: what uBO supports, how much of that
 <code>adblock-rust</code> parses, and how much of <em>that</em> this repository does something with.
-The middle number is the ceiling we get for free, and the third number now meets it: the whole
-remaining gap is the first arrow, options the crate itself refuses. The one network option still
+The middle number is the ceiling we get for free, and the third number is two
+short of it: <code>$method=</code> and <code>$popup</code>. The rest of the gap is the first arrow,
+options the crate itself refuses. The one network option still
 marked partial is <code>$all</code>, and only for the window a popup leaves behind — the request
 itself is blocked.</p>
 
@@ -220,9 +236,9 @@ missing, and in each case the missing half is something <code>adblock-rust</code
 </p>
 
 <p class="legend">A row with <span class="tag full">yes</span> and
-<span class="tag none">not supported</span> was the interesting kind — the crate hands us the rule
-and we do not act on it. There are none left; every remaining gap is a
-<span class="tag none">no</span> from the crate.</p>
+<span class="tag none">not supported</span> is the interesting kind — the crate hands us the rule
+and we do not act on it. <code>$method=</code> and <code>$popup</code> are the only two; every other
+gap is a <span class="tag none">no</span> from the crate.</p>
 
 <h2>1. The 11 rule families<span class="pct">7 of 11 covered · 64%</span></h2>
 
@@ -282,13 +298,13 @@ raise named errors in <code>adblock-rust</code> — <code>UnsupportedSyntax</cod
 <code>#%#</code>, AdGuard's scriptlet syntax, which uBO parses only in order to reject it. That one
 is not a gap.</p>
 
-<h2>2. All 50 network options<span class="pct">25 of 52 rows covered · 48%</span></h2>
+<h2>2. All 50 network options<span class="pct">27 of 52 rows covered · 52%</span></h2>
 
 <p>These are every option uBO's parser knows, taken from its token table. The
 <em>Uses</em> column is your lists; a zero means uBO supports it and your lists never use it, which
 is still a parity gap if you ever add a list that does. 52 rows for 50 options: <code>$rewrite=</code>
-and <code>$queryprune=</code> get rows of their own in §2.4, because the crate treats a uBO synonym
-as a different word rather than the same option.</p>
+and <code>$queryprune=</code> get rows of their own in §2.4, because they started out as different words
+to the crate. It now accepts <code>$rewrite=</code>.</p>
 
 <p>The network side is the opposite of the cosmetic side. Here a <span class="tag none">no</span>
 really does mean the crate cannot help. <code>adblock-rust</code> matches option names in one
@@ -356,25 +372,22 @@ intent.</p>
 
 <p><code>$all</code> is the row most likely to be misread, so: <strong>the blocking works.</strong>
 <code>adblock-rust</code> compiles <code>$all</code> to
-<code>FROM_ALL_TYPES = FROM_NETWORK_TYPES | FROM_DOCUMENT</code>
-(<code>filters/network.rs:139–142</code>) — and that includes the document type. A popup is a
+every network type plus documents and popups, and that includes the document type. A popup is a
 window navigating to a URL, and that navigation reaches us as a document request, so an
 <code>$all</code> rule blocks it like any other page load. Nothing gets through.</p>
 
 <p>What is missing is only the window. uBO sees the tab being created and stops it from opening;
 we let it open and then serve it nothing, so the user gets a blank window instead of no window.
 That is a worse experience, not a filtering gap, which is why the tag reads
-<span class="tag part">window still opens</span> rather than "no popups". The crate has no popup
-concept to borrow either: <code>RequestType</code> has no such variant, <code>$popup</code> is
-rejected outright, and the crate's own source carries the note
-<code>// TODO Could also include popup</code>.</p>
+<span class="tag part">window still opens</span> rather than "no popups". The crate has a
+popup request type, but nothing in the traffic tells a proxy which page loads are popups.</p>
 
 <p><code>$webrtc</code> never touches HTTP — a WebRTC connection is negotiated by the page and goes
 out over UDP. A proxy cannot see it. uBO blocks it by neutering
 <code>RTCPeerConnection</code> in the page, which is what the <code>nowebrtc</code> scriptlet does,
 and that scriptlet <em>does</em> work here. So the option is unsupported but the effect is covered.</p>
 
-<h3>2.2 Scope and party — 9 options<span class="pct">4 of 9 covered · 44%</span></h3>
+<h3>2.2 Scope and party — 9 options<span class="pct">5 of 9 covered · 56%</span></h3>
 
 <div class="tablewrap">
 <table>
@@ -384,7 +397,7 @@ and that scriptlet <em>does</em> work here. So the option is unsupported but the
 <tr><td><code>$from=</code> · <code>$domain=</code></td><td>Only on these sites</td><td class="num">3,818</td><td><span class="tag px">proxy</span></td><td><span class="tag full">yes</span></td><td><span class="tag full">full</span></td></tr>
 <tr><td><code>$1p</code> · <code>$first-party</code></td><td>Same-site requests</td><td class="num">723</td><td><span class="tag px">proxy</span></td><td><span class="tag full">yes</span></td><td><span class="tag full">full</span></td></tr>
 <tr><td><code>$match-case</code></td><td>Case-sensitive pattern match</td><td class="num">100</td><td><span class="tag px">proxy</span></td><td><span class="tag full">yes</span></td><td><span class="tag full">full</span></td></tr>
-<tr><td><code>$to=</code></td><td>Only when the request goes <em>to</em> these hosts</td><td class="num">308</td><td><span class="tag px">proxy</span></td><td><span class="tag none">no</span></td><td><span class="tag none">not supported</span></td></tr>
+<tr><td><code>$to=</code></td><td>Only when the request goes <em>to</em> these hosts</td><td class="num">308</td><td><span class="tag px">proxy</span></td><td><span class="tag full">yes</span></td><td><span class="tag full">full</span></td></tr>
 <tr><td><code>$denyallow=</code></td><td>Block everything except these hosts</td><td class="num">82</td><td><span class="tag px">proxy</span></td><td><span class="tag none">no</span></td><td><span class="tag none">not supported</span></td></tr>
 <tr><td><code>$strict1p</code></td><td>Same-party without the public-suffix allowance</td><td class="num">11</td><td><span class="tag px">proxy</span></td><td><span class="tag none">no</span></td><td><span class="tag none">not supported</span></td></tr>
 <tr><td><code>$strict3p</code></td><td>Third-party, strictly</td><td class="num">9</td><td><span class="tag px">proxy</span></td><td><span class="tag none">no</span></td><td><span class="tag none">not supported</span></td></tr>
@@ -431,7 +444,7 @@ per-request check reads the real type and the real referer.</p>
 <table>
 <thead><tr><th>Option</th><th>Meaning</th><th class="num">Uses</th><th>Needs</th><th>adblock-rust</th><th>What we have built</th></tr></thead>
 <tbody>
-<tr><td><code>$method=</code></td><td>Only GET, or only POST, etc.</td><td class="num">21</td><td><span class="tag px">proxy</span></td><td><span class="tag none">no</span></td><td><span class="tag none">not supported</span></td></tr>
+<tr><td><code>$method=</code></td><td>Only GET, or only POST, etc.</td><td class="num">21</td><td><span class="tag px">proxy</span></td><td><span class="tag full">yes</span></td><td><span class="tag none">not supported</span></td></tr>
 <tr><td><code>$ipaddress=</code></td><td>Match the resolved IP, not the name</td><td class="num">37</td><td><span class="tag na">DNS</span></td><td><span class="tag none">no</span></td><td><span class="tag none">not supported</span></td></tr>
 <tr><td><code>$cname</code></td><td>Match what a CNAME really points at</td><td class="num">27</td><td><span class="tag na">DNS</span></td><td><span class="tag none">no</span></td><td><span class="tag none">not supported</span></td></tr>
 <tr><td><code>$header=</code> · <code>$responseheader=</code></td><td>Match on a response header</td><td class="num">9</td><td><span class="tag px">proxy</span></td><td><span class="tag none">no</span></td><td><span class="tag none">not supported</span></td></tr>
@@ -445,10 +458,10 @@ per-request check reads the real type and the real referer.</p>
 Firefox exposes DNS results to an extension. We own the DNS module and see the resolved answer
 before we open the connection.</p>
 
-<h3>2.4 Actions — 14 options<span class="pct">4 of 16 rows covered · 25%</span></h3>
+<h3>2.4 Actions — 14 options<span class="pct">5 of 16 rows covered · 31%</span></h3>
 
-<p>The two uBO synonyms get their own rows here, because the crate treats them as different words
-rather than the same option.</p>
+<p>The two uBO synonyms get their own rows here, because the crate accepts only
+<code>$rewrite=</code>.</p>
 
 <div class="tablewrap">
 <table>
@@ -456,11 +469,11 @@ rather than the same option.</p>
 <tbody>
 <tr><td><code>$redirect=</code></td><td>Serve a harmless stand-in file</td><td class="num">498</td><td><span class="tag px">proxy</span></td><td><span class="tag full">yes</span></td><td><span class="tag full">full</span></td></tr>
 <tr><td><code>$redirect-rule=</code></td><td>Supply a stand-in without blocking</td><td class="num">207</td><td><span class="tag px">proxy</span></td><td><span class="tag full">yes</span></td><td><span class="tag full">full</span></td></tr>
-<tr><td><code>$rewrite=</code></td><td>uBO synonym for <code>$redirect=</code></td><td class="num">10</td><td><span class="tag px">proxy</span></td><td><span class="tag none">no</span></td><td><span class="tag none">not supported</span></td></tr>
+<tr><td><code>$rewrite=</code></td><td>uBO synonym for <code>$redirect=</code></td><td class="num">10</td><td><span class="tag px">proxy</span></td><td><span class="tag full">yes</span></td><td><span class="tag full">full</span></td></tr>
 <tr><td><code>$removeparam=</code></td><td>Strip tracking parameters</td><td class="num">232</td><td><span class="tag px">proxy</span></td><td><span class="tag full">yes</span></td><td><span class="tag full">full</span></td></tr>
 <tr><td><code>$queryprune=</code></td><td>uBO synonym for <code>$removeparam=</code></td><td class="num">0</td><td><span class="tag px">proxy</span></td><td><span class="tag none">no</span></td><td><span class="tag none">not supported</span></td></tr>
 <tr><td><code>$csp=</code></td><td>Add a Content-Security-Policy header</td><td class="num">40</td><td><span class="tag px">proxy</span></td><td><span class="tag full">yes</span></td><td><span class="tag full">full</span></td></tr>
-<tr><td><code>$popup</code></td><td>Block only when opening a new window</td><td class="num">3,113</td><td><span class="tag na">browser</span></td><td><span class="tag none">no</span></td><td><span class="tag none">not supported</span></td></tr>
+<tr><td><code>$popup</code></td><td>Block only when opening a new window</td><td class="num">3,113</td><td><span class="tag na">browser</span></td><td><span class="tag full">yes</span></td><td><span class="tag none">not supported</span></td></tr>
 <tr><td><code>$popunder</code></td><td>Same, for the window opening behind</td><td class="num">15</td><td><span class="tag na">browser</span></td><td><span class="tag none">no</span></td><td><span class="tag none">not supported</span></td></tr>
 <tr><td><code>$urlskip=</code></td><td>Unwrap a redirector and go straight to the target</td><td class="num">205</td><td><span class="tag px">proxy</span></td><td><span class="tag none">no</span></td><td><span class="tag none">not supported</span></td></tr>
 <tr><td><code>$replace=</code></td><td>Regex edit of the response body</td><td class="num">48</td><td><span class="tag px">proxy</span></td><td><span class="tag none">no</span></td><td><span class="tag none">not supported</span></td></tr>
@@ -517,9 +530,8 @@ highest-priority resource, so those names look up correctly.</p>
 either spelling, so they stay unsupported, but the files they name are in the pack now and the
 spelled-out <code>$redirect=</code> form of each works.</p>
 
-<p><code>$rewrite=</code> and <code>$queryprune=</code> are uBO synonyms that
-<code>adblock-rust</code> does not accept. Ten rules use <code>$rewrite=</code> and are thrown away
-for no reason other than the spelling. A text substitution when lists are loaded recovers them.</p>
+<p><code>$queryprune=</code> is a uBO synonym that <code>adblock-rust</code> does not accept. No rule
+in your lists uses it. <code>$rewrite=</code> is accepted.</p>
 
 <h3>2.5 Control and exceptions — 8 options<span class="pct">3 of 8 covered · 38%</span></h3>
 
@@ -813,8 +825,8 @@ option stays dropped either way, so counting it under both would flatter every r
 <table>
 <thead><tr><th>#</th><th>Job</th><th class="num">Rules</th><th>Cost</th><th>Notes</th></tr></thead>
 <tbody>
-<tr><td>1</td><td>Normalise synonyms before parsing</td><td class="num">21</td><td>~3 lines</td>
-    <td><code>rewrite=</code>→<code>redirect=</code> (10), drop <code>$reason=</code> (11).
+<tr><td>1</td><td>Drop options that change nothing</td><td class="num">11</td><td>~3 lines</td>
+    <td>Drop <code>$reason=</code> (11).
     <code>queryprune=</code> is unused here and <code>$_</code> recovers nothing on its own. Pure
     text substitution when a list is loaded.</td></tr>
 <tr><td>2</td><td><s>Ship the non-JS stand-in files</s> <span class="tag full">done</span></td><td class="num">186</td><td>~10 lines</td>
@@ -841,9 +853,10 @@ option stays dropped either way, so counting it under both would flatter every r
     actions.</td></tr>
 <tr><td>7</td><td>HTML filtering (<code>##^</code>)</td><td class="num">122</td><td>~200 lines</td>
     <td>One of only two places a parser of our own is needed. We already buffer the HTML body. A capability a Chrome extension cannot have.</td></tr>
-<tr><td>8</td><td>Matching options: <code>$to</code>, <code>$denyallow</code>, <code>$method</code>, <code>$strict1p/3p</code>, <code>$header</code>, <code>$top</code></td><td class="num">371</td><td>medium</td>
+<tr><td>8</td><td>Matching options: <code>$denyallow</code>, <code>$method</code>, <code>$strict1p/3p</code>, <code>$header</code>, <code>$top</code></td><td class="num">111</td><td>medium</td>
     <td>Side table keyed by rule text, per section 2.6. No crate patch, no parser — one small check
-    per option. <code>$to</code> alone is 260 of it; <code>$top</code> is unused here.</td></tr>
+    per option. <code>$method</code> only needs the request method passed to the engine;
+    <code>$top</code> is unused here.</td></tr>
 <tr><td>9</td><td><code>$urlskip</code>, <code>$uritransform</code></td><td class="num">200</td><td>medium</td>
     <td>Both rewrite the request before it goes out — the same plumbing <code>$removeparam</code> already uses.</td></tr>
 <tr><td>10</td><td><code>$replace</code></td><td class="num">44</td><td>~200 lines</td>
@@ -860,8 +873,8 @@ option stays dropped either way, so counting it under both would flatter every r
 
 <h3>Why <code>$popup</code> is the hard one</h3>
 
-<p>Measured against the lists: 3,127 rules, which is 81% of every network rule the engine
-rejects and 75% of everything dropped for any reason. It is the one place a proxy is genuinely
+<p>Measured against the lists: 3,127 rules. Engine 0.14.0 reads them, but those that name only
+<code>$popup</code> never match, because no request reaches it marked as a popup. It is the one place a proxy is genuinely
 worse placed than a browser extension.</p>
 
 <p>A popup rule means "block this URL, but only when it is opening a new window". uBO knows that
@@ -915,7 +928,7 @@ the <code>adblock</code> 0.9.8 source in the Cargo registry.</p>
   <li><strong>uBO's rule families:</strong> the separator regex
     <code>/(#@?(?:\$\?|\$|%|\?)?#).{1,2}/</code> at line 803, plus the dispatch in
     <code>parseExtPattern()</code> at line 2365.</li>
-  <li><strong>What we support:</strong> the match table at
+  <li><strong>What we support, as read in 0.9.8:</strong> the match table at
     <code>adblock-0.9.8/src/filters/network.rs:391–466</code>. Anything not in it hits
     <code>UnrecognisedOption</code> and the whole rule is discarded by
     <code>add_filter_list</code>, silently. 25 accepted spellings, one of which

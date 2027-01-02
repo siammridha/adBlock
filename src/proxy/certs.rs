@@ -354,7 +354,6 @@ mod tests {
     }
 
     fn scratch() -> (PathBuf, PathBuf) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let nanos = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

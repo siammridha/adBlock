@@ -5,6 +5,7 @@
 //! Prototype: images only, no video.
 
 use image::{DynamicImage, GenericImageView};
+use ort::environment::Environment;
 use ort::ep::coreml::ComputeUnits;
 use ort::ep::{CoreML, ExecutionProviderDispatch, OpenVINO};
 use ort::session::{RunOptions, Session};
@@ -67,32 +68,34 @@ pub(crate) fn dylib_path(model_path: &std::path::Path) -> std::path::PathBuf {
 /// One attempt at building a session with a specific provider list. `None`
 /// means this provider didn't take (missing on this host, or the loaded
 /// onnxruntime build wasn't compiled with it) — the caller tries the next.
-fn try_session(path: &std::path::Path, eps: Vec<ExecutionProviderDispatch>) -> Option<Session> {
-    Session::builder().ok()?.with_execution_providers(eps).ok()?.commit_from_file(path).ok()
+fn try_session(env: &Environment, path: &std::path::Path, eps: Vec<ExecutionProviderDispatch>) -> Option<Session> {
+    Session::builder(env).ok()?.with_execution_providers(eps).ok()?.commit_from_file(path).ok()
 }
 
 impl BlurModel {
     pub(crate) fn load(path: &std::path::Path) -> Result<Self, String> {
         let dylib = dylib_path(path);
-        ort::init_from(&dylib)
+        let env = ort::init_from(&dylib)
             .map_err(|e| format!("onnxruntime dylib at {}: {e}", dylib.display()))?
-            .commit();
+            .build()
+            .map_err(|e| e.to_string())?;
 
         // Ask each GPU provider alone, with error_on_failure so a provider
         // that can't actually register comes back as an Err here instead of
         // ort silently falling through to CPU inside a shared list — that's
         // the only way to know afterwards which one is really running.
         let (session, provider) = if let Some(session) =
-            try_session(path, vec![OpenVINO::default().with_device_type("GPU").build().error_on_failure()])
+            try_session(&env, path, vec![OpenVINO::default().with_device_type("GPU").build().error_on_failure()])
         {
             (session, "openvino")
         } else if let Some(session) = try_session(
+            &env,
             path,
             vec![CoreML::default().with_compute_units(ComputeUnits::CPUAndGPU).build().error_on_failure()],
         ) {
             (session, "coreml")
         } else {
-            let session = Session::builder()
+            let session = Session::builder(&env)
                 .map_err(|e| e.to_string())?
                 .commit_from_file(path)
                 .map_err(|e| e.to_string())?;

@@ -217,7 +217,7 @@ fn parse_sites(text: &str) -> Result<Vec<String>, String> {
 
 fn new_placeholder() -> Result<String, String> {
     let mut random = [0u8; 32];
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .secure_random
         .fill(&mut random)
         .map_err(|_| "no random numbers available".to_string())?;

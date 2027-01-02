@@ -564,16 +564,6 @@ fn to_origin_form<B>(req: Request<B>) -> Request<B> {
     Request::from_parts(parts, body)
 }
 
-pub fn ensure_crypto_provider() {
-    use std::sync::Once;
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        if rustls::crypto::CryptoProvider::get_default().is_none() {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        }
-    });
-}
-
 pub fn default_client_config() -> Arc<rustls::ClientConfig> {
     use std::sync::OnceLock;
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
@@ -594,7 +584,6 @@ const EXTRA_ROOTS_FILE: &str = "upstream-roots.pem";
 /// found in `certs_dir` (see [`EXTRA_ROOTS_FILE`]). A missing file is not an
 /// error — verification just falls back to the default roots.
 pub fn client_config_with_extra_roots(certs_dir: &std::path::Path) -> Arc<rustls::ClientConfig> {
-    ensure_crypto_provider();
     let mut roots = (*root_store()).clone();
 
     let path = certs_dir.join(EXTRA_ROOTS_FILE);
@@ -621,8 +610,7 @@ pub fn client_config_with_extra_roots(certs_dir: &std::path::Path) -> Arc<rustls
 }
 
 fn build_client_config(roots: Arc<rustls::RootCertStore>) -> Arc<rustls::ClientConfig> {
-    ensure_crypto_provider();
-    let verifier = rustls::client::WebPkiServerVerifier::builder(roots)
+    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(roots, chrome_provider())
         .build()
         .expect("root store is non-empty (webpki bundle is compiled in)");
     let mut config = rustls::ClientConfig::builder_with_provider(chrome_provider())
@@ -971,13 +959,14 @@ mod tests {
     async fn https_upstream_speaks_h2_on_one_reused_connection() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        ensure_crypto_provider();
         let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut server = rustls::ServerConfig::builder()
+        let mut server = rustls::ServerConfig::builder_with_provider(chrome_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![key.cert.der().clone()],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(key.key_pair.serialize_der().into()),
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key.signing_key.serialize_der().into()),
             )
             .unwrap();
         server.alpn_protocols = vec![b"h2".to_vec()];
@@ -1033,13 +1022,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_websocket_upgrade_uses_http1_and_hands_back_the_raw_stream() {
-        ensure_crypto_provider();
         let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut server = rustls::ServerConfig::builder()
+        let mut server = rustls::ServerConfig::builder_with_provider(chrome_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![key.cert.der().clone()],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(key.key_pair.serialize_der().into()),
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key.signing_key.serialize_der().into()),
             )
             .unwrap();
         // h2 is preferred: only the client's own ALPN offer keeps it off h2.
