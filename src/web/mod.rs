@@ -97,6 +97,7 @@ pub struct Admin {
     certs: Arc<CertStore>,
     tester: Arc<Tester>,
     web_server_listen: String,
+    allowed_hosts: Vec<String>,
 }
 
 impl Admin {
@@ -115,6 +116,7 @@ impl Admin {
         certs: Arc<CertStore>,
         tester: Arc<Tester>,
         web_server_listen: String,
+        allowed_hosts: Vec<String>,
     ) -> Arc<Self> {
         Arc::new(Self {
             state,
@@ -130,6 +132,7 @@ impl Admin {
             certs,
             tester,
             web_server_listen,
+            allowed_hosts,
         })
     }
 
@@ -165,16 +168,22 @@ impl Admin {
         let path = req.uri().path().to_string();
         let query = req.uri().query().unwrap_or("").to_string();
 
-        // The rule-type tester owns everything under /test. It is a module like
-        // any other: we hand it the request and render what it returns.
         let host = req
             .headers()
             .get(hyper::header::HOST)
-            .and_then(|h| h.to_str().ok())
-            .unwrap_or("localhost")
+            .map_or("localhost", |h| h.to_str().unwrap_or(""))
             .to_string();
+
+        // The rule-type tester owns everything under /test. It is a module like
+        // any other: we hand it the request and render what it returns.
         if let Some(res) = self.tester.route(&method, &path, &query, &host) {
             return res;
+        }
+        if !self.answers_to(&host) {
+            return text_status(
+                StatusCode::FORBIDDEN,
+                "The dashboard does not answer to this name. Open it by IP address, or add the name to WEB_SERVER_HOSTS.",
+            );
         }
 
         // A page of another site can post any other content type here without the
@@ -243,6 +252,21 @@ impl Admin {
             }
             _ => text_status(StatusCode::NOT_FOUND, "not found"),
         }
+    }
+
+    /// A website can point its own name at this machine. Its pages then count as
+    /// the dashboard's own and could read and change everything, so a name that
+    /// anyone can register is refused unless it was allowed.
+    fn answers_to(&self, host: &str) -> bool {
+        let Ok(authority) = host.parse::<hyper::http::uri::Authority>() else {
+            return false;
+        };
+        let name = authority.host().trim_end_matches('.').to_ascii_lowercase();
+        let ip = name.trim_start_matches('[').trim_end_matches(']');
+        ip.parse::<std::net::IpAddr>().is_ok()
+            || !name.contains('.')
+            || PRIVATE_ENDINGS.iter().any(|end| name.ends_with(end))
+            || self.allowed_hosts.contains(&name)
     }
 
     async fn execute(&self, path: &str, body: &[u8]) -> AdminResponse {
@@ -324,6 +348,18 @@ fn drop_when_silent(stream: &tokio::net::TcpStream) {
 pub fn parse_addr(s: &str) -> Result<SocketAddr> {
     s.parse()
         .map_err(|e| Error::Config(format!("invalid web_server_listen '{s}': {e}")))
+}
+
+/// Endings nobody can register on the internet.
+const PRIVATE_ENDINGS: [&str; 7] =
+    [".localhost", ".local", ".lan", ".home", ".internal", ".home.arpa", ".test"];
+
+/// The names in `WEB_SERVER_HOSTS`, separated by commas.
+pub fn parse_hosts(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(|name| name.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 const DASHBOARD: &str = include_str!("dashboard.html");
@@ -438,6 +474,7 @@ mod tests {
             certs,
             Arc::new(Tester::memory()),
             "127.0.0.1:8081".to_string(),
+            parse_hosts("Dash.Example.com, ,other.example."),
         )
     }
 
@@ -475,6 +512,40 @@ mod tests {
         assert_eq!(admin.tester.enabled(), before);
         admin.route(post("/api/tester/config", &body)).await;
         assert_eq!(admin.tester.enabled(), !before, "the dashboard still can");
+    }
+
+    #[tokio::test]
+    async fn the_dashboard_refuses_a_name_anyone_could_register() {
+        let admin = admin(&[], Arc::new(CannedDownloader("")));
+        let as_host = |mut req: Request<Full<Bytes>>, host: &str| {
+            req.headers_mut().insert("host", host.parse().unwrap());
+            req
+        };
+        for host in [
+            "evil.example", "evil.example:8081", "127.0.0.1.evil.example", "evil.example.",
+            "evil-localhost.example", "notdash.example.com", "localhost@evil.example", "",
+        ] {
+            for path in ["/", "/api/stats"] {
+                let resp = admin.route(as_host(get(path), host)).await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{host} {path}");
+            }
+        }
+        let before = admin.tester.enabled();
+        let body = format!(r#"{{"enabled":{}}}"#, !before);
+        let resp = admin.route(as_host(post("/api/tester/config", &body), "evil.example")).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(admin.tester.enabled(), before);
+
+        for host in [
+            "127.0.0.1:8081", "192.168.1.5", "[::1]:8081", "localhost:8081", "nas", "nas.local",
+            "host.docker.internal:8081", "tester.test", "dash.example.com", "DASH.example.com.:443",
+            "other.example",
+        ] {
+            let resp = admin.route(as_host(get("/api/stats"), host)).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{host}");
+        }
+        let resp = admin.route(as_host(get("/test"), "tester.example")).await;
+        assert_eq!(resp.status(), StatusCode::OK, "the tester works on any name");
     }
 
     #[tokio::test]

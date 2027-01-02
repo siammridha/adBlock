@@ -48,7 +48,8 @@ first if the rules seem to be bending:
   files. The root chooses where the tree starts; it does not define the layout.
 - **`web_server_listen`.** It belongs to the web app, which owns no settings, so the
   root holds it: built-in default plus the `WEB_SERVER_LISTEN` environment
-  variable, validated in `main.rs`.
+  variable, validated in `main.rs`. `WEB_SERVER_HOSTS`, the extra names the
+  dashboard answers to, is held there for the same reason.
 - **`web` has no `api` facade.** It implements nothing and nothing imports it,
   so there is nothing to hide.
 - **Duplication is the point.** Three HTTP clients, three persistence helpers,

@@ -183,6 +183,12 @@ impl History {
 
 impl Inner {
     fn rotate(&mut self, idx: u64) {
+        // The clock can be set back. Move the history back with it, so no bucket
+        // lies in the future.
+        let ahead = self.buckets.back().map_or(0, |b| b.idx.saturating_sub(idx));
+        for b in &mut self.buckets {
+            b.idx = b.idx.saturating_sub(ahead);
+        }
         while self.buckets.front().is_some_and(|b| b.idx + self.window_buckets as u64 <= idx) {
             let b = self.buckets.pop_front().expect("front just checked");
             for m in 0..METRIC_COUNT {
@@ -250,6 +256,26 @@ mod tests {
         assert_eq!(s.totals[Metric::DnsQueries.index()], 1);
         assert_eq!(s.top_queried, vec![("new.example".to_string(), 1)]);
         assert_eq!(s.series[Metric::DnsQueries.index()][0], 1, "survivor sits at the window's edge");
+    }
+
+    #[test]
+    fn a_clock_set_back_keeps_the_history() {
+        let h = History::new();
+        h.record_at(T0, Metric::Requests, "a.example");
+        h.record_at(T0 + BUCKET_SECS, Metric::Requests, "b.example");
+
+        let earlier = T0 - 5 * 86_400;
+        let s = h.snapshot_at(earlier);
+        assert_eq!(s.series[Metric::Requests.index()][WINDOW_BUCKETS - 1], 1);
+        assert_eq!(s.series[Metric::Requests.index()][WINDOW_BUCKETS - 2], 1);
+
+        h.record_at(earlier, Metric::Requests, "c.example");
+        let s = h.snapshot_at(earlier);
+        assert_eq!(s.totals[Metric::Requests.index()], 3);
+        assert_eq!(s.series[Metric::Requests.index()][WINDOW_BUCKETS - 1], 2);
+
+        let s = h.snapshot_at(earlier + WINDOW_BUCKETS as u64 * BUCKET_SECS);
+        assert_eq!(s.totals[Metric::Requests.index()], 0);
     }
 
     #[test]
