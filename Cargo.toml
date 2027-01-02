@@ -16,49 +16,45 @@ futures-util = "0.3"
 socket2 = { version = "0.6", features = ["all"] }
 
 # TLS / MITM
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
-# aws-lc-rs is enabled alongside ring purely for its HPKE suites, which the
-# ring provider does not implement — they're what makes outbound Encrypted
-# Client Hello (ECH) possible. ring stays the process-wide default provider;
-# the ECH ClientConfig and the normal upstream one are both built on the aws-lc-rs
-# provider, re-ordered to read like Chrome. `brotli` adds certificate
-# compression, which Chrome also offers.
-rustls = { version = "0.23", default-features = false, features = ["ring", "aws-lc-rs", "std", "tls12", "logging", "brotli"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "logging"] }
+# aws-lc-rs has the HPKE suites that outbound Encrypted Client Hello (ECH) needs
+# and post-quantum key exchange; rustls has deprecated its ring provider. The
+# upstream ClientConfigs re-order its suites to read like Chrome. `brotli` adds
+# certificate compression, which Chrome also offers.
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12", "logging", "brotli"] }
 rustls-pemfile = "2"
-webpki-roots = "0.26"
+webpki-roots = "1"
 # Trust the OS/keychain root store for upstream verification (not just the
 # static Mozilla bundle) so MITM'd corporate/VPN networks work.
 rustls-native-certs = "0.8"
-rcgen = { version = "0.13", default-features = false, features = ["pem", "ring", "x509-parser"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring", "x509-parser"] }
 # Parse rejected upstream certs so verification failures name the actual issuer.
-x509-parser = "0.16"
+x509-parser = "0.18"
 
 # Ad blocking
 # `css-validation` pulls in the real selector parser. Without it the engine
 # stubs out validation and wraps every selector as plain CSS, so procedural
 # rules (`:has-text()`, `:upward()`, …) are mistaken for hide rules instead of
 # being classified as procedural.
-adblock = { version = "0.9", default-features = false, features = ["css-validation", "embedded-domain-resolver", "full-regex-handling"] }
-# Pin transitive `rmp` to a version compatible with adblock's rmp-serde 0.15.
-rmp = "=0.8.11"
+adblock = { version = "0.14", default-features = false, features = ["css-validation", "embedded-domain-resolver", "full-regex-handling"] }
 
 # Body decompression for a capture: bodies usually arrive gzip/br/deflate/zstd.
 # Pure-Rust decoders (no C toolchain): flate2 defaults to miniz_oxide, and
 # ruzstd is decode-only zstd.
 flate2 = "1"
-brotli = "7"
-ruzstd = "0.7"
+brotli = "9"
+ruzstd = "0.9"
 
 # Config / serde
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-base64 = "0.22"
+base64 = "0.23"
 
 # Logging / errors
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 hickory-proto = "0.26"
-lru = "0.18.0"
+lru = "0.19"
 
 # Server-side picture blur: runs the person detector on the way through
 # instead of in the visitor's browser. ort (ONNX Runtime bindings) with
@@ -67,7 +63,7 @@ lru = "0.18.0"
 # instead, which turns on Intel or Apple GPU acceleration. `image` decodes
 # whatever format a picture arrives in and always re-encodes the result as
 # JPEG.
-ort = { version = "2.0.0-rc.13", default-features = false, features = ["load-dynamic", "coreml", "openvino"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "coreml", "openvino"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "avif-native", "rayon"] }
 
 # Allocator: jemalloc returns freed memory to the OS far better than glibc
@@ -75,7 +71,7 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 # high-water-mark forever (the cause of multi-GB idle RSS). Not available on
 # MSVC, so gate it off there.
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = "0.6"
+tikv-jemallocator = "0.8"
 
 [dev-dependencies]
 # "full" (from [dependencies]) covers macros + runtime; test-util adds paused

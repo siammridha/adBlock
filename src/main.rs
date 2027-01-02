@@ -26,8 +26,6 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     // The root owns the on-disk data root and hands it to each module. Each
     // module builds its base config from its own built-in defaults; runtime
     // changes made in the admin UI persist to per-service files under the data

@@ -151,7 +151,7 @@ struct Zstd {
 }
 
 struct ZstdFrame {
-    inner: ruzstd::FrameDecoder,
+    inner: ruzstd::decoding::FrameDecoder,
     checksum: usize,
 }
 
@@ -184,7 +184,7 @@ impl Codec for Zstd {
                 }
                 self.done = false;
                 let checksum = if input[4] & 4 != 0 { 4 } else { 0 };
-                let mut inner = ruzstd::FrameDecoder::new();
+                let mut inner = ruzstd::decoding::FrameDecoder::new();
                 inner.init(input.reader()).map_err(|_| Broken)?;
                 self.frame.insert(ZstdFrame { inner, checksum })
             }
@@ -198,7 +198,7 @@ impl Codec for Zstd {
         if input.len() < 3 + content + if last { frame.checksum } else { 0 } {
             return Ok(Bytes::new());
         }
-        let one = ruzstd::BlockDecodingStrategy::UptoBlocks(1);
+        let one = ruzstd::decoding::BlockDecodingStrategy::UptoBlocks(1);
         let ended = frame.inner.decode_blocks(input.reader(), one).map_err(|_| Broken)?;
         let out = frame.inner.collect().unwrap_or_default();
         if ended {

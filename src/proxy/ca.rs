@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose,
+    BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::ServerConfig;
@@ -15,8 +15,7 @@ use tokio::sync::Mutex;
 use crate::proxy::error::{Error, Result};
 
 pub struct CertAuthority {
-    ca_cert: Certificate,
-    ca_key: KeyPair,
+    issuer: Issuer<'static, KeyPair>,
     ca_der: CertificateDer<'static>,
     ca_pem: String,
     cache: Mutex<HashMap<String, Arc<ServerConfig>>>,
@@ -35,15 +34,11 @@ impl CertAuthority {
         let key_pem = std::fs::read_to_string(key_path)?;
         let key =
             KeyPair::from_pem(&key_pem).map_err(|e| Error::Tls(format!("ca key parse: {e}")))?;
-        let params = CertificateParams::from_ca_cert_pem(&cert_pem)
+        let issuer = Issuer::from_ca_cert_pem(&cert_pem, key)
             .map_err(|e| Error::Tls(format!("ca cert parse: {e}")))?;
-        let ca_cert = params
-            .self_signed(&key)
-            .map_err(|e| Error::Tls(format!("ca rebuild: {e}")))?;
         let ca_der = pem_cert_to_der(&cert_pem)?;
         Ok(Self {
-            ca_cert,
-            ca_key: key,
+            issuer,
             ca_der,
             ca_pem: cert_pem,
             cache: Mutex::new(HashMap::new()),
@@ -70,15 +65,16 @@ impl CertAuthority {
             .map_err(|e| Error::Tls(format!("leaf params: {e}")))?;
         params.distinguished_name.push(DnType::CommonName, host);
         let leaf = params
-            .signed_by(&leaf_key, &self.ca_cert, &self.ca_key)
+            .signed_by(&leaf_key, &self.issuer)
             .map_err(|e| Error::Tls(format!("leaf sign: {e}")))?;
 
         let chain = vec![leaf.der().clone(), self.ca_der.clone()];
         let key_der =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
 
-        crate::proxy::http_client::ensure_crypto_provider();
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| Error::Tls(format!("server config: {e}")))?
             .with_no_client_auth()
             .with_single_cert(chain, key_der)
             .map_err(|e| Error::Tls(format!("server config: {e}")))
@@ -106,8 +102,7 @@ impl CertAuthority {
         let ca_der = ca_cert.der().clone();
         let ca_pem = ca_cert.pem();
         Ok(Self {
-            ca_cert,
-            ca_key: key,
+            issuer: Issuer::new(params, key),
             ca_der,
             ca_pem,
             cache: Mutex::new(HashMap::new()),
@@ -152,7 +147,7 @@ mod tests {
     use tokio::io::AsyncWriteExt;
     use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-    fn make_root() -> (Certificate, KeyPair, CertificateDer<'static>) {
+    fn make_root() -> (Issuer<'static, KeyPair>, CertificateDer<'static>) {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(vec![]).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -162,10 +157,10 @@ mod tests {
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         let cert = params.self_signed(&key).unwrap();
         let der = cert.der().clone();
-        (cert, key, der)
+        (Issuer::new(params, key), der)
     }
 
-    fn make_intermediate(root: &Certificate, root_key: &KeyPair) -> (String, String) {
+    fn make_intermediate(root: &Issuer<'_, KeyPair>) -> (String, String) {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(vec![]).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
@@ -177,7 +172,7 @@ mod tests {
             KeyUsagePurpose::CrlSign,
             KeyUsagePurpose::DigitalSignature,
         ];
-        let cert = params.signed_by(&key, root, root_key).unwrap();
+        let cert = params.signed_by(&key, root).unwrap();
         (cert.pem(), key.serialize_pem())
     }
 
@@ -193,10 +188,8 @@ mod tests {
 
     #[tokio::test]
     async fn leaf_from_loaded_intermediate_chains_to_root_only() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
-        let (root, root_key, root_der) = make_root();
-        let (int_pem, int_key_pem) = make_intermediate(&root, &root_key);
+        let (root, root_der) = make_root();
+        let (int_pem, int_key_pem) = make_intermediate(&root);
 
         let dir = scratch_dir();
         let cert_path = dir.join("int-cert.pem");
@@ -209,7 +202,9 @@ mod tests {
 
         let mut roots = RootCertStore::empty();
         roots.add(root_der).unwrap();
-        let client_cfg = ClientConfig::builder()
+        let client_cfg = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
 

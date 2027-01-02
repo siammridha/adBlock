@@ -47,6 +47,10 @@ const CUSTOM_SOURCE: &str = "config + ui";
 /// `$domain=` list, so a rule scoped to named pages correctly does not apply.
 const UNKNOWN_SOURCE: &str = "http://unknown.invalid/";
 
+/// `$method=` rules are not supported, so the engine is never told the method
+/// and none of them apply.
+const UNKNOWN_METHOD: &str = "";
+
 /// The in-page evaluator for procedural cosmetic rules. What `:has-text` or
 /// `:remove()` means is a filter-rule question, so the rules and the evaluator
 /// that reads them both belong here.
@@ -516,27 +520,30 @@ impl AdBlocker {
         // unscoped rules to decide. `domain=~a.example`, which names no page at
         // all, still applies, as it should.
         let source_url = if source_url.is_empty() { UNKNOWN_SOURCE } else { source_url };
-        let request = match Request::new(url, source_url, request_type) {
+        let request = match Request::new(url, source_url, request_type, UNKNOWN_METHOD) {
             Ok(r) => r,
             Err(_) => return BlockDecision::pass(),
         };
         let engine = self.core.engine.read().expect("engine lock").clone();
         let result = engine.check_network_request(&request);
+        let blocked = result.should_block();
         let allow = self.decisions.settings();
         let may_blur = allow.blurring_server() && !self.blur_skip.matches(url);
         BlockDecision {
-            blocked: result.matched,
+            blocked,
             // Filled in by `check`, which is the only way in here.
             host_wide: false,
-            attribution: self.attribution(result.filter.as_deref()),
-            redirect: (result.matched && allow.redirect)
+            attribution: self.attribution(
+                result.filter.as_ref().and_then(|f| f.raw_line.as_deref()),
+            ),
+            redirect: (blocked && allow.redirect)
                 .then(|| result.redirect.as_deref().and_then(decode_redirect))
                 .flatten(),
             rewritten_url: allow.removeparam.then_some(result.rewritten_url).flatten(),
             // `$csp` only ever applies to a page the browser is going to render,
             // and the engine itself ignores every other request type, so this
             // costs nothing on the requests it does not concern.
-            csp: (allow.csp && !result.matched)
+            csp: (allow.csp && !blocked)
                 .then(|| engine.get_csp_directives(&request))
                 .flatten(),
             // The server-side blur prototype is the other reason to buffer a
@@ -544,7 +551,7 @@ impl AdBlocker {
             // request looked like an image is a guess (a script can fetch one
             // just as well); whether the response actually is one is decided
             // for real once its headers arrive, in `reads_body`.
-            wants_body: !result.matched
+            wants_body: !blocked
                 && ((renders_a_page && allow.injects())
                     || (!renders_a_page && may_blur)),
             // Filled in by `check`, which is the only way in here.
@@ -1111,7 +1118,7 @@ fn decode_redirect(data_url: &str) -> Option<Redirect> {
 /// not show — the parse options, the debug/optimize flags, or an upgrade of the
 /// `adblock` dependency. Every cached engine written under an older number is
 /// then ignored and rebuilt.
-const ENGINE_CACHE_FORMAT: u32 = 1;
+const ENGINE_CACHE_FORMAT: u32 = 2;
 
 /// The enabled lists in a fixed order, so the same rules always give the same
 /// engine and the same cache key however the store handed them over. The disk
@@ -1161,9 +1168,11 @@ fn build_engine(
 
     let mut filter_set = FilterSet::new(true);
     for l in enabled_in_order(lists) {
-        filter_set.add_filter_list(&l.text, ParseOptions::default());
+        filter_set.add_filter_list(l.text.clone(), ParseOptions::default());
     }
-    let mut engine = Engine::from_filter_set(filter_set, false);
+    // Not optimized: the rules are kept as written rather than combined, so a
+    // matched rule can be reported as it was typed.
+    let mut engine = Engine::new_with_filter_set_no_optimize(filter_set);
     if !resources.is_empty() {
         engine.use_resources(resources.iter().cloned());
     }
@@ -1178,9 +1187,7 @@ fn load_cached_engine(path: &Path, key: u64) -> Option<Engine> {
     if bytes.len() < 8 || u64::from_le_bytes(bytes[..8].try_into().ok()?) != key {
         return None;
     }
-    // `false` to match `from_filter_set` below: the rules are kept as written
-    // rather than combined, so a matched rule can be reported as it was typed.
-    let mut engine = Engine::new(false);
+    let mut engine = Engine::default();
     match engine.deserialize(&bytes[8..]) {
         Ok(()) => Some(engine),
         Err(e) => {
@@ -1251,13 +1258,7 @@ fn remove_unfinished_writes(path: &Path) {
 fn save_cached_engine(path: &Path, key: u64, engine: Arc<Engine>) {
     // Scriptlet and `$redirect` resources are not part of the serialized form;
     // they are applied to the engine again on the way back in.
-    let body = match engine.serialize_raw() {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::warn!(error = ?e, "serializing engine for cache");
-            return;
-        }
-    };
+    let body = engine.serialize();
     // The write below is the slow part; a replaced engine need not outlive it.
     drop(engine);
     let started = std::time::Instant::now();
@@ -1350,10 +1351,10 @@ mod tests {
         let lists = vec![entry("||ads.example.com^")];
         let hits = |e: &Engine| {
             e.check_network_request(
-                &Request::new("https://ads.example.com/x.png", "https://news.org/", "image")
+                &Request::new("https://ads.example.com/x.png", "https://news.org/", "image", "GET")
                     .unwrap(),
             )
-            .matched
+            .should_block()
         };
 
         // The engine read back from the cache blocks the same request, so the
@@ -1408,7 +1409,7 @@ mod tests {
         assert!(!dir.join("engine.1a2b.tmp").exists());
         assert!(dir.join("easylist.txt").exists(), "only unfinished writes go");
 
-        let engine = || Arc::new(Engine::new(false));
+        let engine = || Arc::new(Engine::default());
         let replaced = engine();
         let newest = engine();
         let turn = cache.writing.lock().unwrap();
