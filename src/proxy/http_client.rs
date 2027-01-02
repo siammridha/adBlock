@@ -3,14 +3,18 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use hyper::body::Incoming;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
+use lru::LruCache;
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::body::Upload;
@@ -37,6 +41,29 @@ fn replay_or_surface(
 }
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long one address of a site gets before the next one is tried beside it.
+const NEXT_ADDRESS_AFTER: Duration = Duration::from_millis(250);
+/// How long requests to a site known to speak h2 wait for the connection that is
+/// already being opened, before they open their own.
+const JOIN_WAIT: Duration = Duration::from_secs(1);
+const KNOWN_H2_SITES: usize = 1024;
+
+/// Connections being opened. Each passes on what it became if that was h2, and
+/// closes without a word if it was not, failed, or was given up.
+type Opening = Mutex<HashMap<PoolKey, watch::Receiver<Option<H2Conn>>>>;
+
+/// The request whose connection the others to the same site are told about.
+struct Opener<'a> {
+    opening: &'a Opening,
+    key: &'a PoolKey,
+    tell: watch::Sender<Option<H2Conn>>,
+}
+
+impl Drop for Opener<'_> {
+    fn drop(&mut self) {
+        self.opening.lock().expect("opening lock").remove(self.key);
+    }
+}
 
 #[derive(Clone)]
 pub struct HttpClient {
@@ -46,6 +73,8 @@ pub struct HttpClient {
     pool: Arc<Pool>,
     // One multiplexed connection per host; every request clones its sender.
     h2: Arc<Mutex<HashMap<PoolKey, Waiting<H2Conn>>>>,
+    opening: Arc<Opening>,
+    known_h2: Arc<Mutex<LruCache<PoolKey, ()>>>,
     /// For the connection, and again for the TLS handshake.
     connect_timeout: Option<Duration>,
     egress: Option<Arc<EgressPolicy>>,
@@ -79,6 +108,10 @@ impl HttpClient {
             tls_h1: tokio_rustls::TlsConnector::from(Arc::new(h1_only)),
             pool: Arc::new(Pool::new()),
             h2: Arc::default(),
+            opening: Arc::default(),
+            known_h2: Arc::new(Mutex::new(LruCache::new(
+                NonZeroUsize::new(KNOWN_H2_SITES).expect("not zero"),
+            ))),
             connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
             egress: None,
             dashboard_port: None,
@@ -160,18 +193,14 @@ impl HttpClient {
             }
         }
 
-        match self.dial(host, port, tls, false, false).await? {
+        let opened = if reuse && tls { self.open_or_join(&key).await } else { self.open(&key).await };
+        match opened? {
             (Dialed::H1(mut sender), ech) => {
                 let resp = sender.send_request(req).await?;
                 self.pool.park_when_ready(key, sender, ech);
                 Ok((resp, ech))
             }
             (Dialed::H2(mut sender), ech) => {
-                {
-                    let mut conns = self.h2.lock().expect("h2 lock");
-                    conns.retain(|_, w| w.usable());
-                    conns.insert(key, Waiting::new((sender.clone(), ech)));
-                }
                 let resp = sender.send_request(h2_request(req, host, port)).await?;
                 Ok((resp, ech))
             }
@@ -183,6 +212,67 @@ impl HttpClient {
         let waiting = conns.get_mut(key).filter(|w| w.usable())?;
         waiting.since = Instant::now();
         Some(waiting.conn.clone())
+    }
+
+    /// Opens a connection to a site, and keeps it for later requests if it is h2.
+    async fn open(&self, key: &PoolKey) -> std::result::Result<(Dialed, bool), BoxError> {
+        let (host, port, tls) = key;
+        let opened = self.dial(host, *port, *tls, false, false).await?;
+        let mut known = self.known_h2.lock().expect("known h2 lock");
+        if let (Dialed::H2(sender), ech) = &opened {
+            known.put(key.clone(), ());
+            let mut conns = self.h2.lock().expect("h2 lock");
+            conns.retain(|_, w| w.usable());
+            conns.insert(key.clone(), Waiting::new((sender.clone(), *ech)));
+        } else {
+            known.pop(key);
+        }
+        Ok(opened)
+    }
+
+    /// Like [`HttpClient::open`], but takes the connection another request is opening
+    /// if that one is ready first and can be shared. Only a site known to speak h2
+    /// is waited for: an HTTP/1.1 connection can't be shared, so waiting for one
+    /// would be lost time.
+    async fn open_or_join(&self, key: &PoolKey) -> std::result::Result<(Dialed, bool), BoxError> {
+        let (opener, mut opening) = {
+            let mut all = self.opening.lock().expect("opening lock");
+            match all.get(key) {
+                Some(opening) => (None, opening.clone()),
+                None => {
+                    let (tell, opening) = watch::channel(None);
+                    all.insert(key.clone(), opening.clone());
+                    (Some(Opener { opening: &self.opening, key, tell }), opening)
+                }
+            }
+        };
+        if let Some(opener) = opener {
+            // One may have finished since this request looked.
+            if let Some((sender, ech)) = self.h2_checkout(key) {
+                return Ok((Dialed::H2(sender), ech));
+            }
+            let opened = self.open(key).await?;
+            if let (Dialed::H2(sender), ech) = &opened {
+                opener.tell.send_replace(Some((sender.clone(), *ech)));
+            }
+            return Ok(opened);
+        }
+
+        let mut joined = std::pin::pin!(async move {
+            let conn = opening.wait_for(Option::is_some).await.ok()?.clone();
+            conn.map(|(sender, ech)| (Dialed::H2(sender), ech))
+        });
+        if self.known_h2.lock().expect("known h2 lock").contains(key) {
+            match tokio::time::timeout(JOIN_WAIT, &mut joined).await {
+                Ok(Some(conn)) => return Ok(conn),
+                Ok(None) => return self.open(key).await,
+                Err(_) => {}
+            }
+        }
+        tokio::select! {
+            Some(conn) = joined => Ok(conn),
+            opened = self.open(key) => opened,
+        }
     }
 
     async fn dial(
@@ -254,6 +344,8 @@ impl HttpClient {
         Ok(Some(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()))
     }
 
+    /// The first of these addresses to answer. One that stays silent does not hold
+    /// up the rest: they are started beside it, one at a time.
     async fn connect_first(
         &self,
         host: &str,
@@ -261,13 +353,21 @@ impl HttpClient {
         addrs: &[SocketAddr],
     ) -> std::result::Result<TcpStream, BoxError> {
         let mut last: BoxError = format!("no addresses resolved for {host}:{port}").into();
-        for addr in addrs {
-            match self.in_time("connecting to", host, TcpStream::connect(*addr)).await {
-                Ok(tcp) => return Ok(tcp),
-                Err(e) => last = e,
+        let mut left = addrs.iter();
+        let mut trying = FuturesUnordered::new();
+        loop {
+            if let Some(addr) = left.next() {
+                trying.push(self.in_time("connecting to", host, TcpStream::connect(*addr)));
+            }
+            tokio::select! {
+                done = trying.next() => match done {
+                    Some(Ok(tcp)) => return Ok(tcp),
+                    Some(Err(e)) => last = e,
+                    None => return Err(last),
+                },
+                () = tokio::time::sleep(NEXT_ADDRESS_AFTER), if left.len() > 0 => {}
             }
         }
-        Err(last)
     }
 
     async fn in_time<T, E: Into<BoxError>>(
@@ -377,6 +477,8 @@ async fn ech_connect(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
     use crate::proxy::handshake::handshake_h2;
     use crate::proxy::upstream_tls::chrome_provider;
@@ -486,10 +588,9 @@ mod tests {
         assert_eq!(&body[..], b"ok", "the request must be replayed on a fresh connection");
     }
 
-    #[tokio::test]
-    async fn https_upstream_speaks_h2_on_one_reused_connection() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
+    /// An HTTP/2 site, a client that trusts it, and a count of the connections made
+    /// to it. Connections after the first `answered` are left without a word.
+    async fn h2_site(answered: usize) -> (HttpClient, u16, Arc<AtomicUsize>) {
         let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let mut server = rustls::ServerConfig::builder_with_provider(chrome_provider())
             .with_safe_default_protocol_versions()
@@ -508,9 +609,13 @@ mod tests {
         let accepted = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&accepted);
         tokio::spawn(async move {
+            let mut silent = Vec::new();
             loop {
                 let (tcp, _) = listener.accept().await.unwrap();
-                seen.fetch_add(1, Ordering::SeqCst);
+                if seen.fetch_add(1, Ordering::SeqCst) >= answered {
+                    silent.push(tcp);
+                    continue;
+                }
                 let tls = acceptor.accept(tcp).await.unwrap();
                 let svc = hyper::service::service_fn(|req: Request<Incoming>| async move {
                     let authority = req.uri().authority().map(|a| a.to_string()).unwrap_or_default();
@@ -535,20 +640,70 @@ mod tests {
             .with_no_client_auth();
         config.alpn_protocols = alpn(false);
         let client = HttpClient::with_tls_config(Arc::new(config));
+        (client, port, accepted)
+    }
 
+    async fn get_over_h2(client: &HttpClient, port: u16) {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/x")
+            .header(hyper::header::HOST, "localhost")
+            .body(Upload::whole(Bytes::new()))
+            .unwrap();
+        let (resp, _) = client.send(req, "localhost", port, true).await.unwrap();
+        assert_eq!(resp.version(), hyper::Version::HTTP_2);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"localhost host_header=false");
+    }
+
+    #[tokio::test]
+    async fn https_upstream_speaks_h2_on_one_reused_connection() {
+        let (client, port, accepted) = h2_site(usize::MAX).await;
         for _ in 0..2 {
-            let req = Request::builder()
-                .method(Method::GET)
-                .uri("/x")
-                .header(hyper::header::HOST, "localhost")
-                .body(Upload::whole(Bytes::new()))
-                .unwrap();
-            let (resp, _) = client.send(req, "localhost", port, true).await.unwrap();
-            assert_eq!(resp.version(), hyper::Version::HTTP_2);
-            let body = resp.into_body().collect().await.unwrap().to_bytes();
-            assert_eq!(&body[..], b"localhost host_header=false");
+            get_over_h2(&client, port).await;
         }
         assert_eq!(accepted.load(Ordering::SeqCst), 1, "the second request must reuse the h2 connection");
+    }
+
+    #[tokio::test]
+    async fn first_requests_to_a_new_h2_site_take_whichever_connection_is_ready() {
+        let (client, port, _) = h2_site(1).await;
+        let all = futures_util::future::join_all((0..6).map(|_| get_over_h2(&client, port)));
+        tokio::time::timeout(Duration::from_secs(5), all).await.expect("stuck on a silent connection");
+        assert!(client.opening.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn requests_to_a_known_h2_site_open_one_connection_together() {
+        let (client, port, accepted) = h2_site(usize::MAX).await;
+        get_over_h2(&client, port).await;
+        client.h2.lock().unwrap().clear();
+        futures_util::future::join_all((0..6).map(|_| get_over_h2(&client, port))).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_silent_address_does_not_hold_up_the_next_one() {
+        // Nobody accepts here, so once its queue is full new connections get no answer.
+        let full = tokio::net::TcpSocket::new_v4().unwrap();
+        full.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let full = full.listen(1).unwrap();
+        let silent = full.local_addr().unwrap();
+        let mut queue = Vec::new();
+        while let Ok(Ok(tcp)) =
+            tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(silent)).await
+        {
+            queue.push(tcp);
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = listener.local_addr().unwrap();
+
+        let client = HttpClient::new();
+        let started = Instant::now();
+        let tcp = client.connect_first("h.example", 1, &[silent, live]).await.unwrap();
+        assert_eq!(tcp.peer_addr().unwrap(), live);
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        assert!(client.connect_first("h.example", 1, &[]).await.is_err());
     }
 
     #[tokio::test]

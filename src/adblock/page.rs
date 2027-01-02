@@ -45,28 +45,15 @@ impl AdBlocker {
         // about the class and id names appearing later. Its own switch: it costs
         // a script tag and a request per page, which is worth turning off
         // separately from the CSS.
-        let runtime = match on.runtime {
-            true => rewrite::COSMETIC_RUNTIME_JS.as_str(),
-            false => "",
-        };
+        let runtime = on.runtime.then(|| rewrite::COSMETIC_RUNTIME_JS.as_str());
         // Procedural rules — `:has-text`, `:upward`, `:remove()` — are cosmetic
         // filtering that a stylesheet cannot carry, so they ride the cosmetic
         // switch and go out with the page rather than being asked for later.
-        let procedural = rules.filter(|_| on.cosmetic).and_then(PageRules::procedural).unwrap_or_default();
+        let procedural = rules.filter(|_| on.cosmetic).and_then(PageRules::procedural);
         // Not a filter rule but the same kind of edit: a script Adblock puts
         // into the page, on Adblock's own switch. The caller never asks for it.
         let blur = on.blurring().then(|| rewrite::blur_runtime(on));
-        let js = [
-            scriptlets.as_ref().map_or("", |i| i.js.as_str()),
-            procedural.as_str(),
-            runtime,
-            blur.as_deref().unwrap_or_default(),
-        ]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-        PageScript { js, scriptlets: scriptlets.map(|i| i.names).unwrap_or_default() }
+        PageScript { scriptlets, procedural, runtime, blur }
     }
 
     /// Splice this page's cosmetic CSS, scriptlets and runtime into it.
@@ -84,6 +71,7 @@ impl AdBlocker {
         let rules = self.rules_to_inject(url, &on);
         let cosmetic = rules.as_ref().filter(|_| on.cosmetic);
         let script = self.page_script(&on, rules.as_ref());
+        let js = script.parts();
         // Only the class/id scan needs text, and it can be sloppy about bad
         // bytes: the names it finds are used to look up rules and never written
         // back into the page, so a mangled character just means one rule misses.
@@ -108,20 +96,20 @@ impl AdBlocker {
         // scriptlet or runtime alike.
         let body = match on.keep_csp {
             true => csp::open_page(body, &ours),
-            false if !script.js.is_empty() => csp::loosen_page(body),
+            false if !js.is_empty() => csp::loosen_page(body),
             false => body.into(),
         };
-        let out = rewrite::inject_into_html(&body, &css, &script.js, &ours.nonce)?;
+        let out = rewrite::inject_into_html(&body, &css, &js, &ours.nonce)?;
         if on.keep_csp {
             csp::open_headers(&mut parts.headers, &ours);
-        } else if !script.js.is_empty() {
+        } else if !js.is_empty() {
             csp::loosen_headers(&mut parts.headers);
         }
         parts.headers.remove(hyper::header::CONTENT_LENGTH);
         parts.headers.remove(hyper::header::CONTENT_ENCODING);
         Some(ResponseEdit {
             body: Some(out),
-            scriptlets: script.scriptlets,
+            scriptlets: script.scriptlets.map(|i| i.names).unwrap_or_default(),
             injected: [("blur script", on.blurring()), ("blur-on-load css", !blur_css.is_empty())]
                 .into_iter()
                 .filter(|(_, went_in)| *went_in)
@@ -164,10 +152,28 @@ impl AdBlocker {
     }
 }
 
-/// The script that goes into one page, and which scriptlets are in it.
+/// The scripts that go into one page. The two big ones are the same for every page,
+/// so they are kept apart and not copied until the page is put together.
 pub(super) struct PageScript {
-    pub(super) js: String,
-    pub(super) scriptlets: Vec<String>,
+    scriptlets: Option<ScriptletInjection>,
+    procedural: Option<String>,
+    runtime: Option<&'static str>,
+    blur: Option<Arc<str>>,
+}
+
+impl PageScript {
+    /// In the order they run.
+    pub(super) fn parts(&self) -> Vec<&str> {
+        [
+            self.scriptlets.as_ref().map(|i| i.js.as_str()),
+            self.procedural.as_deref(),
+            self.runtime,
+            self.blur.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
 }
 
 /// Everything the rules say about one page, asked for once.

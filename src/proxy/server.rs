@@ -649,7 +649,7 @@ impl Proxy {
                 let refusal = Response::builder()
                     .status(hyper::StatusCode::FORBIDDEN)
                     .header("content-type", "text/plain")
-                    .body(format!("blocked by the proxy: {why}\n").into_bytes())?;
+                    .body(format!("blocked by the proxy: {why}\n").into())?;
                 return Ok(answer(refusal, &recording, Outcome::Blocked, &why));
             }
         }
@@ -726,7 +726,7 @@ impl Proxy {
         let failure = Response::builder()
             .status(hyper::StatusCode::BAD_GATEWAY)
             .header("content-type", "text/plain; charset=utf-8")
-            .body(format!("the proxy could not reach this site: {cause}\n").into_bytes())?;
+            .body(format!("the proxy could not reach this site: {cause}\n").into())?;
         Ok(answer(failure, recording, Outcome::Failed, &cause))
     }
 
@@ -930,12 +930,11 @@ fn reported(piece: Frame<Bytes>, report: impl Fn(&Bytes)) -> Frame<Bytes> {
 
 /// Send on an answer that did not come from the server.
 fn answer(
-    resp: Response<Vec<u8>>,
+    resp: Response<Bytes>,
     recording: &Recording,
     outcome: Outcome,
     why: &str,
 ) -> Response<ResBody> {
-    let resp = resp.map(Bytes::from);
     recording.client_response(resp.status(), resp.headers(), Some(resp.body()));
     recording.finish(outcome, why);
     resp.map(full_body)

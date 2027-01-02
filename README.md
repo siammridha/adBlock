@@ -162,6 +162,9 @@ A few things the proxy does on its own:
 
 - A site that can't be reached gets a `502` page with the reason. A blocked
   request is still just dropped.
+- When a site has several addresses and one does not answer, the next one is tried
+  beside it after a quarter of a second.
+- The first requests to an HTTP/2 site share one connection when they can.
 - A `POST` is never sent twice, because the site may have acted on the first one.
 - A client connection that sends nothing for 2 minutes is closed. Up to 4096 are
   open at once and more wait their turn. There is no limit on how long a site may
@@ -963,7 +966,7 @@ upstream/DNS/clock), request-log recording, captures (buffered and streaming),
 on-demand capture (filter, unpacking, WebSocket messages, both sides of a changed
 page, blocked and failed requests, excluded tunnels, one page at a time),
 DNS upstream parsing/health and listener control, the admin API end-to-end
-in-process, the upstream HTTP client (loopback, redirects, HTTP/2 over TLS with connection reuse, WebSocket upgrades, header-name case), cosmetic CSS
+in-process, the upstream HTTP client (loopback, redirects, HTTP/2 over TLS with connection reuse and first requests sharing a connection, an address that does not answer, WebSocket upgrades, header-name case), cosmetic CSS
 generation (hide, `:style()`, and splitting operator rules out to the
 procedural evaluator), `$csp` header application, beacon re-matching, injection
 into non-UTF-8 pages, the live-DOM runtime and its endpoint, scriptlet

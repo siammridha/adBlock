@@ -22,6 +22,8 @@
 //! Adding one later is a line in `ROUTES` and the function it names. Nothing
 //! else moves: the proxy hands over every request already.
 
+use bytes::Bytes;
+
 use super::AdBlocker;
 
 /// The path every endpoint here lives under. Long and unlovely on purpose —
@@ -43,7 +45,7 @@ const TFJS_JS: &[u8] = include_bytes!("injected/tfjs-4.22.0.min.js");
 /// because they differ: the model's weights never change, and an answer worked
 /// out for one page is never right for another.
 pub(crate) struct Served {
-    pub body: Vec<u8>,
+    pub body: Bytes,
     pub mime: &'static str,
     pub cache: &'static str,
 }
@@ -88,7 +90,7 @@ fn cosmetic(adblock: &AdBlocker, _rest: &str, body: &[u8]) -> Answer {
     let css = adblock.cosmetic_css_for_names(&q.url, &q.classes, &q.ids);
     let json = serde_json::json!({ "css": css });
     Some(Served {
-        body: json.to_string().into_bytes(),
+        body: json.to_string().into(),
         mime: "application/json",
         cache: "no-store",
     })
@@ -106,7 +108,7 @@ fn blur_model(adblock: &AdBlocker, rest: &str, _body: &[u8]) -> Answer {
 /// copy is never an old one.
 fn blur_worker(_adblock: &AdBlocker, _rest: &str, _body: &[u8]) -> Answer {
     Some(Served {
-        body: super::rewrite::BLUR_WORKER_JS.as_bytes().to_vec(),
+        body: Bytes::from_static(super::rewrite::BLUR_WORKER_JS.as_bytes()),
         mime: "text/javascript",
         cache: "public, max-age=604800, immutable",
     })
@@ -114,7 +116,7 @@ fn blur_worker(_adblock: &AdBlocker, _rest: &str, _body: &[u8]) -> Answer {
 
 fn tfjs(_adblock: &AdBlocker, _rest: &str, _body: &[u8]) -> Answer {
     Some(Served {
-        body: TFJS_JS.to_vec(),
+        body: Bytes::from_static(TFJS_JS),
         mime: "text/javascript",
         cache: "public, max-age=604800, immutable",
     })

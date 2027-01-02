@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
+use bytes::Bytes;
 use engine::{compile, Compiled, EngineCache, EngineCore, ListEdit};
 use error::Result;
 use hangup::Hangup;
@@ -74,7 +75,7 @@ pub struct AdBlocker {
     /// from the extension.
     blur_model_dir: std::path::PathBuf,
     /// The files out of it that pages have asked for, so each is read once.
-    blur_model_files: Mutex<HashMap<String, Arc<[u8]>>>,
+    blur_model_files: Mutex<HashMap<String, Bytes>>,
     /// The server-side blur prototype's model, loaded on first use rather
     /// than at startup — most installs never turn `blur_server` on. `None`
     /// once loading has been tried and failed, so a broken or absent model
@@ -288,7 +289,7 @@ impl AdBlocker {
                 csp::open_headers(&mut parts.headers, &self.ours(url, &on));
             } else if on.runtime
                 || on.blurring()
-                || !self.page_script(&on, self.rules_to_inject(url, &on).as_ref()).js.is_empty()
+                || !self.page_script(&on, self.rules_to_inject(url, &on).as_ref()).parts().is_empty()
             {
                 csp::loosen_headers(&mut parts.headers);
             }

@@ -1,6 +1,7 @@
 //! What happens to a request: blocked, let through, or answered by Adblock itself.
 
 use adblock::request::Request;
+use bytes::Bytes;
 
 use super::rules::{names_host, RuleOrigins};
 use super::{classify, routes, AdBlocker};
@@ -314,11 +315,11 @@ impl AdBlocker {
     /// code keeps running; without one, a block is an empty `403`. What a block
     /// looks like is a filtering decision, so it is made here and the caller
     /// only sends it.
-    pub fn blocked_response(&self, decision: BlockDecision) -> hyper::Response<Vec<u8>> {
+    pub fn blocked_response(&self, decision: BlockDecision) -> hyper::Response<Bytes> {
         let forbidden = || {
             hyper::Response::builder()
                 .status(hyper::StatusCode::FORBIDDEN)
-                .body(Vec::new())
+                .body(Bytes::new())
                 .expect("static blocked response is always valid")
         };
         let Some(redirect) = decision.redirect else { return forbidden() };
@@ -327,7 +328,7 @@ impl AdBlocker {
         hyper::Response::builder()
             .status(hyper::StatusCode::OK)
             .header(hyper::header::CONTENT_TYPE, redirect.mime)
-            .body(redirect.body)
+            .body(redirect.body.into())
             .unwrap_or_else(|_| forbidden())
     }
 
@@ -341,13 +342,13 @@ impl AdBlocker {
         &self,
         decision: &BlockDecision,
         body: Option<&[u8]>,
-    ) -> Option<hyper::Response<Vec<u8>>> {
+    ) -> Option<hyper::Response<Bytes>> {
         let (handler, rest) = decision.route.as_ref()?;
         let Some(body) = body else {
             return Some(
                 hyper::Response::builder()
                     .status(hyper::StatusCode::PAYLOAD_TOO_LARGE)
-                    .body(Vec::new())
+                    .body(Bytes::new())
                     .expect("static too-large response is always valid"),
             );
         };
@@ -357,7 +358,7 @@ impl AdBlocker {
             return Some(
                 hyper::Response::builder()
                     .status(hyper::StatusCode::NOT_FOUND)
-                    .body(Vec::new())
+                    .body(Bytes::new())
                     .expect("static not-found response is always valid"),
             );
         };
