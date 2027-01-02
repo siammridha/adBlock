@@ -12,10 +12,14 @@ use tokio::net::TcpStream;
 
 const DEFAULT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// The most time one download may take, redirects included.
+const TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 #[derive(Clone)]
 pub struct HttpClient {
     tls: tokio_rustls::TlsConnector,
     connect_timeout: Option<std::time::Duration>,
+    total_timeout: std::time::Duration,
 }
 
 impl Default for HttpClient {
@@ -29,6 +33,7 @@ impl HttpClient {
         Self {
             tls: tokio_rustls::TlsConnector::from(client_config()),
             connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
+            total_timeout: TOTAL_TIMEOUT,
         }
     }
 
@@ -49,6 +54,12 @@ impl HttpClient {
         url: &str,
         max_bytes: usize,
     ) -> std::result::Result<Vec<u8>, String> {
+        tokio::time::timeout(self.total_timeout, self.download(url, max_bytes))
+            .await
+            .map_err(|_| format!("download took longer than {:?}", self.total_timeout))?
+    }
+
+    async fn download(&self, url: &str, max_bytes: usize) -> std::result::Result<Vec<u8>, String> {
         const MAX_REDIRECTS: usize = 5;
 
         let mut url = url.to_string();
@@ -65,11 +76,7 @@ impl HttpClient {
                     .get(hyper::header::LOCATION)
                     .and_then(|v| v.to_str().ok())
                     .ok_or("redirect without Location")?;
-                url = if loc.starts_with("http") {
-                    loc.to_string()
-                } else {
-                    format!("{}://{}{loc}", t.scheme, t.host)
-                };
+                url = t.redirect(loc)?;
                 continue;
             }
             if !resp.status().is_success() {
@@ -95,7 +102,7 @@ impl HttpClient {
         let req = Request::builder()
             .method(Method::GET)
             .uri(&t.path)
-            .header(hyper::header::HOST, &t.host)
+            .header(hyper::header::HOST, &t.authority)
             .header(hyper::header::USER_AGENT, "proxy")
             .body(Full::new(Bytes::new()))?;
 
@@ -140,6 +147,8 @@ where
 
 struct FetchTarget {
     scheme: String,
+    /// The host, with the port when the address names one.
+    authority: String,
     host: String,
     port: u16,
     path: String,
@@ -152,7 +161,10 @@ impl FetchTarget {
         if scheme != "http" && scheme != "https" {
             return Err(format!("unsupported scheme '{scheme}'"));
         }
-        let host = uri.host().ok_or("url has no host")?.to_string();
+        let authority = uri.authority().ok_or("url has no host")?;
+        let host = authority.host().to_string();
+        // Without a name and password, which do not belong in a `Host` header.
+        let authority = authority.as_str().rsplit('@').next().unwrap_or_default().to_string();
         let default_port = if scheme == "https" { 443 } else { 80 };
         let port = uri.port_u16().unwrap_or(default_port);
         let path = uri
@@ -160,7 +172,28 @@ impl FetchTarget {
             .map(|p| p.as_str())
             .unwrap_or("/")
             .to_string();
-        Ok(Self { scheme, host, port, path })
+        Ok(Self { scheme, authority, host, port, path })
+    }
+
+    /// The address a `Location` header of this one's answer leads to. Never from
+    /// HTTPS to plain HTTP, where anybody on the way could change the download.
+    fn redirect(&self, location: &str) -> Result<String, String> {
+        let lower = location.to_ascii_lowercase();
+        if lower.starts_with("http://") && self.scheme == "https" {
+            return Err(format!("refusing to follow a redirect from https to {location}"));
+        }
+        let (scheme, authority) = (&self.scheme, &self.authority);
+        Ok(if lower.starts_with("http://") || lower.starts_with("https://") {
+            location.to_string()
+        } else if location.starts_with("//") {
+            format!("{scheme}:{location}")
+        } else if location.starts_with('/') {
+            format!("{scheme}://{authority}{location}")
+        } else {
+            let path = self.path.split('?').next().unwrap_or("/");
+            let folder = &path[..path.rfind('/').map_or(0, |at| at + 1)];
+            format!("{scheme}://{authority}{folder}{location}")
+        })
     }
 }
 
@@ -231,6 +264,37 @@ mod tests {
         let client = HttpClient::new();
         let text = client.get_text(&format!("http://{raddr}/")).await.unwrap();
         assert_eq!(text, "rules");
+    }
+
+    #[test]
+    fn a_redirect_keeps_the_port_and_never_leaves_https() {
+        let from = FetchTarget::parse("https://x.example:8443/lists/a.txt?v=1").unwrap();
+        for (location, to) in [
+            ("/b.txt", "https://x.example:8443/b.txt"),
+            ("b.txt", "https://x.example:8443/lists/b.txt"),
+            ("//y.example/b.txt", "https://y.example/b.txt"),
+            ("HTTPS://y.example/b.txt", "HTTPS://y.example/b.txt"),
+        ] {
+            assert_eq!(from.redirect(location).unwrap(), to);
+        }
+        assert!(from.redirect("http://x.example/b.txt").is_err());
+        let plain = FetchTarget::parse("http://x.example/a.txt").unwrap();
+        assert!(plain.redirect("http://y.example/b.txt").is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_server_that_stops_answering_does_not_hold_the_download_forever() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nru").await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let mut client = HttpClient::new();
+        client.total_timeout = std::time::Duration::from_millis(300);
+        let err = client.get_text(&format!("http://{addr}/")).await.unwrap_err();
+        assert!(err.contains("longer than"), "err: {err}");
     }
 
     #[tokio::test]

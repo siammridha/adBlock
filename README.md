@@ -25,7 +25,8 @@ An intercepting HTTP/HTTPS proxy in Rust that blocks ads and trackers:
   browser's own policy engine block what a URL pattern cannot name.
 - **Scriptlet injection** — resolves uBlock Origin `##+js(…)` rules against the
   full uBO scriptlet library and injects the resulting JS into HTML pages.
-  Strips CSP so the injected script runs (a deliberate security tradeoff).
+  Strips most of the CSP so the injected script runs (a deliberate security
+  tradeoff).
   Toggleable at runtime. See [Scriptlet injection](#scriptlet-injection).
 - **CONNECT-stage host blocking** so whole-host rules apply even to
   certificate-pinned domains the proxy can't MITM. A CONNECT names a host and
@@ -77,7 +78,7 @@ allowed dependency edges, and how they are enforced are in
 | `proxy`   | The accept loop, plain-HTTP forwarding, CONNECT/MITM, WebSocket upgrades (`ws://` and MITM'd `wss://`, spliced over a dedicated HTTP/1.1 upstream connection), the signing CA and managed cert store, MITM exclusions, its pooled upstream HTTP client (HTTP/1.1 or HTTP/2 by ALPN, with a Chrome-ordered TLS handshake and HTTP/2 settings, close to a browser's but not identical), egress policy (resolver-only, IPv6). Request header names go upstream with the case and order the client wrote (`Host`, not `host`), because some sites reset a connection that differs from a browser's. It changes no request and no response: every one goes past the adblock API and whatever comes back is what it forwards, with the real token put in by `credentials` when a login is used. |
 | `credentials` | The saved logins: real tokens, the fake token for each, the sites each may go to, and the swap of one for the other. |
 | `dns`     | The DNS listener, cache, upstream pool (UDP/TCP/DoT/DoH) and health, rewrites, ECH stripping and probing. |
-| `stats`   | Counters, the rolling 24 h window, the event log, the request/query logs and their rotating files on disk, body capture storage and decoding, retention. |
+| `stats`   | Counters, the rolling 24 h window, the event log, the request/query logs and their rotating files on disk, retention, and on-demand captures, which are never stored. |
 | `tester`  | The rule-type test page at `/test`, the filter list it serves, its test assets, and the record of which of them arrived. Calls nothing — every verdict is reached in the browser, so the page reports on whichever blocker is running. |
 | `web`     | Nothing of its own. It instantiates the modules, calls their APIs, and renders the dashboard + JSON API on `web_server_listen`. |
 
@@ -128,7 +129,9 @@ for the exact commands. **You must supply a signing CA**: the proxy reads
 `data/certs/ca-cert.pem` / `data/certs/ca-key.pem` and refuses to start if
 they're missing — it never generates its own. (Once running, the dashboard's
 **Certificates** tab manages further CAs under `data/certs/` and picks which one
-is active; the switch takes effect on the next start.) Use a
+is active; the switch takes effect on the next start.) A pair added there must be
+a CA certificate and its own key, or it is refused. Key files are made readable
+only by the user the program runs as. Use a
 private-PKI intermediate (e.g. step-ca) so leaves chain to a root your devices
 already trust:
 
@@ -147,6 +150,20 @@ want for cert-pinned apps (banking, etc.). Manage them live in the dashboard's
 `data/settings/excluded-domains.conf` and survives restarts. An entry can be
 switched off instead of deleted — it stays in the list, but the host is
 inspected like any other.
+
+A few things the proxy does on its own:
+
+- A site that can't be reached gets a `502` page with the reason. A blocked
+  request is still just dropped.
+- A `POST` is never sent twice, because the site may have acted on the first one.
+- A client connection that sends nothing for 2 minutes is closed. Up to 4096 are
+  open at once and more wait their turn. There is no limit on how long a site may
+  take to answer.
+- Switching the proxy off, or moving it to another port, closes its open
+  connections. If its port is taken at start, the proxy stays off and the
+  dashboard still opens, so you can switch it on or change the port there.
+- A settings file that can't be read is reported in the log and left as it is.
+  The defaults are used until it is fixed.
 
 ### Logins
 
@@ -228,7 +245,10 @@ already in progress, and the blur all end, and a cancelled picture is not
 counted as processed.
 
 Pictures over 16 MiB, or with more than 67 million pixels (8192×8192), are passed
-on without a blur.
+on without a blur. At most two pictures are open at once; the rest wait their turn.
+
+The files in `data/blur-model` are read once and then kept in memory. Restart after
+changing them.
 
 Pictures that never show people, such as map tiles, can skip the server-side blur.
 Add their address under **Server blur skip list** in the dashboard's blur tab. An
@@ -294,16 +314,28 @@ With `web_server_listen` set (default `127.0.0.1:8081`), open
   type, URL). New rows stream in live; older ones page back through the log
   files on disk. Blocked requests show status `BLK`; opened tunnels show `OPEN`
   and flip to closed when the tunnel ends. The **Capture** button records
-  requests in full; see [Capturing requests](#capturing-requests).
+  requests in full; see [Capturing requests](#capturing-requests). A search reads
+  back through the newest 50,000 rows.
 - **Queries** — the same, for DNS: name, type, answer, upstream, cache hit,
   block decision.
-- **Rewrites** — local DNS records the resolver answers itself.
+- **Rewrites** — local DNS records the resolver answers itself. When a record
+  points at another name, that name goes through the local records and the cache
+  too. It is not blocked, because your own record wins over the blocklists.
 - **Settings** (DNS) — upstream servers and mode (failover / load-balance),
   bootstrap resolvers, cache size, TTL bounds, and the ECH switches, with live
   per-upstream health.
+  The cache holds at most 100,000 answers and 64 MB. With no maximum TTL set, an
+  answer is kept for at most one day. A server that answers `SERVFAIL` or
+  `REFUSED` counts as failed, and the next one is asked. Failover goes back to
+  the first server within about a minute of it working again.
 - **Errors / Activity** — colour-coded event streams.
 - **Custom filters** — the hand-maintained rule list.
-- **Blocklists** — view/add/edit/delete lists, and refresh them from source.
+- **Blocklists** — view/add/edit/delete lists, and refresh them from source. A list
+  is refused, and the old copy kept, if a line is longer than 128 KiB or has more
+  than 100 brackets inside each other. So is a download that has the name of a list
+  from another address. A download may take up to five minutes, and a redirect from
+  `https` to `http` is not followed. If `custom.txt` is damaged, a copy is kept next
+  to it as `custom.unreadable-<time>`.
 - **Excluded** — domains tunneled blind, no MITM.
 - **Settings** (proxy) — resolver-only egress and IPv6 off.
 - **Settings** (adblocker) — which rules adblock may act on: whether a block
@@ -316,7 +348,8 @@ With `web_server_listen` set (default `127.0.0.1:8081`), open
 - **Rule tester** — check any URL against the current rules without sending
   traffic; reports the outcome and matching rule.
 - **Statistics** — log retention, rotation, and the domains kept out of the
-  logs entirely.
+  logs entirely. A log file is also rotated when it reaches 1 GB. One older file
+  is kept, so each log takes at most 2 GB.
 - **Certificates** — the managed CAs, which one is active, and a **Download**
   link so a client can trust it.
 - **Setup** — the proxy address and the root-CA download.
@@ -370,6 +403,9 @@ pointing its own name at this machine and using the dashboard through your brows
 To open it by a real domain name, list the name in `WEB_SERVER_HOSTS`, for example
 `WEB_SERVER_HOSTS=dash.example.com,adblock.example.com`. The tester pages under
 `/test` work on any name.
+
+The dashboard serves at most 256 connections at once, and closes one that sends no
+request for 30 seconds.
 
 Every `POST` needs the header `content-type: application/json`, also when it has no
 body. Without it the answer is `415`. This stops other websites open in your browser
@@ -618,7 +654,8 @@ adblock's; the proxy only forwards the page that comes back.
 Adblock loads the library from `data/scriptlets/scriptlets.json` — a JSON array
 of `adblock::resources::Resource` objects (the adblock-rust format). A
 pre-generated copy ships in the repo and in the Docker image, so scriptlets work
-out of the box.
+out of the box. If the file is missing or damaged, the proxy starts without
+scriptlets and logs a warning.
 
 The same file holds the `$redirect` stand-in bodies, which apply whether or not
 scriptlet injection is on. So the file is loaded whenever it exists; the
@@ -670,7 +707,8 @@ How injection works:
 - **CSP is stripped** on every HTML response an inline script goes into, because
   a strict `Content-Security-Policy` would otherwise refuse it. This is a real,
   site-wide security downgrade — the tradeoff for the feature being on by
-  default. Note it is keyed on *any* injected script, so the live-DOM cosmetic
+  default. Only `frame-ancestors` is kept, which says who may put the page in a
+  frame. Note it is keyed on *any* injected script, so the live-DOM cosmetic
   runtime triggers it too; turning **Scriptlet injection** off no longer
   guarantees the CSP survives.
 - The **Scriptlets** dashboard tab and the `scriptlets injected` log lines show

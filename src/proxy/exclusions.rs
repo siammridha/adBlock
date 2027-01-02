@@ -51,6 +51,7 @@ impl ExclusionStore {
     }
 
     pub fn matching(&self, host: &str) -> Option<String> {
+        let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
         self.domains.read(|domains| {
             domains
                 .iter()
@@ -167,6 +168,16 @@ mod tests {
             s.add(d).unwrap();
         }
         s
+    }
+
+    #[test]
+    fn a_host_matches_however_it_is_written() {
+        let s = store("spelling", &["bank.com", "*.shop.com"]);
+        for host in ["BANK.COM", "bank.com.", "Www.Bank.Com."] {
+            assert_eq!(s.matching(host).as_deref(), Some("bank.com"), "{host}");
+        }
+        assert_eq!(s.matching("WWW.shop.com.").as_deref(), Some("*.shop.com"));
+        assert_eq!(s.matching("SHOP.com."), None);
     }
 
     #[test]

@@ -24,6 +24,11 @@ pub(crate) fn split_host_port(hostport: &str, default: u16) -> (String, u16) {
     }
 }
 
+/// An IPv6 host as an address, without the brackets a URL puts around it.
+pub(crate) fn bare_host(host: &str) -> &str {
+    host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host)
+}
+
 pub(crate) struct HttpTarget {
     pub scheme: String,
     pub host: String,
@@ -32,27 +37,6 @@ pub(crate) struct HttpTarget {
 }
 
 impl HttpTarget {
-    pub fn parse(url: &str) -> Result<Self, String> {
-        let uri: hyper::Uri = url.parse().map_err(|e| format!("bad url: {e}"))?;
-        let scheme = uri.scheme_str().unwrap_or("").to_string();
-        if scheme != "http" && scheme != "https" {
-            return Err(format!("unsupported scheme '{scheme}'"));
-        }
-        let host = uri.host().ok_or("url has no host")?.to_string();
-        let port = uri.port_u16().unwrap_or(default_port(&scheme));
-        let path = uri
-            .path_and_query()
-            .map(|p| p.as_str())
-            .unwrap_or("/")
-            .to_string();
-        Ok(Self {
-            scheme,
-            host,
-            port,
-            path,
-        })
-    }
-
     pub fn url(&self) -> String {
         if self.port == default_port(&self.scheme) {
             format!("{}://{}{}", self.scheme, self.host, self.path)
@@ -77,18 +61,8 @@ mod tests {
     }
 
     #[test]
-    fn http_target_parses_and_defaults_ports() {
-        let t = HttpTarget::parse("https://easylist.to/easylist/easyprivacy.txt").unwrap();
-        assert_eq!((t.scheme.as_str(), t.host.as_str(), t.port), ("https", "easylist.to", 443));
-        assert_eq!(t.path, "/easylist/easyprivacy.txt");
-        assert_eq!(t.url(), "https://easylist.to/easylist/easyprivacy.txt");
-
-        let t = HttpTarget::parse("http://mirror.example:8080").unwrap();
-        assert_eq!((t.port, t.path.as_str()), (8080, "/"));
-        assert_eq!(t.url(), "http://mirror.example:8080/", "non-default port stays");
-
-        assert!(HttpTarget::parse("ftp://example.com/list.txt").is_err());
-        assert!(HttpTarget::parse("/no/host").is_err());
+    fn bare_host_drops_only_ipv6_brackets() {
+        assert_eq!(bare_host("[::1]"), "::1");
+        assert_eq!(bare_host("example.com"), "example.com");
     }
-
 }

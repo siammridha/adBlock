@@ -2,8 +2,9 @@
 //! a JSON settings-override file (`OverrideStore`). Each module keeps its own
 //! copy — no shared helpers.
 
-use std::path::PathBuf;
-use std::sync::RwLock;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, RwLock};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -19,15 +20,22 @@ pub struct PersistedSet<T> {
     entries: RwLock<Vec<T>>,
     path: PathBuf,
     header: &'static str,
+    /// Why the file could not be read. Saving over it would lose what it holds.
+    unreadable: Option<String>,
 }
 
 impl<T: Entry + Clone> PersistedSet<T> {
     pub fn load(path: PathBuf, header: &'static str, normalize: impl FnOnce(&mut Vec<T>)) -> Self {
-        let mut entries: Vec<T> = std::fs::read_to_string(&path)
-            .map(|t| parse_lines(&t))
-            .unwrap_or_default();
+        let (text, unreadable) = match read_file(&path) {
+            Ok(text) => (text.unwrap_or_default(), None),
+            Err(e) => {
+                tracing::error!("{e}; it is ignored and will not be overwritten");
+                (String::new(), Some(e))
+            }
+        };
+        let mut entries: Vec<T> = parse_lines(&text);
         normalize(&mut entries);
-        Self { entries: RwLock::new(entries), path, header }
+        Self { entries: RwLock::new(entries), path, header, unreadable }
     }
 
     pub fn read<R>(&self, f: impl FnOnce(&[T]) -> R) -> R {
@@ -50,19 +58,68 @@ impl<T: Entry + Clone> PersistedSet<T> {
     }
 
     fn persist(&self, entries: &[T]) -> Result<()> {
-        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| Error::Config(format!("creating {}: {e}", dir.display())))?;
+        if let Some(e) = &self.unreadable {
+            return Err(Error::Config(format!("not saved: {e}")));
         }
         let body = format!(
             "{}\n{}\n",
             self.header,
             entries.iter().map(Entry::format).collect::<Vec<_>>().join("\n")
         );
-        std::fs::write(&self.path, body)
-            .map_err(|e| Error::Config(format!("writing {}: {e}", self.path.display())))
+        replace_file(&self.path, &body).map_err(Error::Config)
     }
 }
+
+/// `None` when there is no file yet. Anything else that stops it from being read
+/// is an error, so a damaged file is not mistaken for an empty one.
+fn read_file(path: &Path) -> std::result::Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("reading {}: {e}", path.display())),
+    }
+}
+
+/// Written beside the real file and renamed over it, so a crash or a full disk
+/// can't lose what was saved before.
+fn replace_file(path: &Path, body: &str) -> std::result::Result<(), String> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    }
+    // A link keeps pointing at the file it points at now.
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut tmp = path.clone().into_os_string();
+    tmp.push(".tmp");
+    let write = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        if let Ok(old) = std::fs::metadata(&path) {
+            file.set_permissions(old.permissions())?;
+        }
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &path)
+    };
+    let written = write().or_else(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        if only_writable_in_place(&e) { std::fs::write(&path, body) } else { Err(e) }
+    });
+    written.map_err(|e| format!("writing {}: {e}", path.display()))
+}
+
+/// A file mounted on its own, or in a folder that is closed to us, can only be
+/// written to, not replaced. After any other failure, such as a full disk, writing
+/// to it would lose the old content too.
+fn only_writable_in_place(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        e.kind(),
+        ErrorKind::ResourceBusy | ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+/// Held from reading a settings file to writing it back: several settings groups
+/// share one file.
+static SAVING: Mutex<()> = Mutex::new(());
 
 pub struct OverrideStore<T> {
     path: PathBuf,
@@ -75,16 +132,20 @@ impl<T: Default + Serialize + DeserializeOwned> OverrideStore<T> {
     }
 
     pub fn load(&self) -> T {
-        std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        match self.read() {
+            Ok((_, overrides)) => overrides,
+            Err(e) => {
+                tracing::error!("{e}; using the defaults, and the file will not be overwritten");
+                T::default()
+            }
+        }
     }
 
     /// Write these keys into the file, leaving every other key it holds alone.
     /// Several settings groups share one file, each writing only what it owns.
     pub fn save(&self, overrides: &T) -> std::result::Result<(), String> {
-        let mut merged = self.raw();
+        let _saving = SAVING.lock().expect("settings file lock");
+        let (mut merged, _) = self.read()?;
         let next = serde_json::to_value(overrides).map_err(|e| e.to_string())?;
         merge(&mut merged, next);
         self.write(&merged)
@@ -94,18 +155,23 @@ impl<T: Default + Serialize + DeserializeOwned> OverrideStore<T> {
     /// install starts with a full, editable settings file. Values already in the
     /// file win.
     pub fn ensure(&self, default: &T) {
-        let existing = self.raw();
+        let _saving = SAVING.lock().expect("settings file lock");
+        let Ok((existing, _)) = self.read() else { return };
         let Ok(mut merged) = serde_json::to_value(default) else { return };
         merge(&mut merged, existing);
         let _ = self.write(&merged);
     }
 
-    /// The file as raw JSON, or `Null` when it is missing or unreadable.
-    fn raw(&self) -> serde_json::Value {
-        std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or(serde_json::Value::Null)
+    /// The file as raw JSON, and the keys this group owns. A missing or empty file
+    /// is `Null`.
+    fn read(&self) -> std::result::Result<(serde_json::Value, T), String> {
+        let Some(text) = read_file(&self.path)?.filter(|t| !t.trim().is_empty()) else {
+            return Ok((serde_json::Value::Null, T::default()));
+        };
+        let parse = || Ok((serde_json::from_str(&text)?, serde_json::from_str(&text)?));
+        parse().map_err(|e: serde_json::Error| {
+            format!("damaged file {}: {e}", self.path.display())
+        })
     }
 
     fn write(&self, value: &serde_json::Value) -> std::result::Result<(), String> {
@@ -113,13 +179,8 @@ impl<T: Default + Serialize + DeserializeOwned> OverrideStore<T> {
         if self.path.as_os_str().is_empty() {
             return Ok(());
         }
-        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| format!("creating {}: {e}", dir.display()))?;
-        }
         let body = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-        std::fs::write(&self.path, body)
-            .map_err(|e| format!("writing {}: {e}", self.path.display()))
+        replace_file(&self.path, &body)
     }
 }
 
@@ -224,6 +285,49 @@ mod tests {
     }
 
     #[test]
+    fn a_file_in_a_closed_folder_can_still_be_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_path("closed");
+        let dir = path.parent().unwrap();
+        replace_file(&path, "one").unwrap();
+        let set = |mode| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        set(0o555);
+        let saved = replace_file(&path, "two");
+        set(0o755);
+        saved.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+    }
+
+    #[test]
+    fn a_save_replaces_the_file_whole_and_leaves_no_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_path("replace");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "a=1\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        // Still readable afterwards, so the old file was not written into.
+        let before = std::fs::File::open(&path).unwrap();
+
+        load(path.clone()).mutate(|v| (v.push(Kv("b".into(), 2)), true)).unwrap();
+
+        assert_eq!(std::io::read_to_string(before).unwrap(), "a=1\n");
+        assert_eq!(load(path.clone()).snapshot().len(), 2);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_damaged_list_is_not_overwritten() {
+        let path = temp_path("damaged");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"a=1\n\xff\xfe").unwrap();
+        let set = load(path.clone());
+        let err = set.mutate(|v| (v.push(Kv("b".into(), 2)), true)).unwrap_err();
+        assert!(err.to_string().contains("not saved"), "err: {err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"a=1\n\xff\xfe");
+    }
+
+    #[test]
     fn unchanged_mutations_write_nothing() {
         let path = temp_path("nochange");
         let set = load(path.clone());
@@ -249,8 +353,13 @@ mod tests {
         store.save(&Knobs { speed: Some(9) }).unwrap();
         assert_eq!(store.load(), Knobs { speed: Some(9) });
 
-        std::fs::write(&path, "{ not json").unwrap();
-        assert_eq!(store.load(), Knobs::default(), "corrupt file = no overrides, not a crash");
+        for damaged in ["{ not json", r#"{"speed": "fast"}"#] {
+            std::fs::write(&path, damaged).unwrap();
+            assert_eq!(store.load(), Knobs::default(), "corrupt file = no overrides, not a crash");
+            store.ensure(&Knobs { speed: Some(1) });
+            assert!(store.save(&Knobs { speed: Some(2) }).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged, "left for its owner to fix");
+        }
     }
 
     #[derive(Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]

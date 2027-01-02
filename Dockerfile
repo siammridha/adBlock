@@ -34,18 +34,23 @@ RUN cargo build --release
 # regenerate data/scriptlets/scriptlets.json by running tools/convert-ubo-scriptlets.mjs,
 # which must *evaluate* uBO's ESM modules — a JS job. We ship AWS LLRT (a ~14 MB
 # QuickJS runtime) instead of full Node (~40-150 MB). Arch-matched to the build
-# platform; override the pin with --build-arg LLRT_VERSION=...
+# platform. The file must have the SHA-256 below. Another version, set with
+# --build-arg LLRT_VERSION=..., is only checked when LLRT_SHA256 is given too.
 FROM alpine:3.23 AS llrt
 ARG TARGETARCH
 ARG LLRT_VERSION=v0.8.1-beta
+ARG LLRT_SHA256=
 RUN apk add --no-cache curl \
     && case "$TARGETARCH" in \
-         arm64) A=arm64 ;; \
-         amd64) A=x64 ;; \
+         arm64) A=arm64; SUM=5291e242e62cf7c1f6f3475166f08fb18d3ada353499552b5d85df676c1b4b8f ;; \
+         amd64) A=x64; SUM=06a7d84a4db1bccc9f2d22c60d3a2e9e2edd78f0ca3310e2e2a0e78fb376ee1a ;; \
          *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
        esac \
+    && if [ "$LLRT_VERSION" != v0.8.1-beta ]; then SUM=; fi \
+    && SUM="${LLRT_SHA256:-$SUM}" \
     && curl -fsSL -o /usr/local/bin/llrt \
          "https://github.com/awslabs/llrt/releases/download/${LLRT_VERSION}/llrt-container-${A}" \
+    && if [ -n "$SUM" ]; then echo "$SUM  /usr/local/bin/llrt" | sha256sum -c -; fi \
     && chmod +x /usr/local/bin/llrt
 
 # ---- runtime ---------------------------------------------------------------

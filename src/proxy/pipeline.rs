@@ -108,7 +108,7 @@ pub(crate) fn plan_connect(
     check: impl FnOnce(&str) -> Option<String>,
     exclusion: impl FnOnce(&str) -> Option<String>,
 ) -> ConnectPlan {
-    let host = authority.split(':').next().unwrap_or("").to_string();
+    let (host, _) = crate::proxy::target::split_host_port(authority, 443);
     let url = format!("https://{host}/");
     let verdict = if let Some(blocked_by) = check(&host) {
         ConnectVerdict::Deny { blocked_by }
@@ -154,6 +154,13 @@ mod tests {
     fn plan_origin_form_without_host_fails() {
         let r = req("/page", &[]);
         assert!(plan_request(&r, false).is_err());
+    }
+
+    #[test]
+    fn connect_to_an_ipv6_address_keeps_the_whole_address() {
+        let plan = plan_connect("[2001:db8::1]:443", |_| None, |_| None);
+        assert_eq!(plan.host, "[2001:db8::1]");
+        assert_eq!(plan.url, "https://[2001:db8::1]/");
     }
 
     #[test]

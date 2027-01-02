@@ -8,6 +8,9 @@ use std::time::Duration;
 
 use crate::adblock::error::{Error, Result};
 
+use super::disk::write_whole;
+use super::CUSTOM_LIST;
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ListId(String);
 
@@ -66,6 +69,19 @@ impl DiskStore {
     fn path(&self, id: &ListId) -> PathBuf {
         self.dir.join(format!("{id}.txt"))
     }
+
+    /// The user's own rules are written again at every start, so a file that could
+    /// not be read in full is moved out of the way of that.
+    fn set_aside(&self, path: &std::path::Path) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let kept = path.with_extension(format!("unreadable-{}", now.as_secs()));
+        match std::fs::rename(path, &kept) {
+            Ok(()) => tracing::warn!(path = %kept.display(), "your own rules could not be read in full; the file is kept here"),
+            Err(e) => tracing::warn!(path = %path.display(), error = %e, "keeping the unreadable file"),
+        }
+    }
 }
 
 impl ListStore for DiskStore {
@@ -80,8 +96,13 @@ impl ListStore for DiskStore {
                 continue;
             }
             let id = ListId::raw(path.file_stem().and_then(|s| s.to_str()).unwrap_or(""));
-            let text = match std::fs::read_to_string(&path) {
-                Ok(t) => t,
+            let bytes = std::fs::read(&path);
+            let damaged = !bytes.as_ref().is_ok_and(|b| std::str::from_utf8(b).is_ok());
+            if damaged && id == ListId::of(CUSTOM_LIST) {
+                self.set_aside(&path);
+            }
+            let text = match bytes {
+                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
                 Err(e) => {
                     tracing::warn!(path = %path.display(), error = %e, "skipping list");
                     continue;
@@ -97,15 +118,17 @@ impl ListStore for DiskStore {
     }
 
     fn persist(&self, id: &ListId, text: &str) -> Result<()> {
-        std::fs::create_dir_all(&self.dir)
-            .map_err(|e| Error::Config(format!("creating {}: {e}", self.dir.display())))?;
-        let path = self.path(id);
-        std::fs::write(&path, text)
-            .map_err(|e| Error::Config(format!("writing {}: {e}", path.display())))
+        write_whole(&self.path(id), text.as_bytes()).map_err(Error::Config)
     }
 
     fn remove(&self, id: &ListId) {
-        let _ = std::fs::remove_file(self.path(id));
+        let path = self.path(id);
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(path = %path.display(), error = %e, "removing list");
+            }
+            _ => {}
+        }
     }
 
     fn age(&self, id: &ListId) -> Option<Duration> {

@@ -33,13 +33,23 @@ impl ScriptletLibrary {
     // The resource file holds both scriptlets and the `$redirect` stand-in
     // bodies, and redirects apply whether or not scriptlet injection is on. So
     // load the file whenever there is one; `inject` only gates injection.
-    pub fn from_config(cfg: &AdblockConfig) -> Result<Self> {
+    pub fn from_config(cfg: &AdblockConfig) -> Self {
         let resources = if cfg.scriptlet_resources.as_os_str().is_empty() {
             Vec::new()
         } else if cfg.scriptlet_resources.exists() {
-            let resources = load_resources(&cfg.scriptlet_resources)?;
-            tracing::info!(count = resources.len(), "scriptlet resources loaded");
-            resources
+            match load_resources(&cfg.scriptlet_resources) {
+                Ok(resources) => {
+                    tracing::info!(count = resources.len(), "scriptlet resources loaded");
+                    resources
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "starting without scriptlets; use the admin UI's \"Update from uBO\" button"
+                    );
+                    Vec::new()
+                }
+            }
         } else {
             if cfg.inject_scriptlets {
                 tracing::warn!(
@@ -50,12 +60,12 @@ impl ScriptletLibrary {
             }
             Vec::new()
         };
-        Ok(Self {
+        Self {
             inject: cfg.inject_scriptlets,
             path: cfg.scriptlet_resources.clone(),
             fn_to_scriptlet: RwLock::new(build_fn_map(&resources)),
             resources: RwLock::new(Arc::new(resources)),
-        })
+        }
     }
 
     pub fn enabled(&self) -> bool {
@@ -81,11 +91,13 @@ impl ScriptletLibrary {
             .map(|d| d.as_millis() as u64)
     }
 
-    pub fn reload_from_disk(&self) -> Result<usize> {
-        let resources = load_resources(&self.path)?;
+    /// Use a new resource file and save it, unless it cannot be read.
+    pub(super) fn install(&self, file: &[u8]) -> Result<usize> {
+        let resources = parse_resources(file)?;
         if resources.is_empty() {
             return Err(Error::Config("scriptlet resource file is empty".into()));
         }
+        super::disk::write_whole(&self.path, file).map_err(Error::Config)?;
         let count = resources.len();
         *self.fn_to_scriptlet.write().expect("fn map lock") = build_fn_map(&resources);
         *self.resources.write().expect("resources lock") = Arc::new(resources);
@@ -141,10 +153,14 @@ impl ScriptletLibrary {
 pub(super) const TRUSTED: PermissionMask = PermissionMask::from_bits(1);
 
 fn load_resources(path: &Path) -> Result<Vec<Resource>> {
-    let text = std::fs::read_to_string(path).map_err(|e| {
+    let file = std::fs::read(path).map_err(|e| {
         Error::Config(format!("reading scriptlet resources {}: {e}", path.display()))
     })?;
-    let mut resources: Vec<Resource> = serde_json::from_str(&text)
+    parse_resources(&file)
+}
+
+fn parse_resources(file: &[u8]) -> Result<Vec<Resource>> {
+    let mut resources: Vec<Resource> = serde_json::from_slice(file)
         .map_err(|e| Error::Config(format!("parsing scriptlet resources: {e}")))?;
     for r in &mut resources {
         if r.name.starts_with("trusted-") {

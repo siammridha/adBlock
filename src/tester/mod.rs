@@ -57,16 +57,22 @@ fn hits() -> &'static Mutex<HashMap<String, Vec<Hit>>> {
 }
 
 const MAX_RUNS: usize = 8;
+/// Far more than the page asks for, so nothing it needs is left out.
+const MAX_HITS: usize = 1_000;
+const MAX_URL: usize = 2_048;
 
 fn record(run: &str, method: &Method, url: String) {
+    if url.len() > MAX_URL {
+        return;
+    }
     let mut map = hits().lock().unwrap();
     if map.len() > MAX_RUNS && !map.contains_key(run) {
         map.clear();
     }
-    map.entry(run.to_string()).or_default().push(Hit {
-        method: method.to_string(),
-        url,
-    });
+    let run = map.entry(run.to_string()).or_default();
+    if run.len() < MAX_HITS {
+        run.push(Hit { method: method.to_string(), url });
+    }
 }
 
 /// The tester: its on/off switch, and the file that remembers it.
@@ -415,6 +421,21 @@ mod tests {
 
         let other = body_of(Tester::memory().route(&Method::GET, "/test/hits", "run=run2", "localhost").unwrap()).await;
         assert!(!other.contains("removeparam"), "runs must not see each other");
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_requests_does_not_fill_the_memory() {
+        let t = Tester::memory();
+        let seen = |run: &str| {
+            body_of(Tester::memory().route(&Method::GET, "/test/hits", run, "localhost").unwrap())
+        };
+        t.route(&Method::GET, "/test/a/flood/long.gif", &"x".repeat(MAX_URL), "localhost").unwrap();
+        for _ in 0..MAX_HITS + 50 {
+            t.route(&Method::GET, "/test/a/flood/x.gif", "", "localhost").unwrap();
+        }
+        let hits = seen("run=flood").await;
+        assert_eq!(hits.matches("x.gif").count(), MAX_HITS);
+        assert!(!hits.contains("long.gif"));
     }
 
     #[tokio::test]

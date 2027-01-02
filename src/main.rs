@@ -37,7 +37,7 @@ async fn main() -> Result<()> {
     let adblock_cfg = adBlock::adblock::api::AdblockConfig::load(&data_dir)?;
     let dns_cfg = DnsConfig::load(&data_dir)?;
     // Stats is loaded before init_logging, which uses its level.
-    let logging_cfg = LoggingConfig::load(&data_dir)?;
+    let logging_cfg = LoggingConfig::load(&data_dir);
 
     // `web_server_listen` is wiring, not a Proxy concern: the root validates it, and
     // owns its one override. No module settings file holds it, so WEB_SERVER_LISTEN
@@ -76,7 +76,7 @@ async fn main() -> Result<()> {
         started: Instant::now(),
     };
     let state =
-        Arc::new(SharedState::new(info, &logging_cfg).with_data_dir(&logging_cfg.data_dir));
+        Arc::new(SharedState::new(info).with_data_dir(&logging_cfg.data_dir));
     adblock.set_stats(state.clone());
 
     tracing::info!(
@@ -157,9 +157,8 @@ async fn main() -> Result<()> {
             web::parse_hosts(&std::env::var("WEB_SERVER_HOSTS").unwrap_or_default()),
         );
         tokio::spawn(async move {
-            if let Err(e) = admin.serve(addr).await {
-                tracing::error!(error = %e, "admin web UI stopped");
-            }
+            let Err(e) = admin.serve(addr).await;
+            tracing::error!(error = %e, "admin web UI not started");
         });
     }
 
@@ -171,7 +170,7 @@ async fn main() -> Result<()> {
         adblock_cfg.auto_update_hours,
     );
 
-    proxy_runtime.start_initial().await?;
+    proxy_runtime.start_initial().await;
     dns_runtime.start_initial().await?;
     std::future::pending::<()>().await;
     Ok(())

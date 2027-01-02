@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use super::config::{DnsConfig, UpstreamMode};
 
+/// The most answers the cache may be set to hold.
+pub const MAX_CACHE_SIZE: usize = 100_000;
+
 macro_rules! dns_tunables {
     ($( $field:ident : $ty:ty ),+ $(,)?) => {
         #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -63,8 +66,21 @@ dns_tunables! {
 pub type SettingsStore = crate::dns::persist::OverrideStore<DnsOverrides>;
 
 impl EffectiveDnsSettings {
+    /// A settings file can hold a value that saving would refuse. Lower it, so
+    /// the program still starts.
+    #[must_use]
+    pub fn within_limits(mut self) -> Self {
+        if self.cache_size > MAX_CACHE_SIZE {
+            tracing::warn!(cache_size = self.cache_size, "dns cache_size is too large, using {MAX_CACHE_SIZE}");
+            self.cache_size = MAX_CACHE_SIZE;
+        }
+        self
+    }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.cache_size > MAX_CACHE_SIZE {
+            return Err(format!("cache_size must be at most {MAX_CACHE_SIZE}"));
+        }
         // 0 disables a bound, so only a conflict between two active bounds is invalid.
         if self.override_min_ttl_secs > 0 && self.override_max_ttl_secs > 0 && self.override_min_ttl_secs > self.override_max_ttl_secs {
             return Err(format!(
@@ -141,6 +157,9 @@ mod tests {
             ..Default::default()
         });
         assert!(disabled_max.validate().is_ok());
+        let huge = folded.clone().with(&DnsOverrides { cache_size: Some(usize::MAX), ..Default::default() });
+        assert!(huge.validate().unwrap_err().contains("cache_size"));
+        assert_eq!(huge.within_limits().cache_size, MAX_CACHE_SIZE);
         // Empty upstreams is allowed now: DNS may run with none configured.
         let empty = folded.with(&DnsOverrides { upstreams: Some(vec![]), ..Default::default() });
         assert!(empty.validate().is_ok());

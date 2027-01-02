@@ -19,7 +19,7 @@ mod upstream;
 
 use std::net::{Ipv6Addr, SocketAddr};
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hickory_proto::op::{Message, Query, ResponseCode};
@@ -33,15 +33,19 @@ pub use config::{BlockingMode, DnsConfig, UpstreamMode};
 use crate::stats::api::Metric;
 use crate::stats::api::{DnsOutcome, DnsRecord, EventKind, SharedState};
 
+use server::DnsHandles;
 use response::{base_response, error_response, finish_response, rcode_str, strip_ech_params, summarize_answers};
 
-pub use cache::{CacheStatus, DnsCache};
+pub use cache::CacheStatus;
+use cache::DnsCache;
 pub use rewrites::{Rewrite, RewriteAnswer, RewriteStore};
 pub use settings::DnsOverrides;
 use settings::EffectiveDnsSettings;
 pub use upstream::UpstreamStat;
 
 const REWRITE_TTL: u32 = 30;
+/// How many local records one answer may pass through, so a loop ends.
+const MAX_REWRITE_HOPS: usize = 8;
 
 /// The slice of Stats that the DNS service and its listener runtime need.
 /// Kept as a trait so DNS states exactly what it needs from Stats instead of
@@ -49,8 +53,7 @@ const REWRITE_TTL: u32 = 30;
 pub trait DnsEventLog: Send + Sync {
     fn count(&self, metric: Metric, domain: &str);
     fn count_block(&self, metric: Metric, domain: &str);
-    fn count_dns_error(&self);
-    fn log_actions(&self) -> bool;
+    fn record_dns_error(&self, domain: &str, cause: &str);
     fn log_event(&self, kind: EventKind, message: String);
     fn record_dns(&self, record: DnsRecord);
 }
@@ -64,12 +67,8 @@ impl DnsEventLog for SharedState {
         SharedState::count_block(self, metric, domain);
     }
 
-    fn count_dns_error(&self) {
-        SharedState::count_dns_error(self);
-    }
-
-    fn log_actions(&self) -> bool {
-        SharedState::log_actions(self)
+    fn record_dns_error(&self, domain: &str, cause: &str) {
+        SharedState::record_dns_error(self, domain, cause);
     }
 
     fn log_event(&self, kind: EventKind, message: String) {
@@ -97,23 +96,6 @@ pub struct DnsStatus {
     pub cache: CacheStatus,
 }
 
-pub struct DnsHandles {
-    udp: tokio::task::JoinHandle<()>,
-    tcp: tokio::task::JoinHandle<()>,
-}
-
-impl DnsHandles {
-    pub async fn shutdown(self) {
-        let tasks = [self.udp, self.tcp];
-        for t in &tasks {
-            t.abort();
-        }
-        for t in tasks {
-            let _ = t.await;
-        }
-    }
-}
-
 pub struct DnsService {
     adblock: Arc<AdBlocker>,
     state: Arc<dyn DnsEventLog>,
@@ -121,6 +103,9 @@ pub struct DnsService {
     live: RwLock<Arc<LiveDns>>,
     rewrites: RewriteStore,
     settings: settings::SettingsStore,
+    /// Held while the settings are read, changed and saved, so that two changes
+    /// at once do not undo each other.
+    editing: Mutex<()>,
     base: DnsConfig,
     listen: RwLock<SocketAddr>,
     // Wakes the ECH probe loop when it is parked (empty probe domain) after a
@@ -155,7 +140,7 @@ impl DnsService {
         // On first run, write the full default settings so the file exists and is
         // editable; an existing file is used as-is.
         settings.ensure(&DnsOverrides::from_effective(&base_eff));
-        let mut eff = base_eff.clone().with(&settings.load());
+        let mut eff = base_eff.clone().with(&settings.load()).within_limits();
         let resolver = match upstream::Resolver::new(
             &eff.upstreams,
             eff.upstream_mode,
@@ -184,6 +169,7 @@ impl DnsService {
             live: RwLock::new(Arc::new(LiveDns { resolver: Arc::new(resolver), settings: eff })),
             rewrites: RewriteStore::load(data_dir.join("dns-rewrites.conf")),
             settings,
+            editing: Mutex::new(()),
             base: cfg.clone(),
             listen: RwLock::new(listen),
             probe_wake: tokio::sync::Notify::new(),
@@ -196,15 +182,14 @@ impl DnsService {
     pub async fn start(self: &Arc<Self>, listen: SocketAddr) -> Result<DnsHandles> {
         let (udp, tcp) = server::bind(listen).await?;
         *self.listen.write().expect("dns listen lock") = listen;
-        let (udp, tcp) = server::spawn_listeners(self.clone(), udp, tcp);
-        Ok(DnsHandles { udp, tcp })
+        Ok(server::spawn_listeners(self.clone(), udp, tcp))
     }
 
     /// Spawn the periodic ECH probe. Runs for the life of the resolver, not the
     /// listener: the resolver serves in-process callers (e.g. the proxy) even
     /// while the listener is off, so its upstreams' ECH status is still shown
     /// and still worth probing. Call once.
-    pub(crate) fn spawn_ech_probe(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+    pub(crate) fn spawn_ech_probe(self: &Arc<Self>) {
         let svc = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -224,7 +209,7 @@ impl DnsService {
                     _ = svc.probe_wake.notified() => {}
                 }
             }
-        })
+        });
     }
 
     fn probe_schedule(&self) -> (String, u32) {
@@ -242,83 +227,104 @@ impl DnsService {
         Ok(live.resolver.probe_ech(&live.settings.ech_probe_domain).await)
     }
 
-    /// Add, remove, or park an upstream server. Adding resolves the hostname so
-    /// only the plain address is stored, then re-probes ECH so the new server's
-    /// support shows immediately.
+    /// Add, remove, or park an upstream server.
     pub async fn edit_upstreams(
         &self,
         cmd: commands::UpstreamCommand,
     ) -> std::result::Result<String, String> {
         use commands::UpstreamCommand as Cmd;
-        let previous = self.live().settings.upstreams.clone();
-        let mut list = previous.clone();
-        let mut added = None;
         let find = |list: &[String], spec: &str| {
             list.iter()
                 .position(|s| s == spec)
                 .ok_or_else(|| format!("no upstream '{spec}'"))
         };
-        let msg = match cmd {
-            Cmd::Delete { spec } => {
-                list.remove(find(&list, &spec)?);
-                format!("dns upstream removed: {spec}")
-            }
-            Cmd::SetEnabled { spec, enabled } => {
-                let i = find(&list, &spec)?;
+        match cmd {
+            Cmd::Delete { spec } => self.change_upstreams(|list| {
+                list.remove(find(list, &spec)?);
+                Ok(format!("dns upstream removed: {spec}"))
+            }),
+            Cmd::SetEnabled { spec, enabled } => self.change_upstreams(|list| {
+                let i = find(list, &spec)?;
                 let bare = spec.trim_start_matches('!').trim_start().to_string();
                 list[i] = if enabled { bare } else { format!("!{bare}") };
                 let addr = upstream::UpstreamAddr::parse(&list[i])?;
-                format!(
+                Ok(format!(
                     "dns upstream {}: {}",
                     if enabled { "enabled" } else { "disabled" },
                     addr.label()
-                )
-            }
-            Cmd::Add { name, host, scheme } => {
-                // Parse what was typed first: that validates the transport, the
-                // port, and rejects IPv6 before any network access.
-                let typed = upstream::UpstreamAddr::parse(&format!("{scheme}://{host}"))?;
-                let ip = self.resolver().resolve_host(&typed.host).await?;
-                let std::net::IpAddr::V4(ip) = ip else {
-                    return Err(format!("'{host}' resolves to IPv6 only; the resolver is IPv4-only"));
-                };
-                // Keep the hostname — it is what TLS verifies against — and pin
-                // the address it resolved to so queries skip the lookup.
-                let path = if typed.scheme == upstream::Scheme::Https { &typed.path } else { "" };
-                let pin = if typed.hostname().is_empty() { String::new() } else { format!("?ip={ip}") };
-                let spec = format!("{scheme}://{}:{}{path}{pin}#{name}", typed.host, typed.port);
-                let addr = upstream::UpstreamAddr::parse(&spec)?;
-                if list
-                    .iter()
-                    .filter_map(|s| upstream::UpstreamAddr::parse(s).ok())
-                    .any(|a| (a.scheme, &a.host, a.port) == (addr.scheme, &addr.host, addr.port))
-                {
-                    return Err(format!("{} is already configured", addr.host));
-                }
-                list.push(spec.clone());
-                added = Some((spec, format!("{name} ({})", addr.address())));
-                format!("dns upstream added: {name} ({ip})")
-            }
-        };
-        self.apply_settings(DnsOverrides { upstreams: Some(list), ..Default::default() })?;
-        // Only the new server needs a probe — the others kept their result across
-        // the rebuild. It doubles as the connectivity test: a server that cannot
-        // answer is not worth keeping, so undo the add and say why.
-        if let Some((spec, what)) = added {
-            let live = self.live();
-            let domain = &live.settings.ech_probe_domain;
-            if !domain.is_empty() && live.resolver.probe_ech_spec(&spec, domain).await.is_none() {
-                self.apply_settings(DnsOverrides {
-                    upstreams: Some(previous),
-                    ..Default::default()
-                })?;
-                return Err(format!(
-                    "{what} did not answer a test query — check the host, the port, and the \
-                     transport (DoH, DoT, or plain DNS)"
-                ));
-            }
+                ))
+            }),
+            Cmd::Add { name, host, scheme } => self.add_upstream(&name, &host, scheme).await,
         }
-        Ok(msg)
+    }
+
+    /// Resolves the hostname so that only the plain address is stored, and adds
+    /// the server once it has answered a test query.
+    async fn add_upstream(
+        &self,
+        name: &str,
+        host: &str,
+        scheme: &str,
+    ) -> std::result::Result<String, String> {
+        // Parse what was typed first: that validates the transport, the
+        // port, and rejects IPv6 before any network access.
+        let typed = upstream::UpstreamAddr::parse(&format!("{scheme}://{host}"))?;
+        let ip = self.resolver().resolve_host(&typed.host).await?;
+        let std::net::IpAddr::V4(ip) = ip else {
+            return Err(format!("'{host}' resolves to IPv6 only; the resolver is IPv4-only"));
+        };
+        // Keep the hostname — it is what TLS verifies against — and pin
+        // the address it resolved to so queries skip the lookup.
+        let path = if typed.scheme == upstream::Scheme::Https { &typed.path } else { "" };
+        let pin = if typed.hostname().is_empty() { String::new() } else { format!("?ip={ip}") };
+        let spec = format!("{scheme}://{}:{}{path}{pin}#{name}", typed.host, typed.port);
+        let addr = upstream::UpstreamAddr::parse(&spec)?;
+        let check_new = |list: &[String]| {
+            let known = list
+                .iter()
+                .filter_map(|s| upstream::UpstreamAddr::parse(s).ok())
+                .any(|a| (a.scheme, &a.host, a.port) == (addr.scheme, &addr.host, addr.port));
+            if known {
+                return Err(format!("{} is already configured", addr.host));
+            }
+            Ok(())
+        };
+        let live = self.live();
+        check_new(&live.settings.upstreams)?;
+
+        // The ECH probe doubles as the connectivity test.
+        let candidate = upstream::Resolver::new(
+            std::slice::from_ref(&spec),
+            live.settings.upstream_mode,
+            &live.settings.bootstrap,
+            self.base.upstream_timeout_ms,
+        )?;
+        let domain = &live.settings.ech_probe_domain;
+        if !domain.is_empty() && candidate.probe_ech(domain).await == 0 {
+            return Err(format!(
+                "{name} ({}) did not answer a test query — check the host, the port, and the \
+                 transport (DoH, DoT, or plain DNS)",
+                addr.address()
+            ));
+        }
+        self.change_upstreams(|list| {
+            check_new(list)?;
+            list.push(spec);
+            Ok(())
+        })?;
+        self.resolver().inherit_ech(&candidate);
+        Ok(format!("dns upstream added: {name} ({ip})"))
+    }
+
+    fn change_upstreams<R>(
+        &self,
+        change: impl FnOnce(&mut Vec<String>) -> std::result::Result<R, String>,
+    ) -> std::result::Result<R, String> {
+        let _editing = self.editing.lock().expect("dns settings lock");
+        let mut list = self.live().settings.upstreams.clone();
+        let out = change(&mut list)?;
+        self.save_settings(DnsOverrides { upstreams: Some(list), ..Default::default() })?;
+        Ok(out)
     }
 
     #[cfg(test)]
@@ -379,11 +385,17 @@ impl DnsService {
     }
 
     pub fn apply_settings(&self, upd: DnsOverrides) -> std::result::Result<(), String> {
+        let _editing = self.editing.lock().expect("dns settings lock");
+        self.save_settings(upd)
+    }
+
+    fn save_settings(&self, upd: DnsOverrides) -> std::result::Result<(), String> {
         let eff = self.live().settings.clone().with(&upd);
         self.realize(eff, || self.settings.save(&self.settings.load().merged_with(&upd)))
     }
 
     pub fn reset_settings(&self) -> std::result::Result<(), String> {
+        let _editing = self.editing.lock().expect("dns settings lock");
         self.realize(EffectiveDnsSettings::from_config(&self.base), || self.settings.reset())
     }
 
@@ -462,18 +474,16 @@ impl DnsService {
                 resp
             }
             plan::Verdict::Rewrite(answers) => {
-                let resp = self.rewrite_response(request, &query, &answers).await;
+                let resp = self.rewrite_response(request, &query, answers).await;
                 self.record(&log, &resp, RecordedAs::Rewritten);
                 resp
             }
             plan::Verdict::Blocked { attribution } => {
                 self.state.count_block(Metric::DnsBlocked, &domain);
-                if self.state.log_actions() {
-                    self.state.log_event(
-                        EventKind::Blocked,
-                        format!("DNS {} {domain} — {attribution}", query.query_type()),
-                    );
-                }
+                self.state.log_event(
+                    EventKind::Blocked,
+                    format!("DNS {} {domain} — {attribution}", query.query_type()),
+                );
                 let resp = self.blocked_response(request, &query);
                 self.record(&log, &resp, RecordedAs::Blocked { attribution });
                 resp
@@ -492,8 +502,9 @@ impl DnsService {
                     return resp;
                 }
                 match self.resolver().resolve(&query).await {
-                    Ok((mut resp, upstream)) => {
-                        self.cache.put(key, &resp);
+                    Ok((resp, upstream)) => {
+                        self.cache.put(key, resp.clone());
+                        let mut resp = Arc::unwrap_or_clone(resp);
                         if strip_ech {
                             let stripped = strip_ech_params(&mut resp);
                             if stripped > 0 {
@@ -505,9 +516,7 @@ impl DnsService {
                         resp
                     }
                     Err(e) => {
-                        self.state.count_dns_error();
-                        self.state
-                            .log_event(EventKind::Error, format!("dns {domain}: {e}"));
+                        self.state.record_dns_error(&domain, &e);
                         let resp = error_response(request, ResponseCode::ServFail);
                         self.record(&log, &resp, RecordedAs::Error { cause: e });
                         resp
@@ -521,41 +530,62 @@ impl DnsService {
         &self,
         request: &Message,
         query: &Query,
-        answers: &[RewriteAnswer],
+        mut answers: Vec<RewriteAnswer>,
     ) -> Message {
         let mut resp = base_response(request);
         let qtype = query.query_type();
-        for answer in answers {
-            match answer {
-                RewriteAnswer::V4(ip) if qtype == RecordType::A => {
-                    resp.add_answer(Record::from_rdata(
-                        query.name().clone(),
-                        REWRITE_TTL,
-                        RData::A(A(*ip)),
-                    ));
-                }
-                RewriteAnswer::Cname(target) => {
-                    let Ok(target) = Name::from_utf8(format!("{target}.")) else { continue };
-                    resp.add_answer(Record::from_rdata(
-                        query.name().clone(),
-                        REWRITE_TTL,
-                        RData::CNAME(CNAME(target.clone())),
-                    ));
-                    if matches!(qtype, RecordType::A | RecordType::AAAA) {
-                        if let Ok((upstream_resp, _)) =
-                            self.resolver().resolve(&Query::query(target, qtype)).await
-                        {
-                            for r in upstream_resp.answers {
-                                resp.add_answer(r);
-                            }
-                        }
+        let mut owner = query.name().clone();
+        for _ in 0..MAX_REWRITE_HOPS {
+            let mut next = None;
+            for answer in &answers {
+                match answer {
+                    RewriteAnswer::V4(ip) if qtype == RecordType::A => {
+                        resp.add_answer(Record::from_rdata(
+                            owner.clone(),
+                            REWRITE_TTL,
+                            RData::A(A(*ip)),
+                        ));
                     }
-                    break;
+                    RewriteAnswer::V4(_) => {}
+                    RewriteAnswer::Cname(target) => next = Some(target.clone()),
                 }
-                _ => {}
             }
+            let Some(target) = next else { return resp };
+            let Ok(name) = Name::from_ascii(format!("{target}.")) else { return resp };
+            resp.add_answer(Record::from_rdata(
+                owner,
+                REWRITE_TTL,
+                RData::CNAME(CNAME(name.clone())),
+            ));
+            if !matches!(qtype, RecordType::A | RecordType::AAAA) {
+                return resp;
+            }
+            answers = self.rewrites.matching(&target);
+            if answers.is_empty() {
+                let found = self.answer_for_target(request, Query::query(name, qtype)).await;
+                resp.metadata.response_code = found.metadata.response_code;
+                resp.add_answers(found.answers);
+                return resp;
+            }
+            owner = name;
         }
-        resp
+        error_response(request, ResponseCode::ServFail)
+    }
+
+    /// What a name that a local record points at resolves to. Not checked against
+    /// the blocklists: the user's own record wins over them.
+    async fn answer_for_target(&self, request: &Message, query: Query) -> Message {
+        let key = cache::Key::of(&query);
+        if let Some(cached) = self.cache.get(&key) {
+            return cached;
+        }
+        match self.resolver().resolve(&query).await {
+            Ok((resp, _)) => {
+                self.cache.put(key, resp.clone());
+                Arc::unwrap_or_clone(resp)
+            }
+            Err(_) => error_response(request, ResponseCode::ServFail),
+        }
     }
 
     fn blocked_response(&self, request: &Message, query: &Query) -> Message {
@@ -640,7 +670,6 @@ mod tests {
 
     use crate::adblock::api::{with_store, MemoryListStore};
     use crate::adblock::api::AdblockConfig;
-    use crate::stats::api::LoggingConfig;
     use crate::stats::api::StaticInfo;
     use hickory_proto::op::OpCode;
     use hickory_proto::rr::rdata::svcb::{EchConfigList, SvcParamKey, SvcParamValue, SVCB};
@@ -650,13 +679,10 @@ mod tests {
     use std::str::FromStr;
 
     fn real_state() -> Arc<SharedState> {
-        Arc::new(SharedState::new(
-            StaticInfo {
-                listen: String::new(),
-                started: Instant::now(),
-            },
-            &LoggingConfig { level: "info".into(), log_actions: true, log_requests: true, ..Default::default() },
-        ))
+        Arc::new(SharedState::new(StaticInfo {
+            listen: String::new(),
+            started: Instant::now(),
+        }))
     }
 
     fn build_service(
@@ -1011,7 +1037,12 @@ mod tests {
             BlockingMode::NullIp,
             vec![format!("udp://{up}")],
         );
-        let (udp_addr, tcp_addr) = server::bind_ephemeral(svc.clone()).await;
+        let (udp, tcp) = (
+            tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        );
+        let (udp_addr, tcp_addr) = (udp.local_addr().unwrap(), tcp.local_addr().unwrap());
+        let _running = server::spawn_listeners(svc.clone(), udp, tcp);
 
         let ask = |domain: &str| {
             let mut m = query_msg(domain, RecordType::A);
@@ -1094,6 +1125,75 @@ mod tests {
             RData::CNAME(CNAME(Name::from_str("target.example.").unwrap()))
         );
         assert_eq!(resp.answers[1].data, RData::A(A(std::net::Ipv4Addr::new(5, 6, 7, 8))));
+    }
+
+    #[tokio::test]
+    async fn a_name_a_record_points_at_is_followed_and_never_blocked() {
+        let up = fake_upstream(std::net::Ipv4Addr::new(10, 7, 7, 7)).await;
+        let dir = std::env::temp_dir().join("proxy-dns-svc-rw-follow");
+        let _ = std::fs::remove_dir_all(&dir);
+        let svc = build_service(
+            &["||ads.example^"],
+            BlockingMode::Nxdomain,
+            vec![format!("udp://{up}")],
+            dir,
+        );
+        for (domain, answer) in [
+            ("to-ads.lab", "ads.example"),
+            ("one.lab", "two.lab"),
+            ("two.lab", "10.9.9.9"),
+            ("*.wild.lab", "host.wild.lab"),
+            ("loop-a.lab", "loop-b.lab"),
+            ("loop-b.lab", "loop-a.lab"),
+        ] {
+            svc.rewrites().add(domain, answer).unwrap();
+        }
+        let ask = async |name: &str| svc.handle(&query_msg(name, RecordType::A)).await;
+        let address = |ip: [u8; 4]| RData::A(A(ip.into()));
+
+        assert_eq!(ask("ads.example.").await.metadata.response_code, ResponseCode::NXDomain);
+        assert_eq!(ask("to-ads.lab.").await.answers.last().unwrap().data, address([10, 7, 7, 7]));
+        assert_eq!(ask("one.lab.").await.answers.last().unwrap().data, address([10, 9, 9, 9]));
+        assert_eq!(ask("x.wild.lab.").await.answers.last().unwrap().data, address([10, 7, 7, 7]));
+        assert_eq!(ask("loop-a.lab.").await.metadata.response_code, ResponseCode::ServFail);
+    }
+
+    #[tokio::test]
+    async fn stopping_the_listeners_ends_open_connections_and_frees_the_port() {
+        let svc = service(&[], BlockingMode::NullIp);
+        let addr = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap()
+        };
+        let running = svc.start(addr).await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(5), running.shutdown()).await.unwrap();
+        let mut byte = [0u8; 1];
+        let read = tokio::io::AsyncReadExt::read(&mut client, &mut byte);
+        let read = tokio::time::timeout(Duration::from_secs(5), read).await;
+        assert!(matches!(read.expect("closed at once"), Ok(0) | Err(_)));
+        tokio::net::UdpSocket::bind(addr).await.expect("the port is free");
+    }
+
+    #[tokio::test]
+    async fn upstream_changes_made_at_the_same_time_are_all_kept() {
+        let mut specs = Vec::new();
+        for _ in 0..6 {
+            specs.push(fake_upstream(std::net::Ipv4Addr::new(10, 0, 0, 1)).await);
+        }
+        let svc = service_in("up-together", vec![]);
+        let adds = specs.iter().enumerate().map(|(i, addr)| {
+            svc.edit_upstreams(commands::UpstreamCommand::Add {
+                name: format!("s{i}"),
+                host: addr.to_string(),
+                scheme: "udp",
+            })
+        });
+        for added in futures_util::future::join_all(adds).await {
+            added.unwrap();
+        }
+        assert_eq!(svc.upstream_specs().len(), 6);
     }
 
     #[tokio::test]

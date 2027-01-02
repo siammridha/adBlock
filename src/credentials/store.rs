@@ -151,10 +151,8 @@ impl Credentials {
     pub fn swap(&self, host: &str, https: bool, headers: &mut HeaderMap) -> Result<bool, String> {
         // The connection goes to `host`, but a shared server picks the site by the
         // Host header, so both have to be the listed site.
-        let same_host = headers.get_all(HOST).iter().all(|h| {
-            h.to_str()
-                .is_ok_and(|h| h.split(':').next().unwrap_or(h).eq_ignore_ascii_case(host))
-        });
+        let same_host =
+            headers.get_all(HOST).iter().all(|h| h.to_str().is_ok_and(|h| names_site(h, host)));
         let logins = self.logins.read().expect("logins lock");
         let mut swapped_one = false;
         for (header, value) in headers.iter_mut() {
@@ -179,6 +177,15 @@ impl Credentials {
         }
         Ok(swapped_one)
     }
+}
+
+/// Whether a `Host` header is this site, alone or with a port number.
+fn names_site(header: &str, host: &str) -> bool {
+    let name = match header.split_once(':') {
+        Some((name, port)) if port.parse::<u16>().is_ok() => name,
+        _ => header,
+    };
+    name.eq_ignore_ascii_case(host)
 }
 
 /// The login whose placeholder this header carries, and the header with the real
@@ -316,6 +323,9 @@ mod tests {
         assert!(refused("gist.github.com", true, "gist.github.com"), "subdomains are not covered");
         assert!(refused("github.com", false, "github.com"), "plain http");
         assert!(refused("github.com", true, "evil.example"), "another site in the Host header");
+        for odd in ["github.com:x@evil.example", "github.com:443@evil.example", "github.com:"] {
+            assert!(refused("github.com", true, odd), "{odd}");
+        }
 
         let mut h = auth(&sent);
         h.insert(HOST, "github.com:443".parse().unwrap());
