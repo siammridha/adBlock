@@ -4,9 +4,10 @@
 //! passes, which is what the dashboard's "Ad blocking" toggle turns. Then three
 //! switches for what a block decision may carry: serving a `$redirect`
 //! stand-in body in place of a blocked resource, reporting the `$removeparam`
-//! cleaned URL, and adding the `$csp` directives to a page. Three more for what
-//! Adblock puts into a page it rewrites: cosmetic CSS, uBO scriptlets, and the
-//! live-DOM runtime. Then the picture blur, whose switches follow HaramBlur's
+//! cleaned URL, and adding the `$csp` directives to a page. One for keeping a
+//! site's own policy, edited to let our scripts in, instead of removing it. Three
+//! for what Adblock puts into a page it rewrites: cosmetic CSS, uBO scriptlets, and
+//! the live-DOM runtime. Then the picture blur, whose switches follow HaramBlur's
 //! one for one: its own switch, a switch each for blurring men and blurring
 //! women, a switch each for looking at images and at videos, a switch for
 //! covering only the people rather than the whole picture, a switch for draining
@@ -40,6 +41,7 @@ pub struct DecisionOverrides {
     pub redirect: Option<bool>,
     pub removeparam: Option<bool>,
     pub csp: Option<bool>,
+    pub keep_csp: Option<bool>,
     pub cosmetic: Option<bool>,
     pub scriptlets: Option<bool>,
     pub runtime: Option<bool>,
@@ -92,6 +94,7 @@ impl DecisionOverrides {
             redirect: flag("redirect"),
             removeparam: flag("removeparam"),
             csp: flag("csp"),
+            keep_csp: flag("keep_csp"),
             cosmetic: flag("cosmetic"),
             scriptlets: flag("scriptlets"),
             runtime: flag("runtime"),
@@ -120,6 +123,10 @@ pub struct DecisionSettings {
     pub redirect: bool,
     pub removeparam: bool,
     pub csp: bool,
+    /// Edit a site's own Content-Security-Policy so our scripts can run under it,
+    /// instead of removing it. Off by default: a scriptlet that adds more code to
+    /// the page later can still be stopped by a policy that was kept.
+    pub keep_csp: bool,
     pub cosmetic: bool,
     pub scriptlets: bool,
     pub runtime: bool,
@@ -187,6 +194,7 @@ pub struct DecisionPolicy {
     redirect: AtomicBool,
     removeparam: AtomicBool,
     csp: AtomicBool,
+    keep_csp: AtomicBool,
     cosmetic: AtomicBool,
     scriptlets: AtomicBool,
     runtime: AtomicBool,
@@ -226,6 +234,7 @@ impl DecisionPolicy {
             redirect: AtomicBool::new(saved.redirect.unwrap_or(true)),
             removeparam: AtomicBool::new(saved.removeparam.unwrap_or(true)),
             csp: AtomicBool::new(saved.csp.unwrap_or(true)),
+            keep_csp: AtomicBool::new(saved.keep_csp.unwrap_or(false)),
             cosmetic: AtomicBool::new(saved.cosmetic.unwrap_or(true)),
             scriptlets: AtomicBool::new(saved.scriptlets.unwrap_or(true)),
             runtime: AtomicBool::new(saved.runtime.unwrap_or(true)),
@@ -270,6 +279,7 @@ impl DecisionPolicy {
             redirect: self.redirect.load(Ordering::Relaxed),
             removeparam: self.removeparam.load(Ordering::Relaxed),
             csp: self.csp.load(Ordering::Relaxed),
+            keep_csp: self.keep_csp.load(Ordering::Relaxed),
             cosmetic: self.cosmetic.load(Ordering::Relaxed),
             scriptlets: self.scriptlets.load(Ordering::Relaxed),
             runtime: self.runtime.load(Ordering::Relaxed),
@@ -298,6 +308,7 @@ impl DecisionPolicy {
             (upd.redirect, &self.redirect),
             (upd.removeparam, &self.removeparam),
             (upd.csp, &self.csp),
+            (upd.keep_csp, &self.keep_csp),
             (upd.cosmetic, &self.cosmetic),
             (upd.scriptlets, &self.scriptlets),
             (upd.runtime, &self.runtime),
@@ -343,6 +354,7 @@ impl DecisionPolicy {
                 redirect: Some(snap.redirect),
                 removeparam: Some(snap.removeparam),
                 csp: Some(snap.csp),
+                keep_csp: Some(snap.keep_csp),
                 cosmetic: Some(snap.cosmetic),
                 scriptlets: Some(snap.scriptlets),
                 runtime: Some(snap.runtime),
@@ -501,11 +513,13 @@ mod tests {
             (true, true, true, true, true, true),
             "defaults are on"
         );
+        assert!(!s.keep_csp, "a site's own policy is removed until someone asks to keep it");
         assert!(path.exists(), "a fresh install gets a settings file to edit");
 
         let snap = policy.apply(&DecisionOverrides {
             redirect: Some(false),
             csp: Some(false),
+            keep_csp: Some(true),
             runtime: Some(false),
             ..Default::default()
         });
@@ -518,8 +532,8 @@ mod tests {
 
         let reloaded = DecisionPolicy::load(path.clone()).settings();
         assert_eq!(
-            (reloaded.redirect, reloaded.removeparam, reloaded.csp, reloaded.runtime),
-            (false, true, false, false)
+            (reloaded.redirect, reloaded.removeparam, reloaded.csp, reloaded.keep_csp, reloaded.runtime),
+            (false, true, false, true, false)
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

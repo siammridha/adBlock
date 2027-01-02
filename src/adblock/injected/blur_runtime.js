@@ -59,6 +59,8 @@
 // inside it, and that file's panel decides when run() happens and when stop()
 // does.
 (function () {
+  // What lets a stylesheet of ours in under the site's own policy.
+  var NONCE = document.currentScript.nonce;
   var AMOUNT = __BLUR_AMOUNT__;
   // Strictness runs 10–100, which is HaramBlur's own 0.1–1 written as a
   // percentage. In HaramBlur it moves an NSFW threshold, and there is no NSFW
@@ -162,24 +164,15 @@
   // 1 MB of library and 11 MB of weights, downloaded on the first page that has
   // a picture worth looking at; the browser caches both after that.
   //
-  // The weights do not come from a CDN because there is no CDN for them — they
-  // are HaramBlur's own files, so Adblock serves them out of its own store, on
-  // the page's own address. The worker is built from a string and loads them by
-  // absolute URL, because a blob worker has no page address to resolve against.
-  //
-  // ponytail: the library is fetched from someone else's host at page load.
-  // Adblock already serves the weights; put the library beside them if that ever
-  // matters.
-  var TFJS = "https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js";
-  var MODEL_BASE = location.origin + "__ROUTE_PREFIX__blur-model/";
+  // The detector runs in a worker, which is a file of Adblock's on the page's own
+  // address. See blur_worker.js. Written in full, because a page can move where a
+  // short address points with <base>.
+  var WORKER = location.origin + "__ROUTE_PREFIX__blur-worker.js?__BLUR_VERSION__";
 
-  // The model as HaramBlur exports and configures it: a 640x640 input, four box
-  // numbers and four class scores per candidate, and its own bars for how much
-  // two boxes may overlap and how many people it will report at once.
-  var MODEL_SIZE = 640;
   // How small a frame is made before the model is handed it, longest side.
   // HaramBlur's two caps: a picture at the model's own input size, a video frame
   // an eighth larger. Its floor of 512 never bites, because this model is 640.
+  var MODEL_SIZE = 640;
   var IMAGE_CAP = MODEL_SIZE;
   var VIDEO_CAP = Math.round(MODEL_SIZE * 1.125);
   // The picture is baked at close to full size, not at the model's cap: the
@@ -187,110 +180,6 @@
   // to 640 to save a downscale would give the sharp part away. Bounded so a huge
   // original does not build a canvas out of all proportion to what is on screen.
   var BAKE_CAP = 2048;
-  var CLASSES = ["woman", "man", "girl", "person"];
-  var MAX_DETECTED = 70;
-  var IOU = 0.7;
-
-  // The worker: hand it a frame, get back one entry per person found.
-  //
-  // The frame is padded out to a square at the top left and scaled into the
-  // model's input, which is what HaramBlur does. A picture stretched into a
-  // square instead would reach the detector with people no longer shaped like
-  // people. How much padding was added is kept, so the boxes can be put back
-  // onto the frame afterwards.
-  //
-  // The model's head is raw: it emits every candidate it has, with nothing
-  // suppressed and no box assembled, so that is done here. Step for step this is
-  // HaramBlur's own decode — centre and size to corners, best class per
-  // candidate, then non-max suppression on the score.
-  var WORKER_SRC = [
-    "importScripts('" + TFJS + "');",
-    "var SIZE = " + MODEL_SIZE + ", CLASSES = " + JSON.stringify(CLASSES) + ";",
-    "var MAX_DETECTED = " + MAX_DETECTED + ", IOU = " + IOU + ", SCORE = " + SCORE + ";",
-    "var canvas = new OffscreenCanvas(SIZE, SIZE);",
-    "var ctx = canvas.getContext('2d', { willReadFrequently: true });",
-    "var model = null;",
-    "var ready = tf.ready()",
-    "  .then(function () { return tf.loadGraphModel('" + MODEL_BASE + "model.json'); })",
-    "  .then(function (m) {",
-    "    model = m;",
-    "    postMessage({ ready: true, backend: tf.getBackend() });",
-    "  }, function (e) {",
-    "    postMessage({ ready: false, why: String((e && e.message) || e) });",
-    "    throw e;",
-    "  });",
-    "onmessage = function (e) {",
-    "  var id = e.data.id;",
-    "  var bmp = e.data.bmp, w = bmp.width, h = bmp.height;",
-    "  ready.then(function () {",
-    // A square as wide as the longer side, the frame in its top-left corner and
-    // the rest left black.
-    "    var side = Math.max(w, h), scale = SIZE / side;",
-    "    ctx.clearRect(0, 0, SIZE, SIZE);",
-    "    ctx.drawImage(bmp, 0, 0, w * scale, h * scale);",
-    "    bmp.close();",
-    "    var pixels = ctx.getImageData(0, 0, SIZE, SIZE);",
-    // [1, 4 + classes, N] comes out, a candidate per column. Transposed so that
-    // a candidate is a row, which is what every slice below reads.
-    "    var rows = tf.tidy(function () {",
-    "      var input = tf.browser.fromPixels(pixels).toFloat().div(255).expandDims(0);",
-    "      return model.execute(input).transpose([0, 2, 1]);",
-    "    });",
-    "    var boxes = tf.tidy(function () {",
-    "      var bw = rows.slice([0, 0, 2], [-1, -1, 1]);",
-    "      var bh = rows.slice([0, 0, 3], [-1, -1, 1]);",
-    "      var x = tf.sub(rows.slice([0, 0, 0], [-1, -1, 1]), tf.div(bw, 2));",
-    "      var y = tf.sub(rows.slice([0, 0, 1], [-1, -1, 1]), tf.div(bh, 2));",
-    // Suppression takes each box top edge first, not left edge first.
-    "      return tf.concat([y, x, tf.add(y, bh), tf.add(x, bw)], 2).squeeze();",
-    "    });",
-    "    var best = tf.tidy(function () {",
-    "      var c = rows.slice([0, 0, 4], [-1, -1, CLASSES.length]).squeeze(0);",
-    "      return [c.max(1), c.argMax(1)];",
-    "    });",
-    "    rows.dispose();",
-    // Nothing here is inside a tidy, because suppression is asynchronous. Every
-    // tensor made along the way is listed as it is made and the whole list is
-    // dropped at the end, whether the frame worked or not — a leak here is a
-    // leak per frame, and a video brings five a second.
-    "    var junk = [boxes, best[0], best[1]];",
-    "    return tf.image",
-    "      .nonMaxSuppressionAsync(boxes, best[0], MAX_DETECTED, IOU, SCORE)",
-    "      .then(function (keep) {",
-    "        var got = [boxes.gather(keep, 0), best[0].gather(keep, 0), best[1].gather(keep, 0)];",
-    "        junk.push(keep, got[0], got[1], got[2]);",
-    "        return Promise.all([got[0].array(), got[1].array(), got[2].array()]);",
-    "      })",
-    "      .then(function (got) {",
-    // Back off the padded square and onto the frame, as fractions of it, which
-    // is how the page places a patch.
-    "        var xr = side / (SIZE * w), yr = side / (SIZE * h);",
-    "        return got[0].map(function (b, i) {",
-    "          return {",
-    "            gender: CLASSES[got[2][i]],",
-    "            score: got[1][i],",
-    // No age: this model does not read one, and null is how the page is told to
-    // leave that gate alone rather than treat everyone as a newborn.
-    "            age: null,",
-    "            face: got[1][i],",
-    "            box: [b[1] * xr, b[0] * yr, b[3] * xr, b[2] * yr],",
-    "          };",
-    "        });",
-    "      })",
-    "      .finally(function () { tf.dispose(junk); });",
-    "  }).then(function (out) {",
-    "    postMessage({ id: id, out: out });",
-    "  }).catch(function (err) {",
-    // A frame the page is not allowed to read poisons the canvas it was drawn
-    // on, and every frame after it fails the same way on the same canvas — one
-    // cross-origin video would take every picture on the page down with it. So
-    // the canvas is thrown away on any failure rather than reused.
-    "    canvas = new OffscreenCanvas(SIZE, SIZE);",
-    "    ctx = canvas.getContext('2d', { willReadFrequently: true });",
-    "    postMessage({ id: id, out: null, why: String((err && err.message) || err) });",
-    "  });",
-    "};",
-  ].join("\n");
 
   // What a blur looks like, in one string, so the element filter, the patch
   // backdrop and the load animation cannot drift apart. HaramBlur's: a radius,
@@ -309,6 +198,7 @@
   if (IMAGES) HOLD.push("[data-ab-img]:not(." + CLASS + "-processed)");
 
   var sheet = document.createElement("style");
+  sheet.nonce = NONCE;
   sheet.textContent =
     "." + CLASS + "{filter:" + FILTER + "!important;transition:filter .1s ease!important}" +
     // A region cover is a box laid over a video, holding one patch per person to
@@ -413,9 +303,7 @@
     if (broken) return null;
     if (worker) return worker;
     try {
-      var url = URL.createObjectURL(new Blob([WORKER_SRC], { type: "text/javascript" }));
-      worker = new Worker(url);
-      URL.revokeObjectURL(url);
+      worker = new Worker(WORKER);
       worker.onmessage = function (e) {
         // The worker says once whether its models came up, so a page can tell
         // "it never loaded" apart from "nobody to blur here".
@@ -463,7 +351,7 @@
       }
       var id = ++seq;
       waiting[id] = resolve;
-      w.postMessage({ id: id, bmp: bmp }, [bmp]);
+      w.postMessage({ id: id, bmp: bmp, score: SCORE }, [bmp]);
     });
   }
 

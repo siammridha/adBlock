@@ -141,13 +141,14 @@ pub(super) fn edit_adblock_config(
     state.log_event(
         EventKind::Info,
         format!(
-            "adblock: redirect={} removeparam={} csp={}; \
+            "adblock: redirect={} removeparam={} csp={} keep_csp={}; \
              page injection: cosmetic={} scriptlets={} runtime={}; \
              blur={} (men={} women={} images={} videos={} regions={} gray={} on_load={} \
              hover_images={} hover_videos={} marks={} amount={} strictness={})",
             s.redirect,
             s.removeparam,
             s.csp,
+            s.keep_csp,
             s.cosmetic,
             s.scriptlets,
             s.runtime,

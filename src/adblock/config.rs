@@ -38,6 +38,11 @@ impl AdblockConfig {
         self.data_dir.join("settings").join("adblock.json")
     }
 
+    /// The secret behind the nonce on what Adblock puts into a page.
+    pub fn nonce_key_path(&self) -> PathBuf {
+        self.data_dir.join("settings").join("script-nonce.key")
+    }
+
     pub fn blur_skip_path(&self) -> PathBuf {
         self.data_dir.join("settings").join("blur-skip.conf")
     }

@@ -899,6 +899,12 @@
           bans inline scripts also stops scriptlet injection on that page.</p>
       </div>
       <div>
+        <label class="sw"><input type="checkbox" id="ab-keep-csp"> Keep the site's security policy</label>
+        <p class="hint">Change a site's own <code>Content-Security-Policy</code> so that our
+          scripts can run, instead of removing it. The site stays protected from scripts other
+          people put into it. Turn it off if ads come back on a site.</p>
+      </div>
+      <div>
         <label class="sw"><input type="checkbox" id="inj-cosmetic"> Cosmetic filtering</label>
         <p class="hint">Hide leftover ad slots, banners and placeholders by putting the lists'
           cosmetic rules into HTML pages as CSS. Rules CSS cannot carry — pick by the text
@@ -1477,6 +1483,7 @@ async function refreshAdblockCfg(){
     $("ab-redirect").checked = !!d.redirect;
     $("ab-removeparam").checked = !!d.removeparam;
     $("ab-csp").checked = !!d.csp;
+    $("ab-keep-csp").checked = !!d.keep_csp;
     $("inj-cosmetic").checked = !!d.cosmetic;
     $("inj-scriptlets").checked = !!d.scriptlets;
     $("inj-runtime").checked = !!d.runtime;
@@ -1530,7 +1537,7 @@ async function saveAdblockCfg(status, body){
 $("ab-save").addEventListener("click", ()=>
   saveAdblockCfg("ab-status",
     {redirect: $("ab-redirect").checked, removeparam: $("ab-removeparam").checked,
-     csp: $("ab-csp").checked, cosmetic: $("inj-cosmetic").checked,
+     csp: $("ab-csp").checked, keep_csp: $("ab-keep-csp").checked, cosmetic: $("inj-cosmetic").checked,
      scriptlets: $("inj-scriptlets").checked, runtime: $("inj-runtime").checked}));
 $("blur-save").addEventListener("click", ()=>
   saveAdblockCfg("blur-status",

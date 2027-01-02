@@ -20,6 +20,7 @@ mod blur_skip;
 mod classify;
 pub mod commands;
 pub mod config;
+mod csp;
 mod curation;
 mod disk;
 pub mod error;
@@ -194,6 +195,7 @@ pub struct AdBlocker {
     /// and what it puts into a page. Adblock's own switches — the caller hands
     /// over a request or a response and never asks for a rule to be applied.
     decisions: settings::DecisionPolicy,
+    nonce_key: csp::NonceKey,
     /// Where the picture detector's weights live. Adblock's own directory,
     /// because there is no CDN for this model — it is HaramBlur's, unpacked
     /// from the extension.
@@ -463,6 +465,7 @@ pub fn with_store(
         Arc::new(AdBlocker {
             core: core.clone(),
             decisions: settings::DecisionPolicy::load(cfg.settings_path()),
+            nonce_key: csp::NonceKey::load(&cfg.nonce_key_path()),
             blur_model_dir: cfg.blur_model_dir(),
             blur_model_files: Mutex::new(HashMap::new()),
             blur_model: std::sync::OnceLock::new(),
@@ -736,6 +739,9 @@ impl AdBlocker {
                 .status(hyper::StatusCode::OK)
                 .header(hyper::header::CONTENT_TYPE, served.mime)
                 .header(hyper::header::CACHE_CONTROL, served.cache)
+                // A page that asks to be kept apart from other sites can only
+                // start a worker that asks for the same.
+                .header("cross-origin-embedder-policy", "require-corp")
                 .body(served.body)
                 .expect("a route's own headers are always valid"),
         )
@@ -838,20 +844,30 @@ impl AdBlocker {
                 }
             })
             .unwrap_or_default();
+        let on = self.decisions.settings();
+        // The browser shows the copy it has under this answer's headers, and that
+        // copy has our scripts in it.
+        if parts.status == hyper::StatusCode::NOT_MODIFIED
+            && decision.renders_a_page
+            && on.enabled
+            && on.keep_csp
+            && on.injects()
+        {
+            csp::open_headers(&mut parts.headers, &self.ours(url, &on));
+        }
         // The blur runtime has to read a picture's pixels to judge it, which a
         // cross-origin response forbids by default. This is the response side
         // of that one feature and rides its switch.
         // With the master switch off nothing is injected, so there is no
         // runtime to read anything and no reason to loosen the response.
-        let on = self.decisions.settings();
         if on.enabled && on.blurring() {
             rewrite::allow_pixel_read(&mut parts.headers);
         }
         // Appended rather than set, because two CSP headers are enforced
         // together and the site's own policy has to keep applying. This happens
-        // after the page edit on purpose — injecting strips the site's CSP so
-        // our own inline script can run, and adding ours before that would
-        // strip it again.
+        // after the page edit on purpose — injecting strips or edits the site's
+        // CSP so our own inline script can run, and would do the same to this
+        // one.
         if let Some(csp) = &decision.csp {
             match hyper::header::HeaderValue::from_str(csp) {
                 Ok(v) => {
@@ -862,6 +878,22 @@ impl AdBlocker {
             }
         }
         edit
+    }
+
+    /// What the policy of the page at `url` has to allow for our part of it.
+    fn ours(&self, url: &str, on: &settings::DecisionSettings) -> csp::Ours {
+        let path_at = url.find("://").and_then(|i| Some(i + 3 + url[i + 3..].find(['/', '?', '#'])?));
+        let origin = &url[..path_at.unwrap_or(url.len())];
+        // A policy has no way to write an IPv6 address.
+        let at = |name: &str| match origin.contains('[') {
+            true => "'self'".to_string(),
+            false => format!("{origin}{}{name}", routes::PREFIX),
+        };
+        csp::Ours {
+            nonce: self.nonce_key.nonce(origin),
+            cosmetic: on.runtime.then(|| at(routes::COSMETIC)),
+            blur_worker: on.blurring().then(|| at(routes::BLUR_WORKER)),
+        }
     }
 
     /// Splice this page's cosmetic CSS, scriptlets and runtime into it.
@@ -926,11 +958,18 @@ impl AdBlocker {
             false => String::new(),
         };
         css.push_str(&blur_css);
-        let out = rewrite::inject_into_html(body, &css, &script)?;
+        let ours = self.ours(url, &on);
+        let body = match on.keep_csp {
+            true => csp::open_page(body, &ours),
+            false => body.into(),
+        };
+        let out = rewrite::inject_into_html(&body, &css, &script, &ours.nonce)?;
         // Any inline script of ours needs the page's CSP out of the way,
         // scriptlet or runtime alike.
-        if !script.is_empty() {
-            rewrite::loosen_csp(&mut parts.headers);
+        if on.keep_csp {
+            csp::open_headers(&mut parts.headers, &ours);
+        } else if !script.is_empty() {
+            csp::loosen_headers(&mut parts.headers);
         }
         parts.headers.remove(hyper::header::CONTENT_LENGTH);
         Some(ResponseEdit {
@@ -2602,6 +2641,63 @@ mod tests {
             edit.body.is_none(),
             "a non-page fetch's HTML must pass through untouched, not get the page-editing treatment"
         );
+    }
+
+    /// With the switch on, the site's policy stays and names what we put in, in the
+    /// headers and in the page. A "not changed" answer names the same nonce, because
+    /// the browser shows its saved copy under that answer's headers.
+    #[test]
+    fn a_kept_policy_names_what_goes_into_the_page() {
+        let (b, _) = blocker_with(&["news.test##.ad", "||news.test^$csp=font-src 'none'"]);
+        let d = b.check("https://news.test/a?b", "", "document");
+        let page = br#"<head><meta http-equiv="Content-Security-Policy" content="script-src 'self'"></head>"#;
+        let answer = |status: u16, body: Option<&[u8]>| {
+            let mut parts = hyper::Response::builder()
+                .status(status)
+                .header("content-type", "text/html")
+                .header("content-security-policy", "default-src 'self'")
+                .body(())
+                .unwrap()
+                .into_parts()
+                .0;
+            let edit = b.filter_response("https://news.test/a?b", &d, &mut parts, body, &Hangup::default());
+            let policies = parts.headers.get_all("content-security-policy").iter();
+            let policies: Vec<_> = policies.map(|v| v.to_str().unwrap().to_string()).collect();
+            (policies, String::from_utf8(edit.body.unwrap_or_default()).unwrap())
+        };
+        let nonce_in = |html: &str| {
+            let (_, rest) = html.split_once("<script nonce=\"").unwrap();
+            rest.split_once('"').unwrap().0.to_string()
+        };
+
+        let (policies, html) = answer(200, Some(page));
+        assert_eq!(policies, ["font-src 'none'"], "off, the site's own policy is removed");
+        let nonce = nonce_in(&html);
+        assert!(html.contains("content=\"script-src 'self'\""), "{html}");
+
+        b.set_decisions(br#"{"keep_csp":true}"#).unwrap();
+        let (policies, html) = answer(200, Some(page));
+        let kept = format!(
+            "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'nonce-{nonce}'; \
+             connect-src 'self' https://news.test/__abx/cosmetic"
+        );
+        assert_eq!(policies, [kept.as_str(), "font-src 'none'"]);
+        assert_eq!(nonce_in(&html), nonce, "a page saved before the switch was turned still works");
+        assert!(html.contains(&format!("content=\"script-src 'self' 'nonce-{nonce}'\"")), "{html}");
+        assert!(html.contains(&format!("data-ab-css nonce=\"{nonce}\"")), "{html}");
+        assert_eq!(answer(304, None).0, policies);
+
+        b.set_decisions(br#"{"enabled":false}"#).unwrap();
+        assert_eq!(answer(304, None).0[0], "default-src 'self'", "nothing of ours goes in");
+    }
+
+    #[test]
+    fn a_policy_cannot_name_an_ipv6_address() {
+        let (b, _) = blocker_with(&[]);
+        b.set_decisions(br#"{"blur":true}"#).unwrap();
+        let ours = |url: &str| b.ours(url, &b.decisions.settings()).blur_worker.unwrap();
+        assert_eq!(ours("http://[::1]:80/x"), "'self'");
+        assert_eq!(ours("http://a.test:81?x"), "http://a.test:81/__abx/blur-worker.js");
     }
 
     #[test]

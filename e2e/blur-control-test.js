@@ -87,6 +87,7 @@ function page(js) {
     head,
     body,
     documentElement: node("html"),
+    currentScript: { nonce: "" },
     createElement: node,
     createTextNode: (t) => ({ nodeValue: t }),
     addEventListener() {},

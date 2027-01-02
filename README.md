@@ -26,7 +26,8 @@ An intercepting HTTP/HTTPS proxy in Rust that blocks ads and trackers:
 - **Scriptlet injection** — resolves uBlock Origin `##+js(…)` rules against the
   full uBO scriptlet library and injects the resulting JS into HTML pages.
   Strips most of the CSP so the injected script runs (a deliberate security
-  tradeoff).
+  tradeoff), or edits it instead, if you choose to
+  [keep the site's policy](#keeping-the-sites-security-policy).
   Toggleable at runtime. See [Scriptlet injection](#scriptlet-injection).
 - **CONNECT-stage host blocking** so whole-host rules apply even to
   certificate-pinned domains the proxy can't MITM. A CONNECT names a host and
@@ -106,7 +107,8 @@ cargo build --release
 > | `excluded-domains.conf`   | proxy | domains tunneled blind, one per line (`!` prefix = switched off) |
 > | `credentials.json`        | credentials | saved logins, real tokens included; readable by the owner only |
 > | `active-ca.json`          | proxy | which managed CA signs leaves |
-> | `adblock.json`            | adblock | whether adblock filters at all (`enabled`), and which rules it may act on: `redirect`, `removeparam`, `csp`, `cosmetic`, `scriptlets`, `runtime` |
+> | `adblock.json`            | adblock | whether adblock filters at all (`enabled`), and which rules it may act on: `redirect`, `removeparam`, `csp`, `cosmetic`, `scriptlets`, `runtime`; also `keep_csp` |
+> | `script-nonce.key`        | adblock | the secret behind the code that lets our scripts run under a site's own policy; readable by the owner only |
 > | `blur-skip.conf`          | adblock | picture addresses the server-side blur skips, one per line (`!` prefix = switched off) |
 > | `dns-server.json`         | dns   | DNS listener: `enabled`, `listen` |
 > | `dns-settings.json`       | dns   | upstreams, mode, bootstrap, cache size, TTL bounds, ECH, AAAA resolution |
@@ -340,8 +342,8 @@ With `web_server_listen` set (default `127.0.0.1:8081`), open
 - **Settings** (proxy) — resolver-only egress and IPv6 off.
 - **Settings** (adblocker) — which rules adblock may act on: whether a block
   decision may serve a `$redirect` stand-in body, whether `$removeparam` strips
-  tracking parameters, whether `$csp` directives are added to the page, and the
-  cosmetic-CSS, scriptlet, and live-DOM runtime switches for what goes into a
+  tracking parameters, whether `$csp` directives are added to the page,
+  whether a site's own security policy is kept, and the cosmetic-CSS, scriptlet, and live-DOM runtime switches for what goes into a
   page.
 - **Scriptlets** — the loaded uBO scriptlet library (searchable), plus a live
   feed of which scriptlets fired into which pages.
@@ -372,8 +374,8 @@ JSON API (all on `web_server_listen`):
 | `/api/scriptlets/update` | POST     | refresh the scriptlet library from uBO master  |
 | `/api/blocklists`        | GET/POST | list / add-append-replace-delete / enable-disable |
 | `/api/blocklist?name=`   | GET      | one list's raw rule text (for editing)         |
-| `/api/adblock`           | GET      | adblock settings: `enabled`, `redirect`, `removeparam`, `csp`, `cosmetic`, `scriptlets`, `runtime` |
-| `/api/adblock/config`    | POST     | set any of those seven switches                |
+| `/api/adblock`           | GET      | adblock settings: `enabled`, `redirect`, `removeparam`, `csp`, `keep_csp`, `cosmetic`, `scriptlets`, `runtime` |
+| `/api/adblock/config`    | POST     | set any of those eight switches                |
 | `/api/adblock/blur-skip` | GET/POST | picture addresses the server-side blur skips (add / delete / enable / disable) |
 | `/api/check`             | POST     | test a URL against rules (`{url,type?,source?}`)|
 | `/api/exclusions`        | GET/POST | domains that bypass MITM (add / delete / enable / disable) |
@@ -526,7 +528,7 @@ line in `ROUTES` and the function it names; the proxy does not change.
 - **`$csp` rules add a Content-Security-Policy header** to the page. It is
   appended rather than substituted, so the site's own policy keeps applying
   alongside it — two CSP headers are enforced together. A page that gets an
-  inline script from us has its own CSP stripped first, so a `$csp` rule that
+  inline script from us has its own CSP stripped or edited first, so a `$csp` rule that
   bans inline scripts will also stop our scriptlets on that page.
 - **`$removeparam` rewrites the forwarded URL only.** The site receives the
   cleaned URL; the browser is never told, so the parameter stays in its address
@@ -608,8 +610,8 @@ in every browser.
 The engine is built with its `css-validation` feature on so it classifies these
 correctly — without it the engine treats them as plain CSS and they end up
 emitted into pages as invalid rules. Rules the evaluator is injected for count
-as an inline script, so those pages have their CSP stripped like any other
-injection.
+as an inline script, so those pages have their CSP stripped or edited like any
+other injection.
 
 ### Generic rules and pages that build themselves
 
@@ -632,9 +634,9 @@ Two things to know about it:
 - It has its own switch, **Live-DOM runtime**, next to the cosmetic-CSS one and
   on by default — it costs a script tag and a request per page, so it is worth
   turning off separately from the CSS.
-- Because it is an inline script, it strips CSP on the pages it goes into, the
-  same way scriptlet injection does. That means CSP can now be stripped with
-  scriptlet injection switched off.
+- Because it is an inline script, it strips or edits CSP on the pages it goes
+  into, the same way scriptlet injection does. That happens with scriptlet
+  injection switched off too.
 
 ---
 
@@ -645,7 +647,7 @@ snippets invoked by `##+js(name, args…)` filter rules (e.g.
 `##+js(set-constant, adConfig, {})`). Network + cosmetic filtering can't do this;
 it needs code running in the page.
 
-It's **on by default**. Because it strips Content-Security-Policy site-wide, it
+It's **on by default**. Because it strips or edits Content-Security-Policy, it
 has its own switch in the dashboard's adblocker **Settings** tab, next to the
 cosmetic-CSS and live-DOM runtime switches; all three persist to
 `data/settings/adblock.json`. Both the rules and the decision to apply them are
@@ -710,9 +712,32 @@ How injection works:
   default. Only `frame-ancestors` is kept, which says who may put the page in a
   frame. Note it is keyed on *any* injected script, so the live-DOM cosmetic
   runtime triggers it too; turning **Scriptlet injection** off no longer
-  guarantees the CSP survives.
+  guarantees the CSP survives. The next section is how to keep it.
 - The **Scriptlets** dashboard tab and the `scriptlets injected` log lines show
   which scriptlets fired into which page, for debugging.
+
+### Keeping the site's security policy
+
+**Keep the site's security policy**, in the adblocker **Settings** tab, edits a
+site's CSP instead of stripping it. It is off by default. The site stays protected
+from scripts that someone else puts into it.
+
+- Our `<script>` and `<style>` tags carry a nonce, and the policy is made to name
+  it. Each site has its own, made from a secret in `data/settings/script-nonce.key`.
+  It stays the same, so a page the browser saved still works. That also means a
+  script already running on the site could read it and use it again.
+- A policy that already lets every inline script run gets no nonce, because adding
+  one would stop the site's own.
+- The policy also gets the addresses our scripts ask under `/__abx/`. With
+  **HaramBlur — In Browser** on, it gets the blur's worker file and `data:` pictures
+  too, and a `sandbox` gets `allow-scripts` and `allow-same-origin`. Otherwise
+  `sandbox` is left alone.
+- The Trusted Types rules are removed. They would stop our scripts.
+- A policy in a `<meta>` tag gets the same edits. So does a report-only one.
+- A policy that can't be read is stripped as before.
+
+Some scriptlets add more script to the page later, and a kept policy can stop that.
+If ads come back on a site, turn the switch off.
 
 ---
 
