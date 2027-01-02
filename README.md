@@ -356,6 +356,10 @@ JSON API (all on `web_server_listen`):
 Bind it to `127.0.0.1` only (the default) — it exposes controls. Set
 `WEB_SERVER_LISTEN=""` to disable it entirely.
 
+Every `POST` needs the header `content-type: application/json`, also when it has no
+body. Without it the answer is `415`. This stops other websites open in your browser
+from changing settings here.
+
 Every endpoint here is same-origin, for the dashboard only. The questions a
 filtered page asks do not come here at all: they go to the page's own address,
 under a path adblock reserves, and adblock answers them as the request passes
