@@ -170,6 +170,12 @@ impl EgressPolicy {
     }
 }
 
+/// Whether a site could not be reached because the DNS filter blocks it. DNS says
+/// so only in the text of its error.
+pub(super) fn is_dns_block(why: &str) -> bool {
+    why.contains("is blocked by the DNS filter")
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering;
@@ -225,6 +231,19 @@ mod tests {
         let dns = DnsService::new(&cfg, &dir, adblock, state.clone()).unwrap();
         dns.rewrites().add("*.lab.example", "10.9.8.7").unwrap();
         (dns, state)
+    }
+
+    #[tokio::test]
+    async fn a_site_the_dns_filter_blocks_is_told_from_one_that_fails() {
+        let (dns, _) = dns_with_rewrite();
+        dns.rewrites().add("ads.example", "0.0.0.0").unwrap();
+        let egress = EgressPolicy::load(std::env::temp_dir().join("proxy-egress-none.json"), dns);
+        let why = |host| {
+            let egress = &egress;
+            async move { egress.resolve(host).await.unwrap_err().to_string() }
+        };
+        assert!(is_dns_block(&why("ads.example").await));
+        assert!(!is_dns_block(&why("other.example").await));
     }
 
     #[tokio::test]

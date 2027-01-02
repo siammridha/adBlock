@@ -23,6 +23,8 @@ use super::target::bare_host;
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type Sender = hyper::client::conn::http1::SendRequest<Upload>;
 type H2Sender = hyper::client::conn::http2::SendRequest<Upload>;
+/// A connection, and whether ECH was used to open it.
+type H2Conn = (H2Sender, bool);
 type PoolKey = (String, u16, bool);
 
 enum Dialed {
@@ -42,7 +44,7 @@ impl Idle for (Sender, bool) {
     }
 }
 
-impl Idle for (H2Sender, bool) {
+impl Idle for H2Conn {
     fn is_live(&self) -> bool {
         !self.0.is_closed()
     }
@@ -135,7 +137,7 @@ pub struct HttpClient {
     tls_h1: tokio_rustls::TlsConnector,
     pool: Arc<Pool>,
     // One multiplexed connection per host; every request clones its sender.
-    h2: Arc<Mutex<HashMap<PoolKey, Waiting<(H2Sender, bool)>>>>,
+    h2: Arc<Mutex<HashMap<PoolKey, Waiting<H2Conn>>>>,
     /// For the connection, and again for the TLS handshake.
     connect_timeout: Option<Duration>,
     egress: Option<Arc<EgressPolicy>>,
@@ -268,7 +270,7 @@ impl HttpClient {
         }
     }
 
-    fn h2_checkout(&self, key: &PoolKey) -> Option<(H2Sender, bool)> {
+    fn h2_checkout(&self, key: &PoolKey) -> Option<H2Conn> {
         let mut conns = self.h2.lock().expect("h2 lock");
         let waiting = conns.get_mut(key).filter(|w| w.usable())?;
         waiting.since = Instant::now();

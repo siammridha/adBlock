@@ -171,7 +171,7 @@ async fn main() -> Result<()> {
         adblock_cfg.auto_update_hours,
     );
 
-    proxy_runtime.start_initial().await?;
+    proxy_runtime.start_initial().await;
     dns_runtime.start_initial().await?;
     std::future::pending::<()>().await;
     Ok(())

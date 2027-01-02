@@ -128,7 +128,9 @@ for the exact commands. **You must supply a signing CA**: the proxy reads
 `data/certs/ca-cert.pem` / `data/certs/ca-key.pem` and refuses to start if
 they're missing — it never generates its own. (Once running, the dashboard's
 **Certificates** tab manages further CAs under `data/certs/` and picks which one
-is active; the switch takes effect on the next start.) Use a
+is active; the switch takes effect on the next start.) A pair added there must be
+a CA certificate and its own key, or it is refused. Key files are made readable
+only by the user the program runs as. Use a
 private-PKI intermediate (e.g. step-ca) so leaves chain to a root your devices
 already trust:
 
@@ -147,6 +149,20 @@ want for cert-pinned apps (banking, etc.). Manage them live in the dashboard's
 `data/settings/excluded-domains.conf` and survives restarts. An entry can be
 switched off instead of deleted — it stays in the list, but the host is
 inspected like any other.
+
+A few things the proxy does on its own:
+
+- A site that can't be reached gets a `502` page with the reason. A blocked
+  request is still just dropped.
+- A `POST` is never sent twice, because the site may have acted on the first one.
+- A client connection that sends nothing for 2 minutes is closed. Up to 4096 are
+  open at once and more wait their turn. There is no limit on how long a site may
+  take to answer.
+- Switching the proxy off, or moving it to another port, closes its open
+  connections. If its port is taken at start, the proxy stays off and the
+  dashboard still opens, so you can switch it on or change the port there.
+- A settings file that can't be read is reported in the log and left as it is.
+  The defaults are used until it is fixed.
 
 ### Logins
 

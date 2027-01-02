@@ -6,16 +6,20 @@
 //! back is what gets forwarded. Last thing before a request goes upstream,
 //! Credentials puts the real token in its login header.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
+use hyper::header::{HeaderMap, HeaderName, CONNECTION, PROXY_AUTHORIZATION};
 use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsAcceptor;
 
 use crate::adblock::api::{AdBlocker, Hangup, Waiting};
@@ -27,6 +31,7 @@ use super::body::{read_up_to, Held, Resumed, Upload};
 use super::http_client::HttpClient;
 use crate::proxy::blackhole::{BlackholeProbe, EgressResolver, Resolver};
 use crate::proxy::ca::CertAuthority;
+use crate::proxy::egress::is_dns_block;
 use crate::proxy::target::{bare_host, split_host_port};
 use crate::proxy::{capture, pipeline};
 use crate::stats::api::{
@@ -37,21 +42,62 @@ use crate::stats::api::{
 /// connection turns out to be closed. A bigger one is passed on as it comes in.
 const MAX_HELD_UPLOAD: usize = 1024 * 1024;
 
+/// How many clients' connections are open at once. More of them wait their turn.
+const MAX_CONNECTIONS: usize = 4096;
+/// How long a client may take to send a request, and how long its connection is kept
+/// without one.
+const CLIENT_IDLE: Duration = Duration::from_secs(120);
+const CLIENT_TLS_TIMEOUT: Duration = Duration::from_secs(30);
+/// The first byte of every TLS connection.
+const TLS_HANDSHAKE: u8 = 0x16;
+
 /// What the record shows for this request. The resource type is Adblock's
 /// name for it, carried on the decision — the proxy only reports it.
 fn request_facts<'a>(plan: &'a pipeline::RequestPlan, req_type: &'a str) -> RequestFacts<'a> {
     RequestFacts { method: &plan.method, req_type, url: &plan.url, host: &plan.host }
 }
 
-/// The address a request came from. It is on the connection, not in the
-/// request, so the proxy is the only one that can see it — Adblock needs it to
-/// tell one client's browsing from another's. Carried as an extension so that
-/// every path a request takes through here keeps it without a signature for it.
-#[derive(Clone, Copy)]
-struct ClientIp(std::net::IpAddr);
+/// Who a request came from. It is on the connection, not in the request, so the
+/// proxy is the only one that can see it — Adblock needs the address to tell one
+/// client's browsing from another's. Carried as an extension so that every path a
+/// request takes through here keeps it without a signature for it.
+#[derive(Clone)]
+struct Client {
+    ip: IpAddr,
+    conn: Option<OpenConnection>,
+}
 
-fn client_of<B>(req: &Request<B>) -> Option<std::net::IpAddr> {
-    req.extensions().get::<ClientIp>().map(|c| c.0)
+/// Held by everything that runs for a client's connection, a tunnel included.
+#[derive(Clone)]
+struct OpenConnection {
+    /// Its place among `MAX_CONNECTIONS`.
+    _place: Arc<OwnedSemaphorePermit>,
+    /// Nothing is ever sent: it ends when the listener does.
+    listener: watch::Receiver<()>,
+}
+
+fn client_of<B>(req: &Request<B>) -> Option<Client> {
+    req.extensions().get().cloned()
+}
+
+fn ip_of(client: &Option<Client>) -> Option<IpAddr> {
+    client.as_ref().map(|c| c.ip)
+}
+
+/// Do this until the proxy is switched off or moved to another port.
+async fn while_listening(client: Option<Client>, work: impl std::future::Future<Output = ()>) {
+    let stopped = async {
+        match client.and_then(|c| c.conn) {
+            Some(mut conn) => {
+                let _ = conn.listener.changed().await;
+            }
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        () = work => {}
+        () = stopped => {}
+    }
 }
 
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -218,6 +264,7 @@ struct Inner {
     state: Box<dyn ProxyEventLog>,
     client: Arc<dyn Upstream>,
     blackhole: BlackholeProbe,
+    places: Arc<Semaphore>,
 }
 
 impl Proxy {
@@ -252,6 +299,7 @@ impl Proxy {
                 state,
                 client,
                 blackhole: BlackholeProbe::new(resolver),
+                places: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             }),
         }
     }
@@ -268,44 +316,49 @@ impl Proxy {
         if let Some(addr) = addr {
             self.inner.client.listening_on(addr.port());
         }
+        // Dropped with this loop, which ends every connection it accepted.
+        let (_running, running) = watch::channel(());
         loop {
+            let places = Arc::clone(&self.inner.places);
+            if places.available_permits() == 0 {
+                tracing::warn!("{MAX_CONNECTIONS} connections are open; new ones wait");
+            }
+            let place = places.acquire_owned().await.expect("never closed");
             match listener.accept().await {
                 Ok((stream, peer)) => {
+                    let conn = OpenConnection { _place: Arc::new(place), listener: running.clone() };
+                    let client = Client { ip: peer.ip(), conn: Some(conn) };
                     let proxy = self.clone();
                     tokio::spawn(async move {
-                        // serve_conn logs its own meaningful failures and stays
-                        // quiet on routine closes; nothing to report here.
-                        let _ = proxy.serve_conn(stream, peer).await;
+                        while_listening(
+                            Some(client.clone()),
+                            proxy.serve_conn(TokioIo::new(stream), peer, client),
+                        )
+                        .await;
                     });
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "proxy accept");
                     // Out of file handles fails again at once. Give some time to close.
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
         }
     }
 
-    async fn serve_conn(&self, stream: TcpStream, peer: SocketAddr) -> Result<()> {
+    async fn serve_conn(&self, io: TokioIo<TcpStream>, peer: SocketAddr, client: Client) {
         let opened = std::time::Instant::now();
-        let io = TokioIo::new(stream);
         let proxy = self.clone();
         let served = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = served.clone();
         let service = service_fn(move |mut req: Request<Incoming>| {
             let proxy = proxy.clone();
             seen.store(true, std::sync::atomic::Ordering::Relaxed);
-            req.extensions_mut().insert(ClientIp(peer.ip()));
+            req.extensions_mut().insert(client.clone());
             async move { proxy.dispatch(req).await }
         });
         let mut blocked_drop = false;
-        if let Err(e) = hyper::server::conn::http1::Builder::new()
-            .preserve_header_case(true)
-            .serve_connection(io, service)
-            .with_upgrades()
-            .await
-        {
+        if let Err(e) = client_http().serve_connection(io, service).with_upgrades().await {
             blocked_drop = is_blocked_drop(&e);
             if !is_routine_close(&e) {
                 tracing::warn!(%peer, error = %e, "client connection ended with error");
@@ -318,7 +371,6 @@ impl Proxy {
         if !blocked_drop && served.load(std::sync::atomic::Ordering::Relaxed) {
             tracing::debug!(%peer, ms = opened.elapsed().as_millis(), "client connection closed");
         }
-        Ok(())
     }
 
     async fn dispatch(
@@ -360,7 +412,7 @@ impl Proxy {
         let plan = pipeline::plan_connect(
             &authority,
             |host| {
-                let decision = self.inner.adblock.check_host("https", host, client);
+                let decision = self.inner.adblock.check_host("https", host, ip_of(&client));
                 page = decision.page;
                 decision.blocked.then(|| decision.attribution.display())
             },
@@ -406,11 +458,14 @@ impl Proxy {
                 Ok(upgraded) => {
                     let opened = std::time::Instant::now();
                     let io = TokioIo::new(upgraded);
-                    if blind {
-                        let _ = proxy.blind_tunnel(io, &authority, recording).await;
-                    } else if let Err(e) = proxy.mitm(io, &host, client).await {
-                        tracing::warn!(%host, error = %e, "could not start MITM (certificate setup failed)");
-                    }
+                    while_listening(client.clone(), async {
+                        if blind {
+                            let _ = proxy.blind_tunnel(io, &authority, recording).await;
+                        } else if let Err(e) = proxy.mitm(io, &host, client).await {
+                            tracing::warn!(%host, error = %e, "could not start MITM (certificate setup failed)");
+                        }
+                    })
+                    .await;
                     let ms = opened.elapsed().as_millis() as u64;
                     exchange.closed(ms);
                     tracing::debug!(
@@ -427,13 +482,27 @@ impl Proxy {
         Ok(Response::new(empty_body()))
     }
 
-    async fn mitm<S>(&self, stream: S, host: &str, client: Option<std::net::IpAddr>) -> Result<()>
+    async fn mitm<S>(&self, mut stream: S, host: &str, client: Option<Client>) -> Result<()>
     where
-        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        // Browsers open a tunnel for a plain `ws://` address too.
+        let mut first = [0u8];
+        match tokio::time::timeout(CLIENT_IDLE, stream.read_exact(&mut first)).await {
+            Ok(Ok(_)) => {}
+            _ => return Ok(()),
+        }
+        let (read, write) = tokio::io::split(stream);
+        let stream = tokio::io::join(std::io::Cursor::new(first).chain(read), write);
+        if first[0] != TLS_HANDSHAKE {
+            self.serve_tunnel(stream, host, client, false).await;
+            return Ok(());
+        }
+
         let server_config = self.inner.ca.server_config_for(bare_host(host))?;
         let acceptor = TlsAcceptor::from(server_config);
-        let tls = match acceptor.accept(stream).await {
+        let accepted = tokio::time::timeout(CLIENT_TLS_TIMEOUT, acceptor.accept(stream)).await;
+        let tls = match accepted.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())) {
             Ok(tls) => tls,
             Err(e) => {
                 // A client that just closed mid-handshake (UnexpectedEof) is
@@ -450,32 +519,34 @@ impl Proxy {
                 return Ok(());
             }
         };
-        let tls_io = TokioIo::new(tls);
+        self.serve_tunnel(tls, host, client, true).await;
+        Ok(())
+    }
 
+    /// Serve the requests a client sends inside a tunnel.
+    async fn serve_tunnel<S>(&self, stream: S, host: &str, client: Option<Client>, secure: bool)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let proxy = self.clone();
         let service = service_fn(move |mut req: Request<Incoming>| {
             let proxy = proxy.clone();
-            if let Some(client) = client {
-                req.extensions_mut().insert(ClientIp(client));
+            if let Some(client) = client.clone() {
+                req.extensions_mut().insert(client);
             }
-            async move { proxy.handle_forward(req, true).await.map_err(ProxyError::from) }
+            async move { proxy.handle_forward(req, secure).await.map_err(ProxyError::from) }
         });
-        if let Err(e) = hyper::server::conn::http1::Builder::new()
-            .preserve_header_case(true)
-            .serve_connection(tls_io, service)
-            .with_upgrades()
-            .await
-        {
+        let served = client_http().serve_connection(TokioIo::new(stream), service).with_upgrades();
+        if let Err(e) = served.await {
             if !is_routine_close(&e) {
                 tracing::warn!(%host, error = %e, "MITM connection ended with error");
             }
         }
-        Ok(())
     }
 
     async fn blind_tunnel<S>(&self, stream: S, authority: &str, recording: Recording) -> Result<()>
     where
-        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (host, port) = split_host_port(authority, 443);
         let upstream = self.inner.client.connect_raw(&host, port).await.map_err(|e| {
@@ -501,7 +572,8 @@ impl Proxy {
 
         // Adblock reads the request as it arrived and answers what happens to
         // it, including what kind of resource it decided this is.
-        let decision = self.inner.adblock.check_request(&plan.url, &req, client_of(&req));
+        let client = client_of(&req);
+        let decision = self.inner.adblock.check_request(&plan.url, &req, ip_of(&client));
 
         let facts = request_facts(&plan, &decision.req_type);
 
@@ -573,6 +645,7 @@ impl Proxy {
         // `$removeparam` cleaned URL, and asking for a body it can read. The
         // proxy hands over the request and forwards what comes back.
         self.inner.adblock.filter_request(&decision, &mut parts);
+        drop_hop_headers(&mut parts.headers);
 
         // Copied for the capture before the real token goes in, and the token goes in
         // after Adblock, so neither sees it.
@@ -623,8 +696,15 @@ impl Proxy {
                 let cause = format!("upstream {}: {}", plan.host, error_chain(e.as_ref()));
                 tracing::warn!(url = %plan.url, error = %cause, "upstream send failed");
                 state.record_failed(facts, &cause);
-                recording.finish(Outcome::Failed, &cause);
-                return Err(e);
+                if is_dns_block(&cause) {
+                    recording.finish(Outcome::Failed, &cause);
+                    return Err(e);
+                }
+                let failure = Response::builder()
+                    .status(hyper::StatusCode::BAD_GATEWAY)
+                    .header("content-type", "text/plain; charset=utf-8")
+                    .body(format!("the proxy could not reach this site: {cause}\n").into_bytes())?;
+                return Ok(answer(failure, &recording, Outcome::Failed, &cause));
             }
         };
         let exchange = state.record_forwarded(
@@ -637,7 +717,7 @@ impl Proxy {
             if let Some(client_upgrade) = client_upgrade {
                 return Ok(self.splice_upgraded(
                     upstream,
-                    client_upgrade,
+                    (client_upgrade, client),
                     &plan.url,
                     &decision,
                     exchange,
@@ -654,7 +734,7 @@ impl Proxy {
     fn splice_upgraded(
         &self,
         mut upstream: Response<ResBody>,
-        client: hyper::upgrade::OnUpgrade,
+        (upgrade, client): (hyper::upgrade::OnUpgrade, Option<Client>),
         url: &str,
         decision: &crate::adblock::api::BlockDecision,
         exchange: Box<dyn ExchangeHandle>,
@@ -667,9 +747,13 @@ impl Proxy {
         recording.client_response(parts.status, &parts.headers, None);
         tokio::spawn(async move {
             let opened = std::time::Instant::now();
-            if let (Ok(client), Ok(server)) = (client.await, server.await) {
-                let _ = capture::carry(TokioIo::new(client), TokioIo::new(server), recording).await;
-            }
+            while_listening(client, async {
+                if let (Ok(client), Ok(server)) = (upgrade.await, server.await) {
+                    let _ =
+                        capture::carry(TokioIo::new(client), TokioIo::new(server), recording).await;
+                }
+            })
+            .await;
             exchange.closed(opened.elapsed().as_millis() as u64);
         });
         Response::from_parts(parts, empty_body())
@@ -733,6 +817,50 @@ impl Proxy {
         let out = edited.unwrap_or(collected);
         Ok(Response::from_parts(parts, chunked_body(out)))
     }
+}
+
+fn client_http() -> hyper::server::conn::http1::Builder {
+    let mut http = hyper::server::conn::http1::Builder::new();
+    http.preserve_header_case(true).timer(TokioTimer::new()).header_read_timeout(CLIENT_IDLE);
+    http
+}
+
+/// Take out what the client said to this proxy and not to the site: its proxy
+/// password, and the headers that `Connection` names. A switch to another protocol,
+/// like a WebSocket, goes through the proxy to the site, so `Upgrade` stays. The
+/// map is built again because removing from one changes the order of the rest, and
+/// some sites look at the order.
+fn drop_hop_headers(headers: &mut HeaderMap) {
+    let for_the_site = |word: &str| {
+        ["keep-alive", "close", "upgrade", "host"].iter().any(|w| word.eq_ignore_ascii_case(w))
+    };
+    let mut gone = vec![
+        PROXY_AUTHORIZATION,
+        HeaderName::from_static("proxy-connection"),
+        HeaderName::from_static("keep-alive"),
+    ];
+    let sent = headers.get_all(CONNECTION).iter().filter_map(|v| v.to_str().ok());
+    let named = sent.flat_map(|v| v.split(',')).map(str::trim).filter(|w| !for_the_site(w));
+    gone.extend(named.filter_map(|w| w.parse().ok()));
+    if !headers.keys().any(|name| gone.contains(name)) {
+        return;
+    }
+    let mut kept = HeaderMap::with_capacity(headers.len());
+    for (name, value) in headers.iter().filter(|(name, _)| !gone.contains(name)) {
+        let mut value = value.clone();
+        if name == CONNECTION {
+            if let Ok(words) = value.to_str() {
+                let words: Vec<_> =
+                    words.split(',').map(str::trim).filter(|w| for_the_site(w)).collect();
+                if words.is_empty() {
+                    continue;
+                }
+                value = words.join(", ").parse().expect("part of a valid value");
+            }
+        }
+        kept.append(name, value);
+    }
+    *headers = kept;
 }
 
 fn empty_body() -> ResBody {
@@ -840,6 +968,10 @@ fn is_routine_close(err: &(dyn std::error::Error + 'static)) -> bool {
         // happened (blocked-host drops via BlockedDropped, upstream send
         // failures), so don't repeat it at the connection layer.
         if e.is::<ProxyError>() || e.is::<BlockedDropped>() {
+            return true;
+        }
+        // A client that kept its connection open and had nothing more to ask.
+        if e.downcast_ref::<hyper::Error>().is_some_and(hyper::Error::is_timeout) {
             return true;
         }
         if let Some(io) = e.downcast_ref::<std::io::Error>() {
@@ -1229,7 +1361,8 @@ mod tests {
         assert!(got.head("end")["why"].as_str().unwrap().contains("||ads.example.com^"));
 
         let capture = capture_one(&state);
-        proxy.handle_forward(get("http://example.com/", &[]), false).await.unwrap_err();
+        let resp = proxy.handle_forward(get("http://example.com/", &[]), false).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
         let got = captured(capture).await;
         assert_eq!(got.head("end")["outcome"], "failed");
         assert!(got.head("end")["why"].as_str().unwrap().contains("connect refused"));
@@ -1455,7 +1588,7 @@ mod tests {
         );
         let from = |url: &str, dest: &str| {
             let mut req = get(url, &[("accept", "*/*"), ("sec-fetch-dest", dest)]);
-            req.extensions_mut().insert(ClientIp(std::net::IpAddr::from([10, 0, 0, 7])));
+            req.extensions_mut().insert(Client { ip: IpAddr::from([10, 0, 0, 7]), conn: None });
             req
         };
 
@@ -1548,6 +1681,129 @@ mod tests {
         assert_eq!((&sent.0["kind"], sent.1.as_slice()), (&"text".into(), b"ping".as_slice()));
         assert!(got.0.iter().any(|(h, _)| h["t"] == "ws" && h["from"] == "server"));
         assert_eq!(got.head("end")["outcome"], "forwarded");
+    }
+
+    /// Send `head` and read the head of the answer.
+    async fn ask(client: &mut TcpStream, head: &str) -> String {
+        use tokio::io::AsyncWriteExt;
+        client.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        while !answer.ends_with(b"\r\n\r\n") {
+            answer.push(client.read_u8().await.unwrap());
+        }
+        String::from_utf8(answer).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_carries_a_plain_websocket_until_the_proxy_stops() {
+        use tokio::io::AsyncWriteExt;
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = origin.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = origin.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap();
+            assert!(buf[..n].starts_with(b"GET /socket "), "{}", String::from_utf8_lossy(&buf[..n]));
+            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n")
+                .await
+                .unwrap();
+            while let Ok(n @ 1..) = s.read(&mut buf).await {
+                s.write_all(&buf[..n]).await.unwrap();
+            }
+        });
+        let (proxy, _) = test_proxy(
+            &[],
+            Arc::new(HttpClient::new()),
+            FixedResolver::to(&["93.184.216.34:80"]),
+        );
+        let listener = Proxy::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let running = tokio::spawn(proxy.accept_loop(listener));
+
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let site = format!("127.0.0.1:{port}");
+        let connect = format!("CONNECT {site} HTTP/1.1\r\nHost: {site}\r\n\r\n");
+        assert!(ask(&mut client, &connect).await.starts_with("HTTP/1.1 200"));
+        let upgrade = format!(
+            "GET /socket HTTP/1.1\r\nHost: {site}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        );
+        assert!(ask(&mut client, &upgrade).await.starts_with("HTTP/1.1 101"));
+        let message = *b"\x81\x84\0\0\0\0ping";
+        client.write_all(&message).await.unwrap();
+        let mut echoed = [0u8; 10];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, message);
+
+        running.abort();
+        assert!(matches!(client.read(&mut echoed).await, Ok(0) | Err(_)), "switched off");
+    }
+
+    #[tokio::test]
+    async fn a_client_waits_while_every_place_is_taken() {
+        let upstream = CannedUpstream::new(StatusCode::OK, vec![], b"");
+        let (mut proxy, _) = test_proxy(&[], upstream, FixedResolver::to(&["93.184.216.34:80"]));
+        Arc::get_mut(&mut proxy.inner).unwrap().places = Arc::new(Semaphore::new(1));
+        let listener = Proxy::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(proxy.accept_loop(listener));
+
+        let request = "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let mut first = TcpStream::connect(proxy_addr).await.unwrap();
+        assert!(ask(&mut first, request).await.starts_with("HTTP/1.1 200"));
+        let mut second = TcpStream::connect(proxy_addr).await.unwrap();
+        let mut answer = Box::pin(ask(&mut second, request));
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut answer).await.is_err());
+        drop(first);
+        assert!(answer.await.starts_with("HTTP/1.1 200"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_sends_nothing_is_let_go() {
+        let (proxy, _) = test_proxy(
+            &[],
+            Arc::new(FailingUpstream),
+            FixedResolver::to(&["93.184.216.34:80"]),
+        );
+        let (_client, server) = tokio::io::duplex(64);
+        let started = tokio::time::Instant::now();
+        proxy.mitm(server, "example.com", None).await.unwrap();
+        assert_eq!(started.elapsed(), CLIENT_IDLE);
+
+        let (mut client, server) = tokio::io::duplex(64);
+        tokio::io::AsyncWriteExt::write_all(&mut client, b"GET / HT").await.unwrap();
+        let started = tokio::time::Instant::now();
+        proxy.mitm(server, "example.com", None).await.unwrap();
+        assert!(started.elapsed() >= CLIENT_IDLE);
+    }
+
+    #[test]
+    fn only_what_was_said_to_the_proxy_is_taken_out() {
+        let after = |sent: &[(&'static str, &'static str)]| {
+            let mut headers: HeaderMap =
+                sent.iter().map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap())).collect();
+            drop_hop_headers(&mut headers);
+            let left: Vec<String> =
+                headers.iter().map(|(k, v)| format!("{k}: {}", v.to_str().unwrap())).collect();
+            left.join("\n")
+        };
+        assert_eq!(
+            after(&[
+                ("host", "a.example"),
+                ("proxy-connection", "keep-alive"),
+                ("proxy-authorization", "Basic eDp5"),
+                ("accept", "*/*"),
+                ("connection", "keep-alive, x-hop, Host"),
+                ("x-hop", "1"),
+                ("user-agent", "b"),
+                ("cookie", "c=1"),
+            ]),
+            "host: a.example\naccept: */*\nconnection: keep-alive, Host\nuser-agent: b\ncookie: c=1",
+        );
+        assert_eq!(
+            after(&[("connection", "keep-alive, Upgrade"), ("upgrade", "websocket")]),
+            "connection: keep-alive, Upgrade\nupgrade: websocket",
+        );
     }
 
     #[tokio::test]
@@ -2061,7 +2317,10 @@ mod tests {
 
         let mut obs = state.observe();
         let req = get("http://down.example/x", &[("accept", "*/*")]);
-        assert!(proxy.handle_forward(req, false).await.is_err());
+        let resp = proxy.handle_forward(req, false).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let told = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&told).contains("connect refused (canned)"));
         assert_eq!(state.metrics.errors_total.load(Ordering::Relaxed), 1);
         let recs = obs.records();
         assert_eq!(recs.len(), 1);
