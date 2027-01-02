@@ -1,6 +1,6 @@
 //! The blur done here instead of in the browser, and the model files both read.
 
-use std::sync::Arc;
+use bytes::Bytes;
 
 use super::{blur_detect, encoding, picture, rewrite, AdBlocker, Hangup, ResponseEdit};
 
@@ -101,7 +101,7 @@ impl AdBlocker {
     /// The name comes off the URL of a request from a page, so it is checked
     /// here: only the manifest and the weight shards beside it are reachable,
     /// and a name carrying a path of its own reads nothing.
-    pub(super) fn blur_model_file(&self, name: &str) -> Option<(Vec<u8>, &'static str)> {
+    pub(super) fn blur_model_file(&self, name: &str) -> Option<(Bytes, &'static str)> {
         let mime = match name {
             "model.json" => "application/json",
             n if n.ends_with(".bin") => "application/octet-stream",
@@ -114,13 +114,13 @@ impl AdBlocker {
         let file = match known {
             Some(file) => file,
             None => {
-                let file: Arc<[u8]> = std::fs::read(self.blur_model_dir.join(name)).ok()?.into();
+                let file: Bytes = std::fs::read(self.blur_model_dir.join(name)).ok()?.into();
                 let mut files = self.blur_model_files.lock().expect("model files lock");
                 files.insert(name.to_string(), file.clone());
                 file
             }
         };
-        Some((file.to_vec(), mime))
+        Some((file, mime))
     }
 }
 

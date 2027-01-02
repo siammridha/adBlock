@@ -969,7 +969,7 @@ fn only_the_model_files_are_readable_by_name() {
     let (b, _) = with_store(&c, Arc::new(MemoryListStore::new())).unwrap();
 
     assert_eq!(b.blur_model_file("model.json").unwrap().1, "application/json");
-    assert_eq!(b.blur_model_file("w.bin").unwrap().0, b"weights");
+    assert_eq!(b.blur_model_file("w.bin").unwrap().0, b"weights"[..]);
     for bad in [
         "../secret.txt",
         "../../etc/passwd",
@@ -982,7 +982,7 @@ fn only_the_model_files_are_readable_by_name() {
         assert!(b.blur_model_file(bad).is_none(), "{bad} must not be readable");
     }
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(b.blur_model_file("w.bin").unwrap().0, b"weights", "read only once");
+    assert_eq!(b.blur_model_file("w.bin").unwrap().0, b"weights"[..], "read only once");
 }
 
 /// The blur is one feature made of two edits — a script into the page and a

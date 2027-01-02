@@ -5,6 +5,7 @@
 //! applied. The caller hands over the bytes it received and forwards the bytes
 //! it gets back; it never edits a page itself.
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
 use super::encoding;
@@ -229,10 +230,10 @@ pub(crate) fn response_is_blurrable_image(status: u16, headers: &hyper::HeaderMa
 pub(crate) fn inject_into_html(
     html: &[u8],
     css: &str,
-    script: &str,
+    scripts: &[&str],
     nonce: &str,
 ) -> Option<Vec<u8>> {
-    if css.is_empty() && script.is_empty() {
+    if css.is_empty() && scripts.is_empty() {
         return None;
     }
 
@@ -248,10 +249,8 @@ pub(crate) fn inject_into_html(
     // the DOM once it has run, so anti-adblock code cannot find it in
     // `document.scripts` and read the scriptlet source back. It sits after the
     // catch, so a scriptlet that throws still leaves the tag cleaned up.
-    let script_tag = (!script.is_empty()).then(|| {
-        let script = script_text(script);
-        format!("<script nonce=\"{nonce}\">try{{\n{script}\n}}catch(e){{}}document.currentScript.remove()</script>")
-    });
+    let script_open = format!("<script nonce=\"{nonce}\">try{{\n");
+    let scripts: Vec<_> = scripts.iter().map(|script| script_text(script)).collect();
 
     // A page may leave its <head> tag out. Nothing goes before the doctype, or the
     // browser would show the page by its rules for very old ones.
@@ -264,17 +263,17 @@ pub(crate) fn inject_into_html(
         .find_map(|name| find_tag(html, name, start))
         .map_or(start, |tag| tag.start);
 
-    let (style, script_tag) = (style.unwrap_or_default(), script_tag.unwrap_or_default());
-    Some(
-        [
-            &html[..start],
-            script_tag.as_bytes(),
-            &html[start..style_at],
-            style.as_bytes(),
-            &html[style_at..],
-        ]
-        .concat(),
-    )
+    let style = style.unwrap_or_default();
+    let mut out = vec![&html[..start]];
+    if !scripts.is_empty() {
+        out.push(script_open.as_bytes());
+        for script in &scripts {
+            out.extend([script.as_bytes(), b"\n"]);
+        }
+        out.push(b"}catch(e){}document.currentScript.remove()</script>");
+    }
+    out.extend([&html[start..style_at], style.as_bytes(), &html[style_at..]]);
+    Some(out.concat())
 }
 
 /// The next tag of this name, `/head` being the one that closes `head`. Text that
@@ -371,7 +370,10 @@ pub(super) fn tag_attributes(
 /// The script, with what would end its tag or hide the end of it written another
 /// way. Both mean the same as before inside a string, which is where a filter
 /// list's text goes.
-fn script_text(script: &str) -> String {
+fn script_text(script: &str) -> Cow<'_, str> {
+    if !script.contains("<!--") && find_ascii(script.as_bytes(), b"</script", 0).is_none() {
+        return script.into();
+    }
     let script = script.replace("<!--", "\\x3c!--");
     let mut out = String::with_capacity(script.len());
     let mut rest = script.as_str();
@@ -381,7 +383,7 @@ fn script_text(script: &str) -> String {
         rest = &rest[at + 2..];
     }
     out.push_str(rest);
-    out
+    out.into()
 }
 
 /// Case-insensitive search for an ASCII needle in raw page bytes, starting at
@@ -467,7 +469,7 @@ mod tests {
     #[test]
     fn inject_style_before_head_close() {
         let out =
-            inject_into_html(b"<html><head></head><body>x</body></html>", ".ad{}", "", "N").unwrap();
+            inject_into_html(b"<html><head></head><body>x</body></html>", ".ad{}", &[], "N").unwrap();
         let s = String::from_utf8(out).unwrap();
         assert_eq!(
             s,
@@ -477,9 +479,9 @@ mod tests {
 
     #[test]
     fn inject_style_falls_back_to_body_then_front() {
-        let s = String::from_utf8(inject_into_html(b"<body>x</body>", "c", "", "N").unwrap()).unwrap();
+        let s = String::from_utf8(inject_into_html(b"<body>x</body>", "c", &[], "N").unwrap()).unwrap();
         assert!(s.starts_with("<body>x<style"));
-        let s = String::from_utf8(inject_into_html(b"plain", "c", "", "N").unwrap()).unwrap();
+        let s = String::from_utf8(inject_into_html(b"plain", "c", &[], "N").unwrap()).unwrap();
         assert!(s.starts_with("<style"));
         assert!(s.ends_with("plain"));
     }
@@ -489,7 +491,7 @@ mod tests {
         let out = inject_into_html(
             b"<html><head><script>page()</script></head><body>x</body></html>",
             ".ad{}",
-            "hook()",
+            &["hook()"],
             "N",
         )
         .unwrap();
@@ -506,7 +508,7 @@ mod tests {
     fn text_from_a_list_cannot_leave_its_tag() {
         let css = r#"a[href="</style><script>bad()</script>"]{}"#;
         let js = r#"f("</script><script>bad()</SCRIPT><!--<script>")"#;
-        let out = inject_into_html(b"<head></head>", css, js, "N").unwrap();
+        let out = inject_into_html(b"<head></head>", css, &[js], "N").unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains(r#"a[href="<\/style><script>bad()<\/script>"]{}"#), "{s}");
         assert!(s.contains(r#"f("<\/script><script>bad()<\/SCRIPT>\x3c!--<script>")"#), "{s}");
@@ -516,7 +518,7 @@ mod tests {
 
     #[test]
     fn inject_nothing_returns_none() {
-        assert!(inject_into_html(b"<html></html>", "", "", "N").is_none());
+        assert!(inject_into_html(b"<html></html>", "", &[], "N").is_none());
     }
 
     #[test]
@@ -526,7 +528,7 @@ mod tests {
         let mut page = b"<html><head></head><body>".to_vec();
         page.extend_from_slice(&[0xff, 0xfe]);
         page.extend_from_slice(b"</body></html>");
-        let out = inject_into_html(&page, ".ad{}", "hook()", "N").unwrap();
+        let out = inject_into_html(&page, ".ad{}", &["hook()"], "N").unwrap();
         assert!(out.windows(6).any(|w| w == b"hook()"), "scriptlets must still be injected");
         assert!(out.windows(6).any(|w| w == b"<style"), "css must still be injected");
         assert!(out.windows(2).any(|w| w == [0xff, 0xfe]), "the original bytes must survive");
@@ -985,7 +987,7 @@ mod tests {
     #[test]
     fn only_real_tags_decide_where_things_go() {
         let put = |page: &str| {
-            let out = inject_into_html(page.as_bytes(), "c", "j()", "N").unwrap();
+            let out = inject_into_html(page.as_bytes(), "c", &["j()"], "N").unwrap();
             let s = String::from_utf8(out).unwrap();
             let (js, css) = (s.find("<script nonce=\"N\">try").unwrap(), s.find("<style type").unwrap());
             let style_len = s[css..].find("</style>").unwrap() + 8;
@@ -1004,7 +1006,7 @@ mod tests {
 
     #[test]
     fn the_injected_script_tag_removes_itself() {
-        let out = inject_into_html(b"<html><head></head></html>", "", "hook()", "N").unwrap();
+        let out = inject_into_html(b"<html><head></head></html>", "", &["hook()"], "N").unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("}catch(e){}document.currentScript.remove()</script>"), "{s}");
     }
