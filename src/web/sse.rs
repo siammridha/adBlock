@@ -44,8 +44,23 @@ pub(super) fn sse_stream(state: Arc<SharedState>, web_server_listen: String) -> 
         .status(StatusCode::OK)
         .header("content-type", "text/event-stream")
         .header("cache-control", "no-store")
-        .body(SseBody(rx).boxed())
+        .body(ChannelBody(rx).boxed())
         .unwrap()
+}
+
+/// A response body whose pieces arrive over a channel.
+struct ChannelBody(mpsc::Receiver<Bytes>);
+
+impl hyper::body::Body for ChannelBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Bytes>, Infallible>>> {
+        self.0.poll_recv(cx).map(|opt| opt.map(|b| Ok(Frame::data(b))))
+    }
 }
 
 fn ui_frame(msg: &UiMsg) -> Bytes {
@@ -54,9 +69,9 @@ fn ui_frame(msg: &UiMsg) -> Bytes {
             "request",
             &serde_json::to_value(&**r).expect("record serializes"),
         ),
-        UiMsg::Attach { seq, slot, text } => sse_frame(
-            "attach",
-            &json!({ "seq": seq, "slot": slot.as_str(), "text": &**text }),
+        UiMsg::Injected { seq, scriptlets, blur } => sse_frame(
+            "injected",
+            &json!({ "seq": seq, "scriptlets": scriptlets, "blur": blur }),
         ),
         UiMsg::Closed { seq, ms } => sse_frame("closed", &json!({ "seq": seq, "ms": ms })),
         UiMsg::Event(e) => sse_frame(
@@ -72,18 +87,4 @@ fn ui_frame(msg: &UiMsg) -> Bytes {
 
 fn sse_frame(event: &str, data: &Value) -> Bytes {
     Bytes::from(format!("event: {event}\ndata: {data}\n\n"))
-}
-
-struct SseBody(mpsc::Receiver<Bytes>);
-
-impl hyper::body::Body for SseBody {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<std::result::Result<Frame<Bytes>, Infallible>>> {
-        self.0.poll_recv(cx).map(|opt| opt.map(|b| Ok(Frame::data(b))))
-    }
 }

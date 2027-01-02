@@ -206,7 +206,7 @@
   tr.st-warn td { background:rgba(249,115,22,.07); }
   tr.st-err td  { background:rgba(239,68,68,.08); }
   #errors td    { background:rgba(239,68,68,.06); }
-  /* error rows expand like request rows: full message + occurrence times */
+  /* error rows expand in place: full message + occurrence times */
   #errors tr.err { cursor:pointer; }
   #errors tr.err:hover td { background:var(--panel2); }
   #errors tr.rq-detail td { background:var(--panel2); }
@@ -217,15 +217,13 @@
   .rq-detail pre { margin:0; padding:8px 10px; background:var(--bg); border:1px solid var(--border);
     border-radius:6px; max-height:240px; overflow:auto; white-space:pre-wrap; word-break:break-all;
     font:12px/1.45 ui-monospace,Menlo,Consolas,monospace; color:var(--fg); }
-  /* network-tab detail: general info, then request | response side by side */
+  /* a list of names and values, above the sections */
   .rq-detail .gen { display:grid; grid-template-columns:90px 1fr; gap:2px 12px;
     margin-bottom:4px; }
   .rq-detail .gen .gl { color:var(--muted); font-size:10px; text-transform:uppercase;
     letter-spacing:.06em; padding-top:2px; }
   .rq-detail .gen .gv { word-break:break-all;
     font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; }
-  .rq-detail .cols { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr));
-    gap:0 16px; }
   /* tab bar: Requests is home; everything else lives one click away */
   .tabs { display:flex; gap:4px; border-bottom:1px solid var(--border); }
   .tabs .tab { background:none; border:none; border-bottom:2px solid transparent;
@@ -242,8 +240,7 @@
   /* ---- virtual logs: fixed-height rows drawn only within the viewport ---- */
   /* A tall spacer (.vinner) holds the full height; only ~1 screen of rows is
      ever in the DOM, positioned by transform. DNS rows are one clipped line;
-     request rows are taller so the URL can wrap. Full request/response detail
-     opens in the drawer, not inline. */
+     request rows are taller so the URL can wrap. */
   .vhead, .vrow { display:grid; align-items:center; gap:10px; padding:0 8px; }
   .rqcols  { grid-template-columns:108px 66px 72px 104px minmax(0,1fr) 74px; }
   .dnscols { grid-template-columns:84px 76px minmax(0,1.1fr) 50px minmax(0,1.1fr) 150px 40px 74px; }
@@ -287,10 +284,10 @@
   .vrow .act { text-align:right; }
   .vrow .domcell { display:flex; align-items:center; gap:6px; overflow:hidden; min-width:0; }
   .vrow .domcell .dom { overflow:hidden; text-overflow:ellipsis; }
-  /* ---- request detail drawer: fetched on demand when a row is clicked ---- */
+  /* ---- drawer: one captured request in full ---- */
   .drawer-back { position:fixed; inset:0; background:rgba(0,0,0,.4); z-index:60; display:none; }
   .drawer-back.open { display:block; }
-  .drawer { position:fixed; top:0; right:0; height:100%; width:min(620px,94vw); z-index:61;
+  .drawer { position:fixed; top:0; right:0; height:100%; width:min(1100px,94vw); z-index:61;
     background:var(--panel); border-left:1px solid var(--border); box-shadow:-10px 0 30px rgba(0,0,0,.4);
     transform:translateX(100%); transition:transform .18s ease; display:flex; flex-direction:column; }
   .drawer.open { transform:none; }
@@ -301,17 +298,36 @@
   .drawer-head .drawer-copy { margin-left:auto; }
   .drawer-body { padding:14px 16px; overflow:auto; flex:1; }
   .drawer-body .rq-detail { font-size:12px; }
-  /* skeleton shimmer: shown in the drawer while a request's detail loads */
-  .skel { display:block; border-radius:6px;
-    background:linear-gradient(90deg,var(--panel2) 25%,var(--border) 37%,var(--panel2) 63%);
-    background-size:400% 100%; animation:skel 1.2s ease-in-out infinite; }
-  .skel-line { height:11px; margin:7px 0; }
-  .skel-box { height:120px; margin:2px 0; }
-  @keyframes skel { 0%{background-position:100% 50%} 100%{background-position:0 50%} }
-  @media (prefers-reduced-motion: reduce){ .skel{ animation:none } }
-  /* a section label carrying its "decompress"/"copy" controls on the right */
+  /* a section label carrying its controls on the right */
   .rq-detail .lbl.row { display:flex; align-items:center; gap:8px; }
   .rq-detail .lbl .tools { margin-left:auto; display:flex; align-items:center; gap:6px; }
+  /* ---- capture ---- */
+  #cap-btn.on { background:var(--error); color:#fff; }
+  #cap-form { border:1px solid var(--border); background:var(--panel2); border-radius:10px;
+    padding:12px 14px; margin:0 0 12px; display:flex; flex-wrap:wrap; gap:10px 16px; align-items:center; }
+  #cap-form[hidden], #cap-bar[hidden], #rq-live-tools[hidden], #rq-tabs[hidden] { display:none; }
+  #cap-form label { color:var(--muted); font-size:12px; font-weight:600; display:flex; align-items:center; gap:6px; }
+  #cap-form .wide { flex-basis:100%; }
+  #cap-bar { display:flex; flex-wrap:wrap; gap:8px 14px; align-items:center; margin:0 0 10px; font-size:12px; }
+  #cap-bar label { color:var(--muted); display:flex; align-items:center; gap:5px; }
+  #cap-bar .searchwrap input { min-width:220px; padding-right:9px; }
+  #cap-status { color:var(--fg); font-weight:600; flex-basis:100%; }
+  .vrow .cap-tag { flex-shrink:0; max-width:260px; overflow:hidden; text-overflow:ellipsis; font-size:11px;
+    color:var(--muted); border:1px solid var(--border); background:var(--panel2); border-radius:20px; padding:0 8px; }
+  .vrow .cap-tag.chg { color:var(--blocked); border-color:rgba(249,115,22,.35); }
+  .rq-detail ins { background:rgba(34,197,94,.22); text-decoration:none; }
+  .rq-detail del { background:rgba(239,68,68,.25); }
+  .drawer .rq-detail pre { max-height:420px; }
+  .rq-detail .tools button.on { border-color:var(--accent); color:var(--accent); }
+  .rq-detail .tools .hint, .rq-detail .tools a { text-transform:none; letter-spacing:0; }
+  .cap-gap { background:none; border:1px dashed var(--border); color:var(--muted); font-size:11px; padding:0 8px; }
+  .cap-media img, .cap-media video { max-width:100%; max-height:480px; background:var(--bg); border-radius:6px; }
+  .cap-media audio { width:100%; }
+  .cap-media iframe { width:100%; height:520px; border:1px solid var(--border); border-radius:6px; background:#fff; }
+  .cap-font { font-size:26px; margin:6px 0; word-break:break-word; }
+  .cap-pair { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .cap-ws > div { border-left:3px solid var(--info); padding:2px 0 2px 8px; margin:6px 0; }
+  .cap-ws > .client { border-left-color:var(--accent); }
 </style>
 </head>
 <body>
@@ -405,20 +421,67 @@
 
   <section class="panel tabpane" id="pane-requests">
     <h2>Requests
-      <span class="chips" style="margin-left:auto">
-        <span class="chip" id="rq-new" style="display:none"></span>
-        <span class="searchwrap">
-          <input type="text" id="rq-search" placeholder="search loaded url / method / status / rule…">
-          <span class="sx" id="rq-sx">✕</span>
+      <span class="chips" id="rq-tabs" style="margin-left:0" hidden>
+        <span class="chip new" id="rq-tab-live">live log</span>
+        <span class="chip" id="rq-tab-cap">capture</span>
+      </span>
+      <span class="chips">
+        <span class="chips" id="rq-live-tools">
+          <span class="chip" id="rq-new" style="display:none"></span>
+          <span class="searchwrap">
+            <input type="text" id="rq-search" placeholder="search loaded url / method / status / rule…">
+            <span class="sx" id="rq-sx">✕</span>
+          </span>
+          <button class="ghost mini" id="rq-reload" title="reload from the newest logged request">reload</button>
         </span>
-        <button class="ghost mini" id="rq-reload" title="reload from the newest logged request">reload</button>
+        <button class="ghost mini" id="cap-btn">Capture</button>
       </span>
     </h2>
+    <div id="cap-form" hidden>
+      <span class="hint wide">Captures requests and responses in full, until you stop it or close this page.
+        Nothing is saved on disk. Empty fields match everything. Starting clears the last capture.</span>
+      <label>Site <input type="text" id="cap-site" placeholder="example.com"></label>
+      <label>URL contains <input type="text" id="cap-url"></label>
+      <label>Type <select id="cap-type">
+        <option value="">any</option><option value="document">page</option>
+        <option value="subdocument">frame</option><option value="script">script</option>
+        <option value="stylesheet">stylesheet</option><option value="image">image</option>
+        <option value="media">video or audio</option><option value="font">font</option>
+        <option value="fetch">fetch</option><option value="websocket">websocket</option>
+        <option value="ping">ping</option><option value="object">object</option>
+        <option value="other">other</option>
+      </select></label>
+      <label>Method <select id="cap-method">
+        <option value="">any</option><option>GET</option><option>POST</option><option>PUT</option>
+        <option>PATCH</option><option>DELETE</option><option>HEAD</option><option>OPTIONS</option>
+        <option>CONNECT</option>
+      </select></label>
+      <label><input type="checkbox" id="cap-third" checked> Include what the site loads from other sites</label>
+      <label><input type="checkbox" id="cap-first"> Stop after first match</label>
+      <button class="mini" id="cap-start">Start capture</button>
+      <button class="ghost mini" id="cap-cancel">cancel</button>
+      <span class="hint" id="cap-msg"></span>
+    </div>
+    <div id="cap-bar" hidden>
+      <span id="cap-status"></span>
+      <span class="searchwrap"><input type="text" id="cap-search" placeholder="search url / method / status / rule…"></span>
+      <span class="hint">show only</span>
+      <label><input type="checkbox" id="cap-only-changed"> changed</label>
+      <label><input type="checkbox" id="cap-only-blocked"> blocked</label>
+      <label><input type="checkbox" id="cap-only-failed"> failed</label>
+      <span class="chips">
+        <span class="hint" id="cap-msg2"></span>
+        <button class="ghost mini" id="cap-har">Download HAR</button>
+        <button class="ghost mini" id="cap-clear">clear</button>
+      </span>
+    </div>
     <div class="vhead rqcols">
       <span>Time</span><span>Method</span><span>Status</span><span>Type</span><span>URL</span><span></span>
     </div>
     <div class="log vscroll" id="rq-log"></div>
     <div class="empty" id="rq-empty">no requests logged yet</div>
+    <div class="log vscroll" id="cap-log" hidden></div>
+    <div class="empty" id="cap-empty" hidden></div>
   </section>
 
   <section class="panel tabpane" id="pane-dns">
@@ -1161,8 +1224,7 @@
 </main>
 </div>
 
-<!-- request detail drawer: the captured headers/bodies are fetched on demand
-     (GET /api/request?seq=…) the first time a request row is opened. -->
+<!-- one captured request in full -->
 <div class="drawer-back" id="drawer-back"></div>
 <aside class="drawer" id="drawer">
   <div class="drawer-head">
@@ -1600,6 +1662,12 @@ $("ca-add-btn").addEventListener("click", async ()=>{
   } catch(e){}
 });
 
+function saveBlob(blob, name){
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  // A big file is still being read after the click returns.
+  setTimeout(()=>URL.revokeObjectURL(a.href), 60000);
+}
 $("ca-gen-btn").addEventListener("click", async ()=>{
   const status = $("ca-gen-status");
   const name = $("ca-gen-name").value;
@@ -1609,11 +1677,7 @@ $("ca-gen-btn").addEventListener("click", async ()=>{
     $("ca-gen-name").value = ""; $("ca-gen-cn").value = "";
     // Offer the new certificate for download right away.
     if(d && d.cert){
-      const blob = new Blob([d.cert], {type:"application/x-pem-file"});
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url; a.download = name + ".pem"; a.click();
-      URL.revokeObjectURL(url);
+      saveBlob(new Blob([d.cert], {type:"application/x-pem-file"}), name + ".pem");
       say(status, "generated ✓ — certificate downloaded; activate it to use it (needs restart)");
     }
   } catch(e){}
@@ -1782,7 +1846,7 @@ function showTab(pane){
   // redraw once it is shown. Deferred so the very first showTab() call — which
   // runs before the lists are constructed — still resolves them.
   requestAnimationFrame(()=>{
-    if(pane === "pane-requests") rqVL.redraw();
+    if(pane === "pane-requests"){ rqVL.redraw(); capVL.redraw(); }
     else if(pane === "pane-dns") dqVL.redraw();
   });
   localStorage.setItem("tab", pane);
@@ -2114,13 +2178,15 @@ $("rt-url").addEventListener("keydown", e=>{ if(e.key==="Enter") runRuleTest(); 
 // newest page and render it; scrolling toward the bottom pages older records in
 // on demand. Only the rows within the viewport are ever in the DOM (a virtual
 // list), so a log of any size stays cheap. Live SSE frames still prepend new
-// rows at the top. A request's heavy request/response detail (headers + bodies)
-// is fetched only when its row is opened.
+// rows at the top.
 function statusColor(s){
   if(s<300) return "var(--ok)";
   if(s<400) return "var(--info)";
   if(s<500) return "var(--blocked)";
   return "var(--error)";
+}
+function statusTint(s){
+  return s<300 ? "st-ok" : s<400 ? "st-info" : s<500 ? "st-warn" : "st-err";
 }
 // Drop the query string for display: "…/ads.js?id=1&x" → "…/ads.js"
 function stripQuery(u){ const i = u.indexOf("?"); return i<0 ? u : u.slice(0,i); }
@@ -2207,7 +2273,7 @@ function makeVirtualList(scroller, render, onNearBottom, rowH, onTop){
 
 // ==== request log ==========================================================
 let rqAll = [];             // loaded records, newest-first
-const rqBySeq = new Map();  // seq → record (dedup + drawer/attach lookup)
+const rqBySeq = new Map();  // seq → record (dedup + live updates)
 let rqOldest = null;        // smallest seq pulled from history (paging cursor)
 let rqDone = false, rqLoading = false;
 let rqQuery = "";
@@ -2251,16 +2317,13 @@ function rqAdd(rec, end){
 // handled by delegation (rows are recycled, so no per-row listeners).
 function rqRowHTML(rec){
   const isTunnel = rec.kind === "tunnel", isFailed = rec.kind === "failed";
-  let st, col, tint;
-  if(rec.status!==0){
-    st = rec.status; col = statusColor(rec.status);
-    tint = rec.status<300 ? "st-ok" : rec.status<400 ? "st-info" : rec.status<500 ? "st-warn" : "st-err";
-  }
+  let st, col;
+  if(rec.status!==0){ st = rec.status; col = statusColor(rec.status); }
   else if(isTunnel){
-    st = rec._closed_ms==null ? "OPEN" : "CLOSED"; col = "var(--muted)"; tint = "";
+    st = rec._closed_ms==null ? "OPEN" : "CLOSED"; col = "var(--muted)";
   }
-  else if(isFailed){ st = "ERR"; col = "var(--error)"; tint = "st-err"; }
-  else { st = "BLK"; col = "var(--error)"; tint = "st-err"; }
+  else if(isFailed){ st = "ERR"; col = "var(--error)"; }
+  else { st = "BLK"; col = "var(--error)"; }
 
   let meta = "";
   if(rec._closed_ms!=null){
@@ -2312,13 +2375,8 @@ function rqRowHTML(rec){
     `<span class="act">${act}</span>`;
 }
 function rqRender(rec, el){
-  // Row background tint mirrors the status class computed in rqRowHTML.
-  const s = rec.status;
-  let tint = "";
-  if(s!==0) tint = s<300?"st-ok":s<400?"st-info":s<500?"st-warn":"st-err";
-  else if(rec.kind!=="tunnel") tint = "st-err";
-  el.className = "vrow click rqcols" + (tint ? " " + tint : "");
-  el.dataset.seq = rec.seq;
+  const tint = rec.status!==0 ? statusTint(rec.status) : rec.kind!=="tunnel" ? "st-err" : "";
+  el.className = "vrow rqcols " + tint;
   el.innerHTML = rqRowHTML(rec);
 }
 
@@ -2362,13 +2420,12 @@ function onLiveRequest(rec){
     rqSync();
   }
 }
-function onLiveAttach(a){
-  const rec = rqBySeq.get(a.seq);
+function onLiveInjected(i){
+  const rec = rqBySeq.get(i.seq);
   if(!rec) return;
-  rec[a.slot] = a.text;
-  rec._detail = true; // captures now live in memory; no fetch needed
-  if(rqDrawerSeq === a.seq) renderDrawer(rec);
-  rqVL.redraw(); // a scriptlet/ech annotation may have landed on a visible row
+  rec.scriptlets = i.scriptlets;
+  rec.injected = i.blur;
+  rqVL.redraw();
 }
 // A tunnel finished: flip its row from OPEN to CLOSED. Live only — a row
 // reloaded from the request log has no close time and stays OPEN.
@@ -2385,43 +2442,21 @@ function rqFlush(){
   rqSync(); rqChip(); rqVL.toTop();
 }
 
-// ---- detail drawer (fetched on demand) ------------------------------------
-let rqDrawerSeq = null;
-function hasCaptures(rec){
-  return !!(rec.req_headers || rec.resp_headers || rec.req_body || rec.resp_body
-    || rec.scriptlets || rec.injected);
-}
-function openDrawer(seq){
-  const rec = rqBySeq.get(seq);
-  if(!rec) return;
-  rqDrawerSeq = seq;
-  $("drawer").classList.add("open");
-  $("drawer-back").classList.add("open");
-  if(rec._detail || hasCaptures(rec)){ renderDrawer(rec); return; }
-  renderDrawer(rec, true); // spinner while the capture is fetched
-  fetch("/api/request?seq=" + seq).then(r=>r.json()).then(d=>{
-    for(const k of ["req_headers","resp_headers","req_body","resp_body","scriptlets","injected"])
-      if(d[k]) rec[k] = d[k];
-    rec._detail = true;
-    if(rqDrawerSeq === seq) renderDrawer(rec);
-  }).catch(()=>{ if(rqDrawerSeq === seq) renderDrawer(rec); });
-}
+// ---- drawer ---------------------------------------------------------------
 function closeDrawer(){
-  rqDrawerSeq = null;
+  $("drawer-body").replaceChildren();
+  capLeave();
   $("drawer").classList.remove("open");
   $("drawer-back").classList.remove("open");
 }
 // Copy the open drawer as plain text. Read back out of the DOM so whatever is
-// on screen is what gets copied — including a body that was decompressed.
+// on screen is what gets copied.
 function drawerText(){
   const c = $("drawer-body"), out = [];
   const gen = c.querySelectorAll(".gen > *");
   for(let i=0; i+1<gen.length; i+=2) out.push(gen[i].textContent + ": " + gen[i+1].textContent);
-  for(const [sel,label] of [[".qh","Request headers"], [".qb","Request body"],
-                            [".sh","Response headers"], [".sb","Response body"]]){
-    const pre = c.querySelector(sel);
-    if(pre) out.push("\n" + label + "\n" + pre.textContent);
-  }
+  for(const pre of c.querySelectorAll("pre[data-label]"))
+    out.push("\n" + pre.dataset.label + "\n" + pre.textContent);
   return out.join("\n");
 }
 // Copy `text`, flashing the result on the button that asked for it.
@@ -2445,64 +2480,6 @@ $("drawer-x").addEventListener("click", closeDrawer);
 $("drawer-back").addEventListener("click", closeDrawer);
 document.addEventListener("keydown", e=>{ if(e.key === "Escape") closeDrawer(); });
 
-// Render the network-tab detail: general info, then request | response
-// (headers + body) side by side. `loading` swaps in skeleton blocks until the
-// captured data arrives. A compressed body shows a "decompress" button that
-// decodes it on demand (GET /api/request/body).
-function renderDrawer(d, loading){
-  const cell = $("drawer-body");
-  const st0 = d.kind==="failed" ? "failed (dropped)" : d.blocked_by ? "blocked (dropped)" : "—";
-  const gen = [["URL", d.url], ["Method", d.method], ["Status", d.status || st0],
-    ["Type", d.type], ["Time", fmtTime(d.ts_ms)]];
-  if(d.blocked_by) gen.push([d.kind==="tunnel" ? "Tunnel" : d.kind==="failed" ? "Error" : "Blocked by", d.blocked_by]);
-  if(d.scriptlets) gen.push(["Scriptlets", d.scriptlets]);
-  if(d.injected) gen.push(["Blur injected", d.injected]);
-  if(d.ech) gen.push(["SNI", "hidden — Encrypted Client Hello (ECH config from DNS)"]);
-
-  cell.innerHTML =
-    `<div class="rq-detail"><div class="gen"></div>`+
-    `<div class="cols">`+
-      `<div><div class="lbl row">Request headers<span class="tools qh-tools"></span></div><pre class="qh"></pre>`+
-           `<div class="lbl row">Request body<span class="tools qb-tools"></span></div><pre class="qb"></pre></div>`+
-      `<div><div class="lbl row">Response headers<span class="tools sh-tools"></span></div><pre class="sh"></pre>`+
-           `<div class="lbl row">Response body<span class="tools sb-tools"></span></div><pre class="sb"></pre></div>`+
-    `</div></div>`;
-  const g = cell.querySelector(".gen");
-  for(const [l,v] of gen){
-    const gl = document.createElement("span"); gl.className = "gl"; gl.textContent = l;
-    const gv = document.createElement("span"); gv.className = "gv"; gv.textContent = v;
-    if(l === "Status" && d.status) gv.style.color = statusColor(d.status);
-    if(l === "Blocked by") gv.style.color = "var(--blocked)";
-    if(l === "Error") gv.style.color = "var(--error)";
-    if(l === "Tunnel" && v.startsWith("excluded:")){
-      gv.textContent = "";
-      const pre = document.createElement("span");
-      pre.textContent = "excluded:"; pre.style.color = "var(--blocked)";
-      gv.append(pre, document.createTextNode(v.slice(9)));
-    }
-    g.append(gl, gv);
-  }
-
-  if(loading){
-    cell.querySelector(".qh").innerHTML = skelLines(3);
-    cell.querySelector(".sh").innerHTML = skelLines(3);
-    cell.querySelector(".qb").innerHTML = skelBox();
-    cell.querySelector(".sb").innerHTML = skelBox();
-    return;
-  }
-
-  const none = d.kind==="failed" ? "(no response — upstream failed)"
-    : d.blocked_by ? "(request dropped — never sent upstream)" : "(none)";
-  cell.querySelector(".qh").textContent = d.req_headers || "(none)";
-  cell.querySelector(".sh").textContent = d.resp_headers || none;
-  fillBody(d.seq, "req", cell.querySelector(".qb"), cell.querySelector(".qb-tools"), d.req_body || "(empty)");
-  fillBody(d.seq, "resp", cell.querySelector(".sb"), cell.querySelector(".sb-tools"),
-    d.resp_body || (d.blocked_by ? none : "(empty)"));
-
-  // One copy button per section, copying just that block as it stands.
-  for(const s of ["qh","qb","sh","sb"]) addCopyBtn(cell.querySelector("."+s), cell.querySelector("."+s+"-tools"));
-}
-
 // Copy control for a single headers/body block. Skipped when the block holds
 // only a placeholder like "(none)" — nothing worth copying.
 function addCopyBtn(pre, tools){
@@ -2514,67 +2491,9 @@ function addCopyBtn(pre, tools){
   tools.appendChild(btn);
 }
 
-function skelLines(n){
-  let s = "";
-  for(let i=0;i<n;i++) s += `<span class="skel skel-line" style="width:${60+Math.floor(Math.random()*35)}%"></span>`;
-  return s;
-}
-function skelBox(){ return `<span class="skel skel-box"></span>`; }
-
-// A compressed or binary body is stored as a short placeholder; the raw bytes
-// stay on the backend and are decoded (by Stats) only when this button is
-// clicked. A compressed body offers "decompress"; an already-binary body offers
-// "view bytes".
-const COMPRESSED_RE = /^\[compressed body — /;
-const BINARY_RE = /^\[binary body — /;
-function fillBody(seq, slot, pre, tools, text){
-  pre.textContent = text;
-  tools.textContent = "";
-  const compressed = COMPRESSED_RE.test(text);
-  const binary = BINARY_RE.test(text);
-  if(!compressed && !binary) return;
-  const btn = document.createElement("button");
-  btn.className = "ghost mini";
-  btn.textContent = compressed ? "decompress" : "view bytes";
-  btn.addEventListener("click", ()=>decompressBody(seq, slot, pre, btn));
-  tools.appendChild(btn);
-}
-// Stats decodes the body and returns either JSON text (a text body) or the raw
-// decoded bytes as application/octet-stream (a binary body). We tell them apart
-// by content-type and only *render* the result — no decoding happens here.
-function decompressBody(seq, slot, pre, btn){
-  btn.disabled = true; btn.textContent = "decompressing…";
-  fetch(`/api/request/body?seq=${seq}&slot=${slot}`).then(async r=>{
-    const ct = r.headers.get("content-type") || "";
-    if(ct.includes("application/json")){
-      const j = await r.json();
-      if(typeof j.text === "string"){ pre.textContent = j.text; btn.remove(); }
-      else { btn.disabled = false; btn.textContent = "retry"; btn.title = j.error || "decode failed"; }
-      return;
-    }
-    const buf = await r.arrayBuffer();
-    showBinaryBody(seq, slot, pre, btn, new Uint8Array(buf));
-  }).catch(e=>{ btn.disabled = false; btn.textContent = "retry"; btn.title = String(e); });
-}
-
-// A binary body arrived as real bytes. Offer a download and show a hex preview.
-function showBinaryBody(seq, slot, pre, btn, bytes){
-  const tools = btn.parentNode;
-  btn.remove();
-  const blob = new Blob([bytes], {type:"application/octet-stream"});
-  const dl = document.createElement("a");
-  dl.className = "ghost mini";
-  dl.textContent = "download";
-  dl.href = URL.createObjectURL(blob);
-  dl.download = `body-${slot}-${seq}.bin`;
-  tools.appendChild(dl);
-  pre.textContent = `[binary body — ${bytes.length} bytes]\n\n` + hexDump(bytes, 4096);
-}
-
-// Classic offset | hex | ascii dump of up to `max` bytes. Pure rendering of
-// bytes the server already decoded.
-function hexDump(bytes, max){
-  const n = Math.min(bytes.length, max);
+// Classic offset | hex | ascii dump of the first bytes of a body of `total`.
+function hexDump(bytes, total){
+  const n = bytes.length;
   let out = "";
   for(let i=0;i<n;i+=16){
     const row = bytes.subarray(i, Math.min(i+16, n));
@@ -2589,16 +2508,13 @@ function hexDump(bytes, max){
     }
     out += i.toString(16).padStart(8,"0") + "  " + hex + " " + asc + "\n";
   }
-  if(bytes.length > max) out += `… [${bytes.length - max} more bytes — download for the full body]\n`;
+  if(total > n) out += `… [${total - n} more bytes — download for the full body]\n`;
   return out;
 }
 
-// Row clicks: the block button toggles a filter; anywhere else opens the drawer.
 $("rq-log").addEventListener("click", e=>{
   const btn = e.target.closest(".rq-block");
-  if(btn){ e.stopPropagation(); rqBlockClick(btn); return; }
-  const row = e.target.closest(".vrow");
-  if(row && row.dataset.seq) openDrawer(+row.dataset.seq);
+  if(btn) rqBlockClick(btn);
 });
 async function rqBlockClick(btn){
   const host = btn.dataset.host, blocked = btn.dataset.blocked === "1";
@@ -2626,6 +2542,711 @@ $("rq-sx").addEventListener("click", ()=>{
 $("rq-reload").addEventListener("click", ()=>{
   rqAll = []; rqBySeq.clear(); rqOldest = null; rqDone = false; rqPending = [];
   rqChip(); rqSync(); rqVL.toTop(); rqLoadNewest();
+});
+
+// ==== capture ==============================================================
+// Requests and responses in full, while this page asks for them. The server
+// keeps nothing: what arrives on the open connection is held here, and is gone
+// when the page is. Comparing both sides and building the HAR happen here too.
+let cap = null;           // the capture on screen; one at a time
+let capShown = false;     // the capture is on screen instead of the live log
+let capOpen = null;       // the captured request in the drawer
+let capUrls = [];         // object URLs the drawer is using
+let capFonts = [];        // fonts the drawer is using
+let capStoppedAt = 0;
+const CAP_SILENCE_MS = 15000;   // the server writes every second
+
+const capVL = makeVirtualList($("cap-log"), capRender, null, RQ_ROW_H, null);
+
+function capEl(tag, cls, text){
+  const e = document.createElement(tag);
+  if(cls) e.className = cls;
+  if(text != null) e.textContent = text;
+  return e;
+}
+function capBtn(text, onClick){
+  const b = capEl("button", "ghost mini", text);
+  b.addEventListener("click", onClick);
+  return b;
+}
+function capSize(n){
+  for(const unit of ["B","KB","MB"]){
+    if(n < 1024) return (unit === "B" ? n : n.toFixed(1)) + " " + unit;
+    n /= 1024;
+  }
+  return n.toFixed(2) + " GB";
+}
+
+// ---- running one ----------------------------------------------------------
+function capFilter(){
+  return { site:$("cap-site").value, third_party:$("cap-third").checked, url:$("cap-url").value,
+    type:$("cap-type").value, method:$("cap-method").value, first:$("cap-first").checked };
+}
+async function capConnect(filter, signal){
+  const post = ()=>fetch("/api/capture", {method:"POST", signal,
+    headers:{"content-type":"application/json"}, body:JSON.stringify(filter)});
+  let r = await post();
+  // The server may not have noticed yet that our last capture was stopped.
+  for(let i=0; r.status === 409 && Date.now() - capStoppedAt < 3000 && i < 5; i++){
+    await new Promise(done=>setTimeout(done, 400));
+    r = await post();
+  }
+  if(!r.ok) throw new Error((await r.json().catch(()=>({}))).error || "HTTP " + r.status);
+  return r.body.getReader();
+}
+async function capStart(){
+  const abort = new AbortController();
+  $("cap-start").disabled = true;
+  say($("cap-msg"), "starting…");
+  let reader;
+  try { reader = await capConnect(capFilter(), abort.signal); }
+  catch(e){ say($("cap-msg"), "failed: " + e.message); return; }
+  finally { $("cap-start").disabled = false; }
+  say($("cap-msg"), "");
+  $("cap-form").hidden = true;
+  if(capOpen) closeDrawer();
+  const c = cap = { items:[], byId:new Map(), started:Date.now(), ended:0, waiting:0, abort,
+    heard:Date.now(), silent:0, why:"" };
+  capShow(true);
+  c.timer = setInterval(()=>{
+    if(Date.now() - c.heard > CAP_SILENCE_MS && ++c.silent > 1) capEnd(c, "connection to the server lost");
+    capRedraw();
+  }, 1000);
+  await capRead(c, reader).catch(()=>{});
+  capEnd(c, "connection to the server lost");
+}
+function capEnd(c, why){
+  if(c.ended) return;
+  c.ended = Date.now(); c.why = why; c.waiting = 0;
+  clearInterval(c.timer);
+  c.abort.abort();
+  for(const it of c.items) if(!it.outcome) capFinish(it, {outcome:"unfinished", why:""});
+  capStoppedAt = Date.now();
+  capRedraw();
+}
+
+// A frame is two big-endian lengths, a JSON head and a payload.
+async function capRead(c, reader){
+  let buf = new Uint8Array(0);
+  while(!c.ended){
+    const {done, value} = await reader.read();
+    if(done) return;
+    c.heard = Date.now(); c.silent = 0;
+    if(buf.length){
+      const both = new Uint8Array(buf.length + value.length);
+      both.set(buf); both.set(value, buf.length);
+      buf = both;
+    } else buf = value;
+    let at = 0;
+    while(buf.length - at >= 8){
+      const view = new DataView(buf.buffer, buf.byteOffset + at);
+      const head = view.getUint32(0), size = 8 + head + view.getUint32(4);
+      if(buf.length - at < size) break;
+      capFrame(c, JSON.parse(new TextDecoder().decode(buf.subarray(at + 8, at + 8 + head))),
+        buf.slice(at + 8 + head, at + size));
+      at += size;
+    }
+    buf = buf.slice(at);
+    capRedrawSoon();
+  }
+}
+
+function capFrame(c, h, bytes){
+  if(h.t === "status"){
+    c.waiting = h.waiting;
+    for(const [id, up, down] of h.tunnels){ const it = c.byId.get(id); if(it){ it.up = up; it.down = down; } }
+    return;
+  }
+  if(h.t === "done"){ capEnd(c, "the first match is complete"); return; }
+  if(h.t === "begin" || h.t === "dns"){
+    const it = h.t === "dns"
+      ? { id:h.id, dns:h.record, ts:h.record.ts_ms, method:"DNS", url:h.record.domain, type:h.record.qtype,
+          outcome:h.record.outcome, why:h.record.blocked_by || h.record.answers || h.record.rcode }
+      : { ...h, bodies:{}, ws:[], wsOpen:{}, up:0, down:0 };
+    c.items.push(it); c.byId.set(h.id, it);
+    return;
+  }
+  const it = c.byId.get(h.id);
+  if(!it) return;
+  switch(h.t){
+    case "data": {
+      const b = it.bodies[h.part] ??= {chunks:[], size:0};
+      b.chunks.push(bytes); b.size += bytes.length;
+      break;
+    }
+    case "note": (it.bodies[h.part] ??= {chunks:[], size:0}).note = h.note; break;
+    case "sent": it.sent = h; break;
+    case "response": it[h.side] = h; it.find = null; break;
+    case "ws": {
+      // A ping can come between the parts of a message, so each kind has its own.
+      const key = h.from + h.kind;
+      let m = it.wsOpen[key];
+      if(!m) it.ws.push(m = it.wsOpen[key] = {at:h.at, from:h.from, kind:h.kind, chunks:[], size:0});
+      m.chunks.push(bytes); m.size += bytes.length; m.last = h.last;
+      if(m.last){
+        delete it.wsOpen[key];
+        if(m.size > 65536) m.chunks = [new Blob(m.chunks)];
+      }
+      break;
+    }
+    case "end": capFinish(it, h); break;
+  }
+}
+
+const capHeaderKey = hs => hs.map(h => h.join(": ")).sort().join("\n");
+function capFinish(it, h){
+  it.outcome = h.outcome; it.why = h.why; it.endAt = h.at;
+  if(h.up != null){ it.up = h.up; it.down = h.down; }
+  it.find = null;
+  it.bodyChanged = it.client?.body === "changed" && !!it.server;
+  it.reqChanged = !!it.sent && (it.sent.url !== it.url || it.sent.method !== it.method
+    || capHeaderKey(it.sent.headers) !== capHeaderKey(it.headers));
+  it.respChanged = !!(it.server && it.client) && (it.server.status !== it.client.status
+    || it.bodyChanged || capHeaderKey(it.server.headers) !== capHeaderKey(it.client.headers));
+  // One blob instead of many pieces: the browser can move it out of memory.
+  for(const b of Object.values(it.bodies)) b.chunks = [new Blob(b.chunks)];
+  if(capOpen === it) capDrawer(it);
+}
+
+// ---- the list -------------------------------------------------------------
+function capFind(it){
+  return it.find ??= [it.url, it.method, it.type, it.page, it.why, it.outcome, it.client?.status, it.server?.status]
+    .join(" ").toLowerCase();
+}
+function capView(){
+  const q = $("cap-search").value.trim().toLowerCase();
+  const changed = $("cap-only-changed").checked, blocked = $("cap-only-blocked").checked,
+        failed = $("cap-only-failed").checked;
+  return cap.items.filter(it =>
+    (!(changed || blocked || failed)
+      || (changed && (it.reqChanged || it.respChanged))
+      || (blocked && it.outcome === "blocked")
+      || (failed && ["failed","aborted","error"].includes(it.outcome)))
+    && (!q || capFind(it).includes(q)));
+}
+let capRaf = 0;
+function capRedrawSoon(){
+  capRaf ||= setTimeout(()=>{ capRaf = 0; capRedraw(); }, 200);
+}
+function capRedraw(){
+  const running = !!cap && !cap.ended;
+  $("cap-btn").textContent = running ? "Stop capture" : "Capture";
+  $("cap-btn").classList.toggle("on", running);
+  if(!cap) return;
+  const secs = Math.floor(((cap.ended || Date.now()) - cap.started) / 1000), n = cap.items.length;
+  const count = `${n} ${n === 1 ? "request" : "requests"}`;
+  $("cap-status").textContent = running
+    ? (n ? `capturing · ${fmtDur(secs)} · ${count}` : `waiting for a match · ${fmtDur(secs)}`)
+      + ` · ${capSize(cap.waiting)} waiting on the server`
+    : `stopped: ${cap.why} · ${fmtDur(secs)} · ${count}`;
+  $("cap-har").disabled = !n || cap.saving;
+  if(!capShown) return;
+  const log = $("cap-log"), atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
+  const view = capView();
+  capVL.setItems(view);
+  if(running && atEnd) log.scrollTop = log.scrollHeight;
+  $("cap-empty").style.display = view.length ? "none" : "";
+  $("cap-empty").textContent = n ? "nothing captured matches the search"
+    : running ? "waiting for a request that matches" : "nothing was captured";
+}
+function capStatus(it){
+  const s = it.client?.status || it.server?.status;
+  if(s) return [s, statusColor(s), statusTint(s)];
+  if(it.dns) return [it.outcome,
+    it.outcome === "blocked" || it.outcome === "error" ? "var(--error)" : "var(--muted)", ""];
+  switch(it.outcome){
+    case "blocked": return ["BLK", "var(--error)", "st-err"];
+    case "failed": return ["ERR", "var(--error)", "st-err"];
+    case "aborted": case "unfinished": return ["CUT", "var(--muted)", ""];
+    case "forwarded": return ["CLOSED", "var(--muted)", ""];
+  }
+  return [it.method === "CONNECT" ? "OPEN" : "…", "var(--muted)", ""];
+}
+function capRender(it, el){
+  const [status, color, tint] = capStatus(it);
+  el.className = "vrow click rqcols " + tint;
+  el.dataset.id = it.id;
+  const cell = (cls, text) => capEl("span", cls, text);
+  const st = cell(it.dns ? "" : "xn", status); st.style.color = color;
+  const url = cell("urlcell");
+  url.append(cell("u", it.dns ? it.url : stripQuery(it.url)));
+  const tag = (text, cls) => url.append(cell("cap-tag " + (cls || ""), text));
+  if(it.reqChanged) tag("request changed", "chg");
+  if(it.respChanged) tag("response changed", "chg");
+  if(it.sent?.swapped) tag("login put in");
+  if(it.outcome === "adblock") tag("answered by adblock");
+  if(it.outcome === "aborted" && it.client) tag("cut off");
+  if(it.why) tag(it.why.length > 60 ? it.why.slice(0, 60) + "…" : it.why, ["blocked","failed"].includes(it.outcome) ? "chg" : "");
+  const size = it.dns ? "" : it.bodies.resp_sent?.size ?? it.bodies.resp?.size ?? (it.up + it.down || "");
+  el.replaceChildren(cell("ts", fmtTime(it.ts)), cell("xn", it.method), st, cell("hint", it.type), url,
+    cell("act hint", size === "" ? "" : capSize(size)));
+}
+
+// ---- marking what changed -------------------------------------------------
+function capPush(out, kind, text){
+  if(!text) return;
+  const last = out[out.length-1];
+  if(last?.[0] === kind) last[1] += text; else out.push([kind, text]);
+}
+// Returns [[kind, text]…], kind being "same", "del" or "add".
+function capDiff(before, after, re){
+  const A = before.match(re) || [], B = after.match(re) || [], ids = new Map();
+  const number = t => { let n = ids.get(t); if(n === undefined) ids.set(t, n = ids.size); return n; };
+  const a = Int32Array.from(A, number), b = Int32Array.from(B, number);
+  const out = [];
+  const put = (kind, list, from, to) => capPush(out, kind, list.slice(from, to).join(""));
+  const todo = [[0, a.length, 0, b.length]];
+  while(todo.length){
+    let [a0, a1, b0, b1, known] = todo.pop();
+    if(known){ put("same", A, a0, a1); continue; }
+    const start = a0;
+    while(a0 < a1 && b0 < b1 && a[a0] === b[b0]){ a0++; b0++; }
+    put("same", A, start, a0);
+    let tail = 0;
+    while(a0 < a1 - tail && b0 < b1 - tail && a[a1-1-tail] === b[b1-1-tail]) tail++;
+    if(tail) todo.push([a1 - tail, a1, 0, 0, true]);
+    a1 -= tail; b1 -= tail;
+    if(a0 === a1 || b0 === b1){ put("del", A, a0, a1); put("add", B, b0, b1); continue; }
+    const fixed = capAnchors(a, a0, a1, b, b0, b1);
+    if(fixed.length){
+      const cuts = [[a0, b0], ...fixed, [a1, b1]];
+      for(let i=cuts.length-2;i>=0;i--) todo.push([cuts[i][0], cuts[i+1][0], cuts[i][1], cuts[i+1][1]]);
+    }
+    else if((a1 - a0) * (b1 - b0) <= 4e6) capTable(a, a0, a1, b, b0, b1, (k, i, j)=>
+      k === "add" ? put(k, B, j, j+1) : put(k, A, i, i+1));
+    else { put("del", A, a0, a1); put("add", B, b0, b1); }
+  }
+  return capTighten(out);
+}
+// Pieces found once on each side, as far as they are in the same order.
+function capAnchors(a, a0, a1, b, b0, b1){
+  const seen = new Map();
+  for(let i=a0;i<a1;i++) seen.set(a[i], seen.has(a[i]) ? null : {a:i, b:-1});
+  for(let j=b0;j<b1;j++){
+    const s = seen.get(b[j]);
+    if(s) { if(s.b < 0) s.b = j; else seen.set(b[j], null); }
+  }
+  const ends = [];
+  for(const s of seen.values()){
+    if(!s || s.b < 0) continue;
+    let lo = 0, hi = ends.length;
+    while(lo < hi){ const mid = (lo + hi) >> 1; if(ends[mid].b < s.b) lo = mid + 1; else hi = mid; }
+    s.prev = ends[lo-1]; ends[lo] = s;
+  }
+  const found = [];
+  for(let s = ends[ends.length-1]; s; s = s.prev) found.push([s.a, s.b]);
+  return found.reverse();
+}
+function capTable(a, a0, a1, b, b0, b1, emit){
+  const n = a1 - a0, m = b1 - b0, w = m + 1, len = new Uint16Array((n + 1) * w);
+  for(let i=n-1;i>=0;i--) for(let j=m-1;j>=0;j--)
+    len[i*w+j] = a[a0+i] === b[b0+j] ? len[(i+1)*w+j+1] + 1 : Math.max(len[(i+1)*w+j], len[i*w+j+1]);
+  let i = 0, j = 0;
+  while(i < n || j < m){
+    if(i < n && j < m && a[a0+i] === b[b0+j]) emit("same", a0 + i++, b0 + j++);
+    else if(i < n && (j === m || len[(i+1)*w+j] >= len[i*w+j+1])) emit("del", a0 + i++);
+    else emit("add", 0, b0 + j++);
+  }
+}
+// Keep what a removed piece and the one in its place have in common unmarked.
+function capTighten(parts){
+  const out = [];
+  const put = (kind, text) => capPush(out, kind, text);
+  for(let i=0;i<parts.length;i++){
+    const [kind, x] = parts[i], next = parts[i+1];
+    if(kind !== "del" || next?.[0] !== "add"){ put(kind, x); continue; }
+    const y = next[1], most = Math.min(x.length, y.length);
+    let p = 0, s = 0;
+    while(p < most && x[p] === y[p]) p++;
+    while(s < most - p && x[x.length-1-s] === y[y.length-1-s]) s++;
+    put("same", x.slice(0, p));
+    put("del", x.slice(p, x.length - s));
+    put("add", y.slice(p, y.length - s));
+    put("same", x.slice(x.length - s));
+    i++;
+  }
+  return out;
+}
+const CAP_TEXT_RE = /<?[^\n<>;{}]+[\n>;{}]?|[\n<>;{}]/g;
+const CAP_URL_RE = /[^?&=\/#]+|[?&=\/#]/g;
+function capMarked(pre, parts){
+  parts.forEach(([kind, text], i)=>{
+    if(kind !== "same"){ pre.append(capEl(kind === "add" ? "ins" : "del", "", text)); return; }
+    const head = i ? 200 : 0, tail = i < parts.length - 1 ? 200 : 0;
+    if(text.length <= head + tail + 200){ pre.append(text); return; }
+    const gap = text.slice(head, text.length - tail);
+    const more = capEl("button", "cap-gap", `… ${gap.length.toLocaleString()} unchanged characters …`);
+    more.addEventListener("click", ()=>more.replaceWith(gap));
+    pre.append(text.slice(0, head), more, text.slice(text.length - tail));
+  });
+}
+function capHeaderDiff(pre, before, after){
+  const left = after.map(h => h.join(": "));
+  const line = (kind, text) => pre.append(capEl(kind, "", text), "\n");
+  for(const h of before){
+    const text = h.join(": "), at = left.indexOf(text);
+    if(at >= 0){ left.splice(at, 1); line("span", text); continue; }
+    line("del", text);
+    const next = left.findIndex(t => t.startsWith(h[0] + ": ") && !before.some(b => b.join(": ") === t));
+    if(next >= 0) line("ins", left.splice(next, 1)[0]);
+  }
+  for(const text of left) line("ins", text);
+}
+
+// ---- the drawer -----------------------------------------------------------
+function capLeave(){
+  capOpen = null;
+  for(const u of capUrls) URL.revokeObjectURL(u);
+  for(const f of capFonts) document.fonts.delete(f);
+  capUrls = []; capFonts = [];
+}
+function capUrl(blob){ const u = URL.createObjectURL(blob); capUrls.push(u); return u; }
+const capBlob = (b, type) => new Blob(b.chunks, {type});
+const capBytes = async (b, max) => new Uint8Array(await capBlob(b).slice(0, max ?? b.size).arrayBuffer());
+const CAP_HEX_MAX = 65536;
+const capHeader = (headers, name) => headers?.find(h => h[0].toLowerCase() === name)?.[1] || "";
+
+// What the browser may show as it is. Everything else is text or bytes, so
+// nothing a site sent can run in this page.
+const CAP_IMAGES = ["image/png","image/jpeg","image/gif","image/webp","image/avif","image/bmp",
+  "image/x-icon","image/vnd.microsoft.icon","image/svg+xml"];
+function capKind(type){
+  if(CAP_IMAGES.includes(type)) return "image";
+  if(/^video\/[\w.+-]+$/.test(type)) return "video";
+  if(/^audio\/[\w.+-]+$/.test(type)) return "audio";
+  if(type === "application/pdf") return "pdf";
+  if(/^font\/|^application\/(x-)?font|^application\/vnd\.ms-fontobject/.test(type)) return "font";
+  return "";
+}
+// The text of a body, or null when it is not text.
+function capText(bytes, contentType){
+  const named = /^text\/|json|javascript|ecmascript|xml|urlencoded|graphql|mpegurl/i.test(contentType);
+  const charset = /charset="?([\w-]+)/i.exec(contentType)?.[1] || "utf-8";
+  try {
+    if(named) return new TextDecoder(charset).decode(bytes);
+    if(bytes.subarray(0, 65536).includes(0)) return null;
+    return new TextDecoder("utf-8", {fatal:true}).decode(bytes);
+  } catch { return named ? new TextDecoder().decode(bytes) : null; }
+}
+function capDataUrl(blob){
+  return new Promise((done, failed)=>{
+    const r = new FileReader();
+    r.onload = ()=>done(r.result); r.onerror = ()=>failed(r.error);
+    r.readAsDataURL(blob);
+  });
+}
+async function capMedia(b, type){
+  const kind = capKind(type), box = capEl("div", "cap-media");
+  const note = text => box.replaceChildren(capEl("span", "hint", text));
+  const fails = e => e.addEventListener("error", ()=>
+    note("the browser can't show this. It may be one part of a longer file."));
+  if(kind === "font"){
+    try {
+      const face = new FontFace("captured-" + capFonts.length, await capBlob(b).arrayBuffer());
+      await face.load();
+      document.fonts.add(face); capFonts.push(face);
+      const p = capEl("p", "cap-font", "ABCDEFGHIJKLM abcdefghijklm 0123456789 The quick brown fox jumps over the lazy dog");
+      p.style.fontFamily = face.family;
+      box.append(p);
+    } catch { note("the browser can't show this font"); }
+    return box;
+  }
+  const e = document.createElement(kind === "image" ? "img" : kind === "pdf" ? "iframe" : kind);
+  if(kind === "video" || kind === "audio") e.controls = true;
+  fails(e);
+  // Opened in a tab of its own, an SVG at a blob address could run scripts as
+  // this page. At a data address it cannot.
+  e.src = type === "image/svg+xml" ? await capDataUrl(capBlob(b, type)) : capUrl(capBlob(b, type));
+  box.append(e);
+  return box;
+}
+const CAP_TEXT_MAX = 200000;
+function capPre(label, text){
+  const pre = capEl("pre");
+  pre.dataset.label = label;
+  pre.append(text.slice(0, CAP_TEXT_MAX));
+  if(text.length > CAP_TEXT_MAX){
+    const more = capEl("button", "cap-gap", `show all ${text.length.toLocaleString()} characters`);
+    more.addEventListener("click", ()=>more.replaceWith(text.slice(CAP_TEXT_MAX)));
+    pre.append("\n", more);
+  }
+  return pre;
+}
+function capSection(root, label){
+  const row = capEl("div", "lbl row", label), tools = capEl("span", "tools"), box = capEl("div");
+  row.append(tools);
+  root.append(row, box);
+  return {tools, box};
+}
+function capFileName(it, type){
+  const name = it.url.split(/[?#]/)[0].split("/").pop().replace(/[^\w.-]+/g, "_").slice(-80);
+  if(name.includes(".")) return name;
+  const ext = {"text/html":"html","application/json":"json","text/css":"css","text/javascript":"js",
+    "application/javascript":"js","image/jpeg":"jpg","image/svg+xml":"svg","text/plain":"txt"}[type];
+  return (name || "body") + "." + (ext || type.split("/")[1]?.replace(/[^\w]+/g, "_") || "bin");
+}
+// One body: shown as what it is, as text, or as bytes.
+// `known` is its text when the caller has it already.
+async function capBody(root, it, label, b, contentType, known){
+  const s = capSection(root, label);
+  if(!b?.size){ s.box.append(capPre(label, "(empty)")); return; }
+  const type = b.note === "raw" ? "" : contentType.split(";")[0].trim().toLowerCase();
+  if(b.note === "raw") s.tools.append(capEl("span", "hint", "could not be unpacked; shown as sent"));
+  if(b.note === "cut") s.tools.append(capEl("span", "hint", "cut off before its end"));
+  s.tools.append(capEl("span", "hint", capSize(b.size)));
+  const kind = capKind(type), views = [];
+  if(kind) views.push(["view", ()=>capMedia(b, type)]);
+  // Pictures, sound and the like are not text, except an SVG.
+  if(b.note !== "raw" && (!kind || type === "image/svg+xml")){
+    const text = known ?? capText(await capBytes(b), contentType);
+    if(text !== null) views.push(["text", ()=>capPre(label, text)]);
+  }
+  views.push(["hex", async ()=>capPre(label, hexDump(await capBytes(b, CAP_HEX_MAX), b.size))]);
+  const show = async ([name, make])=>{
+    s.box.replaceChildren(await make());
+    for(const t of s.tools.querySelectorAll("button[data-view]")) t.classList.toggle("on", t.dataset.view === name);
+  };
+  for(const v of views){ const t = capBtn(v[0], ()=>show(v)); t.dataset.view = v[0]; s.tools.append(t); }
+  const save = capEl("a", "", "download");
+  save.href = capUrl(capBlob(b, "application/octet-stream")); save.download = capFileName(it, type);
+  s.tools.append(save);
+  await show(views[0]);
+}
+async function capChangedBody(root, it){
+  const before = it.bodies.resp, after = it.bodies.resp_sent;
+  const types = [it.server, it.client].map(r => capHeader(r.headers, "content-type"));
+  const [from, to] = types.map(t => t.split(";")[0].trim().toLowerCase());
+  let x = null, y = null;
+  if(before?.size && after?.size && !before.note && !after.note){
+    if(capKind(from) === "image" && capKind(to) === "image"){
+      const s = capSection(root, "Response body: before and after"), pair = capEl("div", "cap-pair");
+      for(const [name, b, type] of [["from the server", before, from], ["to the client", after, to]]){
+        const side = capEl("div");
+        side.append(capEl("span", "hint", `${name} · ${type} · ${capSize(b.size)}`), await capMedia(b, type));
+        pair.append(side);
+      }
+      s.box.append(pair);
+    } else {
+      x = capText(await capBytes(before), types[0]); y = capText(await capBytes(after), types[1]);
+      if(x !== null && y !== null){
+        const s = capSection(root, "Response body: changes"), pre = capPre("Response body: changes", "");
+        capMarked(pre, capDiff(x, y, CAP_TEXT_RE));
+        s.box.append(pre);
+      }
+    }
+  }
+  await capBody(root, it, "Response body from the server", before, types[0], x);
+  await capBody(root, it, "Response body to the client", after, types[1], y);
+}
+function capHeaders(root, name, before, after, sides){
+  const changed = before && after && capHeaderKey(before) !== capHeaderKey(after);
+  const label = name + (changed ? `: ${sides}` : "");
+  const s = capSection(root, label), pre = capPre(label, "");
+  if(changed) capHeaderDiff(pre, before, after);
+  else pre.append((before || after || []).map(h => h.join(": ")).join("\n") || "(none)");
+  s.box.append(pre);
+  addCopyBtn(pre, s.tools);
+}
+async function capMessages(root, it){
+  const s = capSection(root, `Messages (${it.ws.length})`), list = capEl("div", "cap-ws");
+  const draw = async from => {
+    for(const m of it.ws.slice(from, from + 200)){
+      const row = capEl("div", m.from), bytes = await capBytes(m);
+      const text = m.kind === "text" ? new TextDecoder().decode(bytes)
+        : m.kind === "close" && bytes.length > 1
+          ? `${bytes[0] * 256 + bytes[1]} ${new TextDecoder().decode(bytes.subarray(2))}` : null;
+      row.append(capEl("span", "hint", `${m.from === "client" ? "from the client" : "from the server"} · ${m.at} ms · ${m.kind} · `
+        + capSize(m.size) + (!m.last ? " · cut off" : "")));
+      if(m.size) row.append(capPre("Message", text ?? hexDump(bytes.subarray(0, 4096), m.size)));
+      list.append(row);
+    }
+    if(from + 200 < it.ws.length){
+      const more = capBtn("show more", ()=>{ more.remove(); draw(from + 200); });
+      list.append(more);
+    }
+  };
+  s.box.append(list);
+  await draw(0);
+}
+const CAP_OUTCOMES = { forwarded:"complete", blocked:"blocked", failed:"failed",
+  adblock:"answered by adblock, never sent to the server", aborted:"cut off before its end",
+  unfinished:"not finished when the capture stopped" };
+async function capDrawer(it){
+  capLeave();
+  capOpen = it;
+  $("drawer").classList.add("open");
+  $("drawer-back").classList.add("open");
+  const root = capEl("div", "rq-detail"), gen = capEl("div", "gen");
+  root.append(gen);
+  $("drawer-body").replaceChildren(root);
+  $("drawer-body").scrollTop = 0;
+  const add = (name, ...value) => {
+    const v = capEl("span", "gv"); v.append(...value);
+    gen.append(capEl("span", "gl", name), v);
+  };
+  if(it.dns){
+    const d = it.dns;
+    for(const [name, v] of [["Name", d.domain], ["Record", d.qtype], ["Result", d.outcome + " · " + d.rcode],
+      ["Answer", d.answers], ["Blocked by", d.blocked_by], ["Upstream", d.upstream],
+      ["Took", d.elapsed_ms + " ms"], ["Time", fmtTime(d.ts_ms)]]) if(v) add(name, v);
+    return;
+  }
+  const url = capEl("span");
+  if(it.sent && it.sent.url !== it.url) capMarked(url, capDiff(it.url, it.sent.url, CAP_URL_RE));
+  else url.append(it.url);
+  add("URL", url);
+  add("Method", it.sent && it.sent.method !== it.method ? `${it.method} → ${it.sent.method}` : it.method);
+  const from = it.server?.status, to = it.client?.status;
+  if(from || to) add("Status", from && to && from !== to ? `${from} → ${to}` : String(to || from));
+  add("Result", it.outcome ? CAP_OUTCOMES[it.outcome] : "still running");
+  if(it.why) add(it.outcome === "blocked" ? "Blocked by" : it.method === "CONNECT" ? "Tunnel" : "Reason", it.why);
+  if(it.sent?.swapped) add("Login", "the saved token was put in just before sending; it is not shown here");
+  add("Type", it.type);
+  if(it.page) add("Page", it.page);
+  add("Time", fmtTime(it.ts));
+  if(it.server && it.sent) add("Timing", `answer after ${it.server.at - it.sent.at} ms`
+    + (it.endAt != null ? ` · ${it.endAt - it.server.at} ms to the end` : ""));
+  add("Protocol", it.version + (it.server ? ` · ${it.server.version} with the server` : ""));
+  if(it.up || it.down) add("Data", `${capSize(it.up)} from the client · ${capSize(it.down)} from the server`);
+  if(it.method === "CONNECT" && it.type === "tunnel-blind") return;
+
+  const steps = [
+    ()=>capHeaders(root, "Request headers", it.headers, it.sent?.headers, "client to server"),
+    ()=>it.body_hidden
+      ? capSection(root, "Request body").box.append(capPre("Request body", "(left out: it holds a login's real token)"))
+      : capBody(root, it, "Request body", it.bodies.req, capHeader(it.headers, "content-type")),
+    ()=>(it.server || it.client) && capHeaders(root, "Response headers", it.server?.headers, it.client?.headers, "server to client"),
+    ()=>it.ws.length ? capMessages(root, it) : it.bodyChanged ? capChangedBody(root, it)
+      : (it.server || it.client) && capBody(root, it, "Response body", it.server ? it.bodies.resp : it.bodies.resp_sent,
+          capHeader((it.server || it.client).headers, "content-type")),
+  ];
+  for(const step of steps){
+    await step();
+    // Another request was opened, or the drawer was closed.
+    if(!root.isConnected) return;
+  }
+}
+
+// ---- HAR ------------------------------------------------------------------
+// Written piece by piece, because one string has a size limit in the browser. A
+// Blob in the value is written as base64.
+async function capWrite(put, v){
+  if(v instanceof Blob){
+    put('"');
+    // A multiple of 3, so the pieces join up without padding.
+    for(let at=0; at<v.size; at+=3*65536) put((await capDataUrl(v.slice(at, at + 3*65536))).split(",")[1]);
+    put('"');
+  } else if(v && typeof v === "object"){
+    const list = Array.isArray(v);
+    let sep = "";
+    put(list ? "[" : "{");
+    for(const [name, value] of Object.entries(v)){
+      if(value === undefined) continue;
+      put(list ? sep : sep + JSON.stringify(name) + ":");
+      await capWrite(put, value);
+      sep = ",";
+    }
+    put(list ? "]" : "}");
+  } else put(JSON.stringify(v));
+}
+const capPairs = hs => (hs || []).map(([name, value]) => ({name, value}));
+async function capHarBody(b, contentType){
+  const blob = capBlob(b || {chunks:[]});
+  const text = blob.size < 64e6 && b?.note !== "raw" ? capText(await capBytes(b || {chunks:[], size:0}), contentType) : null;
+  return {size:blob.size, mimeType:contentType, text:text ?? blob, encoding:text === null ? "base64" : undefined,
+    comment:b?.note && (b.note === "raw" ? "could not be unpacked" : "cut off")};
+}
+function capHarResponse(r, content){
+  return {status:r?.status || 0, statusText:"", httpVersion:r?.version || "", cookies:[], headers:capPairs(r?.headers),
+    redirectURL:capHeader(r?.headers, "location"), headersSize:-1, bodySize:-1, content};
+}
+async function capHarEntry(it){
+  const queryString = [];
+  try { for(const [name, value] of new URL(it.url).searchParams) queryString.push({name, value}); } catch {}
+  const type = r => capHeader(r?.headers, "content-type"), {req, resp, resp_sent} = it.bodies;
+  const sent = it.sent?.at ?? 0, answer = it.server?.at ?? sent, end = it.endAt ?? answer;
+  const messages = [];
+  for(const m of it.ws) messages.push({type:m.from === "client" ? "send" : "receive", time:(it.ts + m.at) / 1000,
+    opcode:{text:1, binary:2, close:8, ping:9, pong:10}[m.kind] ?? -1,
+    data:m.kind === "text" ? await capBlob(m).text() : capBlob(m)});
+  return {
+    startedDateTime:new Date(it.ts).toISOString(), time:end,
+    request:{method:it.method, url:it.url, httpVersion:it.version, cookies:[], headers:capPairs(it.headers), queryString,
+      headersSize:-1, bodySize:req?.size || 0, postData:req?.size ? await capHarBody(req, type(it)) : undefined},
+    response:capHarResponse(it.client && {...it.client, version:it.version},
+      await capHarBody(it.client?.body === "changed" ? resp_sent : resp, type(it.client))),
+    cache:{},
+    timings:{blocked:-1, dns:-1, connect:-1, send:sent, wait:answer - sent, receive:Math.max(0, end - answer)},
+    _result:it.outcome || "unfinished",
+    _reason:it.why || undefined,
+    _page:it.page || undefined,
+    _requestBodyLeftOut:it.body_hidden || undefined,
+    _requestToServer:it.reqChanged
+      ? {method:it.sent.method, url:it.sent.url, headers:capPairs(it.sent.headers)} : undefined,
+    _loginPutIn:it.sent?.swapped || undefined,
+    _responseFromServer:it.respChanged ? capHarResponse(it.server, it.bodyChanged
+      ? await capHarBody(resp, type(it.server)) : {comment:"the same body as in response"}) : undefined,
+    _carried:it.up || it.down ? {fromClient:it.up, fromServer:it.down} : undefined,
+    _webSocketMessages:messages.length ? messages : undefined,
+  };
+}
+async function capHar(c){
+  const parts = [], put = s => parts.push(s);
+  put('{"log":{"version":"1.2","creator":{"name":"adBlock","version":"1"},"entries":[');
+  let sep = "";
+  for(const it of c.items.filter(it => !it.dns)){
+    put(sep); sep = ",";
+    await capWrite(put, await capHarEntry(it));
+    // Hand finished pieces to the browser.
+    parts.splice(0, parts.length, new Blob(parts));
+  }
+  put('],"_dnsQueries":');
+  await capWrite(put, c.items.filter(it => it.dns).map(it => it.dns));
+  put("}}");
+  return new Blob(parts, {type:"application/json"});
+}
+async function capSave(){
+  const c = cap;
+  c.saving = true; say($("cap-msg2"), "building the file…"); capRedraw();
+  try {
+    saveBlob(await capHar(c), `capture-${new Date(c.started).toISOString().slice(0,19).replace(/:/g, "-")}.har`);
+    say($("cap-msg2"), "");
+  } catch(e){ say($("cap-msg2"), "failed: " + e.message); }
+  c.saving = false; capRedraw();
+}
+
+// ---- controls -------------------------------------------------------------
+function capShow(on){
+  capShown = on && !!cap;
+  $("rq-tabs").hidden = !cap;
+  $("rq-tab-live").classList.toggle("new", !capShown);
+  $("rq-tab-cap").classList.toggle("new", capShown);
+  for(const id of ["cap-bar", "cap-log", "cap-empty"]) $(id).hidden = !capShown;
+  for(const id of ["rq-live-tools", "rq-log", "rq-empty"]) $(id).hidden = capShown;
+  if(!capShown) rqVL.redraw();
+  capRedraw();
+}
+$("cap-btn").addEventListener("click", ()=>{
+  if(cap && !cap.ended) capEnd(cap, "you stopped it");
+  else { $("cap-form").hidden = !$("cap-form").hidden; say($("cap-msg"), ""); }
+});
+$("cap-start").addEventListener("click", capStart);
+$("cap-cancel").addEventListener("click", ()=>{ $("cap-form").hidden = true; });
+$("cap-form").addEventListener("keydown", e=>{ if(e.key === "Enter" && e.target.tagName === "INPUT") $("cap-start").click(); });
+$("rq-tab-live").addEventListener("click", ()=>capShow(false));
+$("rq-tab-cap").addEventListener("click", ()=>capShow(true));
+for(const id of ["cap-search", "cap-only-changed", "cap-only-blocked", "cap-only-failed"])
+  $(id).addEventListener("input", capRedraw);
+$("cap-har").addEventListener("click", capSave);
+$("cap-clear").addEventListener("click", ()=>{
+  capEnd(cap, "cleared");
+  if(capOpen) closeDrawer();
+  cap = null;
+  capShow(false);
+});
+$("cap-log").addEventListener("click", e=>{
+  const row = e.target.closest(".vrow"), it = row && cap.byId.get(+row.dataset.id);
+  if(it) capDrawer(it);
 });
 
 // ==== DNS query log ========================================================
@@ -3133,14 +3754,14 @@ $("sl-update").addEventListener("click", async ()=>{
 
 // ---- live stream ----------------------------------------------------------
 // One SSE connection replaces the old 2 s polls. The server pushes stats /
-// request / attach / event frames only while this page is connected; nothing
+// request / injected / event frames only while this page is connected; nothing
 // is buffered for us while we're away. EventSource reconnects on its own, and
 // each reconnect simply resumes from "now" — existing rows stay put.
 const es = new EventSource("/api/stream");
 es.addEventListener("stats", e => renderStats(JSON.parse(e.data)));
 es.addEventListener("event", e => handleEvent(JSON.parse(e.data)));
 es.addEventListener("request", e => onLiveRequest(JSON.parse(e.data)));
-es.addEventListener("attach", e => onLiveAttach(JSON.parse(e.data)));
+es.addEventListener("injected", e => onLiveInjected(JSON.parse(e.data)));
 es.addEventListener("closed", e => onLiveClosed(JSON.parse(e.data)));
 es.addEventListener("dns", e => onLiveDns(JSON.parse(e.data)));
 es.onerror = () => {

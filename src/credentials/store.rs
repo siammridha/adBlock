@@ -147,8 +147,8 @@ impl Credentials {
 
     /// Put the real token where the login header carries a placeholder. `Err` says
     /// why the request must not be sent. A header without a placeholder is left
-    /// alone.
-    pub fn swap(&self, host: &str, https: bool, headers: &mut HeaderMap) -> Result<(), String> {
+    /// alone. The answer is whether a token was put in.
+    pub fn swap(&self, host: &str, https: bool, headers: &mut HeaderMap) -> Result<bool, String> {
         // The connection goes to `host`, but a shared server picks the site by the
         // Host header, so both have to be the listed site.
         let same_host = headers.get_all(HOST).iter().all(|h| {
@@ -156,6 +156,7 @@ impl Credentials {
                 .is_ok_and(|h| h.split(':').next().unwrap_or(h).eq_ignore_ascii_case(host))
         });
         let logins = self.logins.read().expect("logins lock");
+        let mut swapped_one = false;
         for (header, value) in headers.iter_mut() {
             if header != AUTHORIZATION {
                 continue;
@@ -174,8 +175,9 @@ impl Credentials {
                 .map_err(|_| format!("login '{}' has an unusable token", login.name))?;
             real.set_sensitive(true);
             *value = real;
+            swapped_one = true;
         }
-        Ok(())
+        Ok(swapped_one)
     }
 }
 
@@ -287,13 +289,13 @@ mod tests {
             (basic(format!("{fake}:")), basic(format!("{REAL}:"))),
         ] {
             let mut h = auth(&sent);
-            c.swap("api.github.com", true, &mut h).unwrap();
+            assert!(c.swap("api.github.com", true, &mut h).unwrap());
             assert_eq!(h[AUTHORIZATION], want.as_str());
             assert!(h[AUTHORIZATION].is_sensitive());
         }
         for other in ["Bearer someone-elses", "Basic not-base64!", "odd"] {
             let mut h = auth(other);
-            c.swap("anything.example", false, &mut h).unwrap();
+            assert!(!c.swap("anything.example", false, &mut h).unwrap());
             assert_eq!(h[AUTHORIZATION], other);
         }
     }

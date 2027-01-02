@@ -286,9 +286,8 @@ With `web_server_listen` set (default `127.0.0.1:8081`), open
 - **Requests** — searchable log of every forwarded request (method, status,
   type, URL). New rows stream in live; older ones page back through the log
   files on disk. Blocked requests show status `BLK`; opened tunnels show `OPEN`
-  and flip to closed when the tunnel ends. Clicking a row opens a drawer with
-  the captured headers and bodies (compressed bodies decode on demand), each
-  copyable.
+  and flip to closed when the tunnel ends. The **Capture** button records
+  requests in full; see [Capturing requests](#capturing-requests).
 - **Queries** — the same, for DNS: name, type, answer, upstream, cache hit,
   block decision.
 - **Rewrites** — local DNS records the resolver answers itself.
@@ -319,14 +318,13 @@ JSON API (all on `web_server_listen`):
 
 | Endpoint                 | Method   | Purpose                                        |
 |--------------------------|----------|------------------------------------------------|
-| `/api/stream`            | GET      | SSE live feed: `stats` (2 s), `request`, `attach` (captured headers/bodies), `event`, `dns` |
+| `/api/stream`            | GET      | SSE live feed: `stats` (2 s), `request`, `injected` (scriptlets and blur put into a page), `closed` (a tunnel ended), `event`, `dns` |
 | `/api/stats`             | GET      | info + metrics + uptime + the 24 h `window` (totals, series, top domains) |
 | `/api/stats/reset`       | POST     | zero all counters, the 24 h window, and DNS upstream health |
 | `/api/stats/config`      | POST     | log retention and rotation hours               |
 | `/api/stats/exclusions`  | GET/POST | domains kept out of the logs and counters      |
 | `/api/requests`          | GET      | page back through the request log (`before=`, `limit=`) |
-| `/api/request?seq=`      | GET      | one request's captured headers, bodies, and scriptlets |
-| `/api/request/body`      | GET      | decode one captured body on demand (`seq=`, `slot=req\|resp`) |
+| `/api/capture`           | POST     | start a capture (`{site?,third_party?,url?,type?,method?,first?}`) and stream it until the connection closes; `409` while another one runs |
 | `/api/queries`           | GET      | page back through the DNS query log (`before=`, `limit=`) |
 | `/api/errors`            | GET      | the error log; `/api/errors/clear` (POST) empties it |
 | `/api/scriptlets`        | GET      | loaded scriptlet library + recent injections   |
@@ -364,6 +362,58 @@ under a path adblock reserves, and adblock answers them as the request passes
 through the proxy. See [Adblock's own endpoints](#adblocks-own-endpoints).
 
 ---
+
+### Capturing requests
+
+The live log keeps no headers or bodies. **Capture**, on the Requests tab,
+records requests and responses in full, with both versions of anything the proxy
+changed.
+
+Click **Capture**, fill in any of the filter fields, and click **Start capture**.
+Click **Stop capture** to end it. Every field is optional, and a request has to
+match all the ones you fill in:
+
+- **Site** — the site and its subdomains. By default this includes what its pages
+  load from other sites.
+- **URL contains**, **Type**, **Method**.
+- **Stop after first match** — ends the capture when the first matching request
+  is complete.
+
+DNS queries are only matched on the site name. They are left out when a URL, type
+or method is set.
+
+What a capture holds:
+
+- Every matching request: forwarded, blocked, failed, and answered by adblock.
+  Domains kept out of the logs are included.
+- WebSocket messages, DNS queries, and timings.
+- For an excluded host: the name, the time and the amount of data. That traffic is
+  not decrypted.
+
+Rows say when the request or the response was changed. Clicking one shows added
+and removed text in the URL, the headers and the body. Images, video, audio, PDFs
+and fonts are shown if the browser can show them. HTML is only shown as text.
+Anything else is shown as hex. Every body can be downloaded. **Download HAR** saves
+the whole capture as a file.
+
+There is no size limit, and nothing is written to disk. The server sends each piece
+to the page and forgets it. If the page is slower than the traffic, what is still to
+be sent waits in server memory; the page shows how much. Closing or reloading the
+page ends the capture and it is gone. Only one page can capture at a time.
+
+A saved login's real token is never shown. The capture only says that it was put in.
+
+Limits:
+
+- With several tabs open and a hidden referer, a request can be linked to the wrong
+  page.
+- What a frame or stylesheet from another site loads is linked to that other site.
+- Requests already running when the capture starts are not in it.
+- Stopping drops what was still waiting on the server.
+- If a client refuses the proxy's certificate there is no request to capture. It is
+  listed under **Errors**.
+- On Linux, a page whose connection is lost is noticed after about a minute. On other
+  systems it can take longer.
 
 ## Adblock's own endpoints
 
@@ -772,7 +822,7 @@ and the page still works, which is the point of the module calling nothing.
 ## Testing
 
 ```bash
-cargo test                    # unit + integration + the boundary lint
+cargo nextest run             # unit + integration + the boundary lint
 ./scripts/check-boundaries.sh # just the boundary lint
 ```
 
@@ -784,7 +834,9 @@ cosmetic injectability, deny/tunnel/MITM), which page a request is judged
 against (a navigation as its own source, the page a client was last on, and the
 stand-in used when there is none),
 the IO shell driven in-process through its seams (canned
-upstream/DNS/clock), request-log recording + capture (buffered and streaming),
+upstream/DNS/clock), request-log recording, captures (buffered and streaming),
+on-demand capture (filter, unpacking, WebSocket messages, both sides of a changed
+page, blocked and failed requests, excluded tunnels, one page at a time),
 DNS upstream parsing/health and listener control, the admin API end-to-end
 in-process, the upstream HTTP client (loopback, redirects, HTTP/2 over TLS with connection reuse, WebSocket upgrades, header-name case), cosmetic CSS
 generation (hide, `:style()`, and splitting operator rules out to the

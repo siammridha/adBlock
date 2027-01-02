@@ -3,51 +3,42 @@
 This explains one design point: when the Proxy asks Stats to open a log row
 for a request (`record_forwarded`, `record_blocked`, `record_failed`,
 `record_tunnel`), Stats hands back a live handle object, not just a plain
-"log this" call. The handle is used later to attach more pieces to that same
-row as they become known.
+"log this" call. The handle is used later to update that same row on the
+dashboard as more becomes known.
 
 ## Why one call isn't enough
 
-A proxied request isn't one fact known all at once. It's a row that fills in
-from several places, at different times:
+Most of a row is known when it is opened: the method, the URL, the status, and
+what blocked it. Two things are only known later:
 
-1. Block decision happens first. If blocked, that's nearly the whole row.
-2. If not blocked, the request goes upstream. There's no response yet.
-3. The response streams back to the browser in chunks. The Proxy never
-   buffers the whole response — it passes each chunk straight through and
-   only skims a small prefix for the log. So "what was in the response"
-   isn't known until the stream ends, which can be much later.
-4. If Adblock injects something (CSS, a scriptlet), that's another write.
-5. When the connection actually closes, how long it stayed open gets written.
+1. Which scripts and styles Adblock put into the page. That is known once the
+   page has been rewritten, after the row was sent.
+2. How long a tunnel stayed open. That is known when it closes.
 
-Each of these needs to land on the same row, from different points in the
-Proxy's code, not necessarily in order.
+Each of these needs to land on the same row, from a different point in the
+Proxy's code.
+
+Neither is written to the log file. They only update a dashboard that is open.
+Headers and bodies are not part of the row at all; a capture shows those.
 
 ## Why not just an ID (like an `X-Request-Id`)
 
 An ID would work, but it does not remove the problem — it moves it:
 
-- Stats would need to keep a table of every request still "open" (received
-  but not finished yet), keyed by that ID.
-- Every write would need to look the ID up in that table first.
-- Something would need to explicitly remove the entry once the request is
-  done — on every possible exit path, including error paths. Miss one, and
-  that row leaks: it sits open forever and never gets a close time.
+- The Proxy would need to carry the ID around and pass it back with every
+  update.
+- Nothing would stop it passing the wrong one, or an ID that was never opened.
+- Every update would have to ask again whether the row was recorded at all.
 
-The handle avoids all of that:
-
-- It already points straight at the row, so there's no lookup.
-- Rust's own cleanup (`Drop`) closes the row automatically, no matter which
-  path the request exits through — normal finish, error, or early
-  disconnect. Nothing has to remember to call "close" by hand.
+The handle avoids that. It already points at its row, and it knows whether the
+row was recorded. If it was not, its calls do nothing.
 
 ## There already is an ID
 
 Each row does have an ID: `seq`, a plain counting number generated the
-moment the row opens. It lives inside the handle already, and it's what the
-admin UI's request-detail endpoint (`/api/request?seq=...`) uses to fetch the
-full row. It's not an HTTP header, and no header is needed for it — it's
-purely internal bookkeeping between the Proxy and Stats.
+moment the row opens. It lives inside the handle already, and the dashboard uses
+it to find the row an update belongs to. It's not an HTTP header, and no header
+is needed for it — it's purely internal bookkeeping.
 
 ## A real `X-Request-Id` header is a different question
 
