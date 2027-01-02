@@ -297,10 +297,16 @@ With `web_server_listen` set (default `127.0.0.1:8081`), open
   requests in full; see [Capturing requests](#capturing-requests).
 - **Queries** — the same, for DNS: name, type, answer, upstream, cache hit,
   block decision.
-- **Rewrites** — local DNS records the resolver answers itself.
+- **Rewrites** — local DNS records the resolver answers itself. When a record
+  points at another name, that name goes through the local records, the
+  blocklists and the cache too.
 - **Settings** (DNS) — upstream servers and mode (failover / load-balance),
   bootstrap resolvers, cache size, TTL bounds, and the ECH switches, with live
   per-upstream health.
+  The cache holds at most 100,000 answers and 64 MB. With no maximum TTL set, an
+  answer is kept for at most one day. A server that answers `SERVFAIL` or
+  `REFUSED` counts as failed, and the next one is asked. Failover goes back to
+  the first server within about a minute of it working again.
 - **Errors / Activity** — colour-coded event streams.
 - **Custom filters** — the hand-maintained rule list.
 - **Blocklists** — view/add/edit/delete lists, and refresh them from source.

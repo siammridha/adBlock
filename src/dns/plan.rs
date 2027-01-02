@@ -39,7 +39,7 @@ pub(super) fn plan_query(
     };
     let domain = query
         .name()
-        .to_utf8()
+        .to_ascii()
         .trim_end_matches('.')
         .to_ascii_lowercase();
 
@@ -166,6 +166,16 @@ mod tests {
             panic!("rewrite must win over the blocklist");
         };
         assert_eq!(answers, vec![RewriteAnswer::V4([10, 1, 2, 3].into())]);
+    }
+
+    #[test]
+    fn a_rewrite_for_an_international_name_matches() {
+        let rw = rewrites("idn");
+        rw.add("xn--mnchen-3ya.example", "10.1.2.3").unwrap();
+        assert!(matches!(
+            verdict(&request("xn--mnchen-3ya.example.", RecordType::A), &rw, &blocker(&[])),
+            Verdict::Rewrite(_)
+        ));
     }
 
     #[test]

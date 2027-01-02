@@ -117,6 +117,12 @@ impl DnsConfigCommand {
                     .collect()
             })
         };
+        let number = |key: &str| -> Result<Option<u32>, String> {
+            v.get(key)
+                .and_then(Value::as_u64)
+                .map(|n| u32::try_from(n).map_err(|_| format!("{key} must be at most {}", u32::MAX)))
+                .transpose()
+        };
         let upstream_mode = match v.get("upstream_mode") {
             None | Some(Value::Null) => None,
             Some(m) => Some(serde_json::from_value(m.clone()).map_err(|_| {
@@ -127,14 +133,14 @@ impl DnsConfigCommand {
             upstreams: str_list("upstreams"),
             upstream_mode,
             bootstrap: str_list("bootstrap"),
-            cache_size: v.get("cache_size").and_then(Value::as_u64).map(|n| n as usize),
-            override_min_ttl_secs: v.get("override_min_ttl_secs").and_then(Value::as_u64).map(|n| n as u32),
-            override_max_ttl_secs: v.get("override_max_ttl_secs").and_then(Value::as_u64).map(|n| n as u32),
+            cache_size: number("cache_size")?.map(|n| n as usize),
+            override_min_ttl_secs: number("override_min_ttl_secs")?,
+            override_max_ttl_secs: number("override_max_ttl_secs")?,
             ech_probe_domain: v
                 .get("ech_probe_domain")
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_string()),
-            ech_probe_mins: v.get("ech_probe_mins").and_then(Value::as_u64).map(|n| n as u32),
+            ech_probe_mins: number("ech_probe_mins")?,
             strip_ech: v.get("strip_ech").and_then(Value::as_bool),
             log_ipv6: v.get("log_ipv6").and_then(Value::as_bool),
             enable_ipv6: v.get("enable_ipv6").and_then(Value::as_bool),
@@ -261,5 +267,10 @@ mod tests {
         assert_eq!(upd.ech_probe_domain, Some(String::new()));
         let err = DnsConfigCommand::parse(br#"{"upstream_mode": "quantum"}"#).unwrap_err();
         assert!(err.contains("failover"), "err: {err}");
+        for key in ["cache_size", "override_min_ttl_secs", "override_max_ttl_secs", "ech_probe_mins"] {
+            let body = format!(r#"{{"{key}": 4294967297}}"#);
+            let err = DnsConfigCommand::parse(body.as_bytes()).unwrap_err();
+            assert!(err.contains(key), "err: {err}");
+        }
     }
 }

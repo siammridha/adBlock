@@ -110,7 +110,7 @@ impl DnsRuntime {
         // The resolver serves in-process callers whether or not the listener is
         // enabled, so probe ECH for the life of the process, not the listener.
         // Detached: it runs until the process exits.
-        let _ = self.service.spawn_ech_probe();
+        self.service.spawn_ech_probe();
         let mut inner = self.inner.lock().await;
         if inner.enabled {
             match self.service.start(inner.listen).await {
@@ -167,7 +167,7 @@ impl DnsRuntime {
             match self.service.start(listen).await {
                 Ok(h) => Some(h),
                 Err(e) => {
-                    inner.enabled = false;
+                    self.restart(inner).await;
                     self.state
                         .log_event(EventKind::Error, format!("dns bind {listen}: {e}"));
                     return Err(e.to_string());
@@ -188,6 +188,20 @@ impl DnsRuntime {
         }
         transition_note(self.state.as_ref(), was, enabled.then_some(listen));
         Ok(())
+    }
+
+    /// Go back to the address that was in use before a failed change.
+    async fn restart(&self, inner: &mut Inner) {
+        if !inner.enabled {
+            return;
+        }
+        match self.service.start(inner.listen).await {
+            Ok(h) => inner.handles = Some(h),
+            Err(e) => {
+                inner.enabled = false;
+                self.state.log_event(EventKind::Error, format!("dns bind {}: {e}", inner.listen));
+            }
+        }
     }
 }
 
@@ -301,6 +315,25 @@ mod tests {
             RData::A(A(std::net::Ipv4Addr::UNSPECIFIED)),
             "blocked domain must still get the null-IP answer while the listener is off"
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn the_old_listener_comes_back_when_the_new_address_cannot_be_used() {
+        let dir = temp_dir("rebind-fails");
+        let rt = runtime_with(&dir, false, &[]);
+        let old = free_addr();
+        let listen = |addr: SocketAddr| format!(r#"{{"dns_enabled": true, "dns_listen": "{addr}"}}"#);
+        rt.apply_raw(listen(old).as_bytes()).await.unwrap();
+
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let wanted = taken.local_addr().unwrap();
+        assert!(rt.apply_raw(listen(wanted).as_bytes()).await.is_err());
+
+        let status = rt.status().await;
+        assert!(status.enabled && status.running);
+        assert_eq!(status.listen, old.to_string());
+        tokio::net::TcpStream::connect(old).await.expect("the old address answers again");
         std::fs::remove_dir_all(dir).ok();
     }
 

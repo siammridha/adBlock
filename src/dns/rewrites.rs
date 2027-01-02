@@ -90,7 +90,11 @@ impl RewriteStore {
 
     pub fn matching(&self, domain: &str) -> Vec<RewriteAnswer> {
         self.rewrites.read(|rewrites| {
-            let live = || rewrites.iter().filter(|r| r.enabled);
+            // `*.lab.example` may point at `host.lab.example`. It must not then
+            // also answer for that name, which would point it at itself.
+            let points_at_itself =
+                |r: &Rewrite| matches!(&r.answer, RewriteAnswer::Cname(t) if t == domain);
+            let live = || rewrites.iter().filter(|r| r.enabled && !points_at_itself(r));
             let best = live()
                 .filter(|r| pattern_matches(&r.domain, domain))
                 .map(|r| r.domain.as_str())
@@ -286,6 +290,14 @@ mod tests {
             s.matching("x.lab.example"),
             vec![RewriteAnswer::Cname("cname.target.example".into())]
         );
+    }
+
+    #[test]
+    fn a_wildcard_does_not_answer_for_its_own_target() {
+        let s = store("own-target");
+        s.add("*.lab.example", "host.lab.example").unwrap();
+        assert_eq!(s.matching("x.lab.example").len(), 1);
+        assert!(s.matching("host.lab.example").is_empty());
     }
 
     #[test]
