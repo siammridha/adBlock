@@ -702,7 +702,7 @@ fn ech_client_config(
     let mut config = rustls::ClientConfig::builder_with_provider(chrome_provider())
         .with_ech(EchMode::Enable(ech))
         .map_err(|e| format!("enabling ECH: {e}"))?
-        .with_root_certificates((*root_store()).clone())
+        .with_root_certificates(root_store())
         .with_no_client_auth();
     config.alpn_protocols = alpn(h1_only);
     Ok(Arc::new(config))

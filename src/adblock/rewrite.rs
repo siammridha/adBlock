@@ -5,6 +5,8 @@
 //! applied. The caller hands over the bytes it received and forwards the bytes
 //! it gets back; it never edits a page itself.
 
+use std::sync::{Arc, Mutex};
+
 const COSMETIC_RUNTIME: &str = include_str!("injected/cosmetic_runtime.js");
 const BLUR_RUNTIME: &str = include_str!("injected/blur_runtime.js");
 const BLUR_WORKER: &str = include_str!("injected/blur_worker.js");
@@ -37,16 +39,26 @@ pub(crate) static COSMETIC_RUNTIME_JS: std::sync::LazyLock<String> =
 pub(crate) static BLUR_WORKER_JS: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| BLUR_WORKER.replace("__ROUTE_PREFIX__", super::routes::PREFIX));
 
-/// The picture-blurring script, carrying the settings it was built with. Built
-/// per page rather than once, because the settings can change between pages and
-/// this is a few string replacements on a few kilobytes.
+/// The picture-blurring script, carrying the settings it was built with. The last
+/// one is kept, and built again only when the settings are not the same.
 ///
 /// With `blur_marks` off the runtime goes out on its own and starts itself. With
 /// it on, what goes out is the debugging build: the runtime spliced inside
 /// `debug_blur_runtime.js`, which puts up the outlines, the boxes and the corner
 /// panel, and holds the runtime back until that panel's own switch is ticked. A
 /// page that is not being debugged is never sent a byte of the panel.
-pub(crate) fn blur_runtime(on: &super::settings::DecisionSettings) -> String {
+pub(crate) fn blur_runtime(on: &super::settings::DecisionSettings) -> Arc<str> {
+    static LAST: Mutex<Option<(super::settings::DecisionSettings, Arc<str>)>> = Mutex::new(None);
+    let mut last = LAST.lock().expect("blur script lock");
+    if let Some((_, js)) = last.as_ref().filter(|(built_with, _)| built_with == on) {
+        return js.clone();
+    }
+    let js: Arc<str> = build_blur_runtime(on).into();
+    *last = Some((*on, js.clone()));
+    js
+}
+
+fn build_blur_runtime(on: &super::settings::DecisionSettings) -> String {
     let js = match on.blur_marks {
         true => DEBUG_BLUR_RUNTIME.replace("__BLUR_RUNTIME__", BLUR_RUNTIME),
         false => BLUR_RUNTIME.to_string(),
@@ -250,13 +262,17 @@ pub(crate) fn inject_into_html(
         .find_map(|name| find_tag(html, name, start))
         .map_or(start, |tag| tag.start);
 
-    let mut out: Vec<u8> = Vec::with_capacity(html.len() + 256);
-    out.extend_from_slice(&html[..start]);
-    out.extend_from_slice(script_tag.unwrap_or_default().as_bytes());
-    out.extend_from_slice(&html[start..style_at]);
-    out.extend_from_slice(style.unwrap_or_default().as_bytes());
-    out.extend_from_slice(&html[style_at..]);
-    Some(out)
+    let (style, script_tag) = (style.unwrap_or_default(), script_tag.unwrap_or_default());
+    Some(
+        [
+            &html[..start],
+            script_tag.as_bytes(),
+            &html[start..style_at],
+            style.as_bytes(),
+            &html[style_at..],
+        ]
+        .concat(),
+    )
 }
 
 /// The next tag of this name, `/head` being the one that closes `head`. Text that
@@ -367,46 +383,49 @@ fn script_text(script: &str) -> String {
 }
 
 /// Case-insensitive search for an ASCII needle in raw page bytes, starting at
-/// `from`.
+/// `from`. The needle must not be empty.
 pub(super) fn find_ascii(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    haystack
-        .get(from..)?
-        .windows(needle.len())
-        .position(|w| w.eq_ignore_ascii_case(needle))
-        .map(|p| from + p)
+    let first = needle[0];
+    memchr::memchr2_iter(
+        first.to_ascii_lowercase(),
+        first.to_ascii_uppercase(),
+        haystack.get(from..)?,
+    )
+    .map(|p| from + p)
+    .find(|&at| {
+        haystack[at..].get(..needle.len()).is_some_and(|w| w.eq_ignore_ascii_case(needle))
+    })
 }
 
-pub(crate) fn html_classes_and_ids(html: &str) -> (Vec<String>, Vec<String>) {
-    let lower = html.to_ascii_lowercase();
+/// The class and id names in the page, each once.
+pub(crate) fn html_classes_and_ids(html: &str) -> (Vec<&str>, Vec<&str>) {
     let mut classes = std::collections::HashSet::new();
     let mut ids = std::collections::HashSet::new();
-    for (attr, out, split) in [
-        ("class", &mut classes, true),
-        ("id", &mut ids, false),
-    ] {
-        let mut from = 0;
-        while let Some(p) = lower[from..].find(attr) {
-            let start = from + p;
-            from = start + attr.len();
-            if !lower[..start].ends_with(|c: char| c.is_ascii_whitespace()) {
-                continue;
-            }
-            let rest = &html[start + attr.len()..];
-            let Some(rest) = rest.strip_prefix('=') else { continue };
-            let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') else {
-                continue;
-            };
-            let value = &rest[1..];
-            let Some(end) = value.find(quote) else { continue };
-            let value = &value[..end];
-            if split {
-                out.extend(value.split_ascii_whitespace().map(str::to_string));
-            } else if !value.is_empty() {
-                out.insert(value.to_string());
-            }
+    for (at, _) in html.match_indices('=') {
+        let before = &html.as_bytes()[..at];
+        let is_class = ends_with_name(before, b"class");
+        if !is_class && !ends_with_name(before, b"id") {
+            continue;
+        }
+        let rest = &html[at + 1..];
+        let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            continue;
+        };
+        let Some((value, _)) = rest[1..].split_once(quote) else { continue };
+        if is_class {
+            classes.extend(value.split_ascii_whitespace());
+        } else if !value.is_empty() {
+            ids.insert(value);
         }
     }
     (classes.into_iter().collect(), ids.into_iter().collect())
+}
+
+/// Whether the text ends with this attribute name, with white space before it.
+fn ends_with_name(text: &[u8], name: &[u8]) -> bool {
+    let Some(start) = text.len().checked_sub(name.len()) else { return false };
+    text[start..].eq_ignore_ascii_case(name)
+        && text[..start].last().is_some_and(u8::is_ascii_whitespace)
 }
 
 /// Rebuild a request URI from the cleaned absolute URL a `$removeparam` rule
@@ -700,7 +719,7 @@ mod tests {
         }
         let js = blur_runtime(&blur_settings(20, 50, true, true));
 
-        let checks = [("blur runtime", &js), ("blur worker", &*BLUR_WORKER_JS)];
+        let checks = [("blur runtime", &*js), ("blur worker", BLUR_WORKER_JS.as_str())];
         for (name, source) in checks {
             let path = std::env::temp_dir()
                 .join(format!("adblock-{}-{}.js", name.replace(' ', "-"), std::process::id()));

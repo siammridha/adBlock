@@ -116,7 +116,7 @@ impl DecisionOverrides {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct DecisionSettings {
     /// Whether Adblock does anything at all. Off, every request passes.
     pub enabled: bool,
