@@ -636,9 +636,11 @@ to a stylesheet, and <code>procedural_injection()</code> takes the rest — the 
 <code>src/adblock/injected/procedural_runtime.js</code>. The proxy injects the finished script without
 reading it, so nothing is applied twice and no rule is dropped.</p>
 
-<p>The evaluator walks each rule's chain against the live DOM: the first entry is a plain CSS
-selector, and each operator after it narrows the set (<code>:has-text</code>,
-<code>:matches-css</code>) or moves it (<code>:upward</code>, <code>:xpath</code>). Then the action
+<p>The evaluator walks each rule's chain against the live DOM: it usually starts with a
+plain CSS selector, and each operator after it narrows the set (<code>:has-text</code>,
+<code>:matches-css</code>) or moves it (<code>:upward</code>, <code>:xpath</code>). A rule can also
+start with an operator, as in <code>:matches-path(/search) .ad</code>, and have more CSS after one, as
+in <code>.ad:upward(2) &gt; .label</code>. Then the action
 runs — hide by default, or <code>:style()</code>, <code>:remove()</code>,
 <code>:remove-attr()</code>, <code>:remove-class()</code>. A debounced
 <code>MutationObserver</code> re-runs it for content that arrives later. Every action reads the

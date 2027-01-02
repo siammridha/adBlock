@@ -17,6 +17,9 @@ ADMIN=${ADMIN:-http://127.0.0.1:8081}
 PROXY=${PROXY:-http://127.0.0.1:8080}
 PAGE=https://example.com/
 RULE='example.com##p'
+# CSS after an operator, with the operator first and in the middle.
+PATH_RULE='example.com##:matches-path(/) meta[name="viewport"]:remove()'
+AFTER_RULE='example.com##body:has-text(documentation) > p'
 SESSION=adblock-e2e
 DASH_SESSION=adblock-e2e-dashboard
 # Containers often have too little shared memory for two browsers.
@@ -62,8 +65,8 @@ curl -s -m 30 -X POST "$ADMIN/api/adblock/config" \
 # takes a while, so give it room.
 echo "$saved_custom" | python3 -c 'import json,sys
 t=json.load(sys.stdin).get("text","")
-rules=(t+"\n" if t else "")+"'"$RULE"'"
-print(json.dumps({"name":"custom","rules":rules,"replace":True}))' \
+rules=(t+"\n" if t else "")+"\n".join(sys.argv[1:])
+print(json.dumps({"name":"custom","rules":rules,"replace":True}))' "$RULE" "$PATH_RULE" "$AFTER_RULE" \
   | curl -s -m 120 -X POST "$ADMIN/api/blocklists" \
       -H 'content-type: application/json' -d @- >/dev/null
 
@@ -78,6 +81,10 @@ fail=0
 check() { if [ "$3" = "$2" ]; then echo "ok   $1 ($3)"; else echo "FAIL $1 (want $2, got $3)"; fail=1; fi; }
 check "cosmetic rule applied in browser"  none "${result%%|*}"
 check "blur preload CSS applied in browser" true "${result##*|}"
+check "rule starting with :matches-path() applied" true \
+  "$(browser eval "!document.querySelector('meta[name=viewport]')" 2>/dev/null)"
+check "rule with a selector after an operator applied" true \
+  "$(browser eval "document.querySelector('p').style.display==='none'" 2>/dev/null)"
 
 # A capture, started and read the way a person does it.
 second() { curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST "$ADMIN/api/capture" \

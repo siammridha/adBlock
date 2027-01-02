@@ -126,6 +126,7 @@ reads differently from a regression. <em>firefox</em> means uBO only has it on F
   <div class="t-xpath"><div id="t-xpath-target">xpath()</div></div>
   <div class="t-matchescss" style="color: rgb(1, 2, 3)">matches-css()</div>
   <div class="t-matchespath">matches-path()</div>
+  <div class="t-matchespathfirst">matches-path() in front</div>
   <div class="t-matchesattr" data-x="advert">matches-attr()</div>
   <div class="t-mintext">this text is comfortably longer than twenty characters</div>
   <div class="t-watchattr" data-y="start">watch-attr()</div>
@@ -549,7 +550,8 @@ var UBO = {
   ":style()": "full", ":has()": "full", ":if()": "full", ":not()": "full",
   ":has-text()": "full", ":upward()": "full", ":remove()": "full",
   ":remove-attr()": "full", ":remove-class()": "full", ":xpath()": "full",
-  ":matches-css()": "full", ":matches-path()": "full", ":matches-attr()": "full",
+  ":matches-css()": "full", ":matches-path()": "full", ":matches-path() in front": "full",
+  ":matches-attr()": "full",
   ":min-text-length()": "full", ":others()": "full", ":watch-attr()": "full",
   ":nth-ancestor()": "full", ":matches-prop()": "full", ":matches-media()": "full",
   // scriptlets
@@ -727,6 +729,7 @@ function tests() {
   op(":xpath()", "full", hidden("#t-xpath-target"), state("#t-xpath-target"));
   op(":matches-css()", "full", hidden(".t-matchescss"), state(".t-matchescss"));
   op(":matches-path()", "full", hidden(".t-matchespath"), state(".t-matchespath"));
+  op(":matches-path() in front", "full", hidden(".t-matchespathfirst"), state(".t-matchespathfirst"));
   op(":matches-attr()", "full", hidden(".t-matchesattr"), state(".t-matchesattr"));
   op(":min-text-length()", "full", hidden(".t-mintext"), state(".t-mintext"));
   othersRow(add, S, ":others()", "none");

@@ -114,6 +114,7 @@
 {{H}}#?#.t-xpath:xpath(./div)
 {{H}}#?#.t-matchescss:matches-css(color: rgb(1, 2, 3))
 {{H}}#?#.t-matchespath:matches-path(/test)
+{{H}}#?#:matches-path(/test) .t-matchespathfirst
 {{H}}#?#.t-matchesattr:matches-attr(data-x=/adv/)
 {{H}}#?#.t-mintext:min-text-length(20)
 ! :others() hides every sibling up to <body>, so its fixture lives in a frame of

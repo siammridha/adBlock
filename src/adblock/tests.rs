@@ -1471,6 +1471,14 @@ fn procedural_rules_go_out_as_json_for_the_page_to_evaluate() {
     let json = b.procedural_actions("https://example.com/");
     assert!(json.contains(r#"{"type":"has-text","arg":"Ad"}"#), "{json}");
 
+    // What follows an operator keeps its combinator, which the evaluator needs.
+    let (b, _) = blocker_with(&["example.com##:matches-path(/shop) .ad"]);
+    let json = b.procedural_actions("https://example.com/");
+    assert!(
+        json.contains(r#"[{"type":"matches-path","arg":"/shop"},{"type":"css-selector","arg":" .ad"}]"#),
+        "{json}"
+    );
+
     // Every entry starts with the selector chain, which is what the
     // in-page evaluator walks.
     assert!(rules.iter().all(|r| r["selector"].is_array()), "{json}");
