@@ -97,25 +97,33 @@ struct Rules {
 }
 
 /// Which list each rule came from. Keyed by a hash of the rule, because a copy of
-/// every rule would take as much memory as the lists.
+/// every rule would take as much memory as the lists. Two sorted arrays and not a
+/// map, which would take more than twice the memory for over a million rules.
 struct RuleOrigins {
     names: Vec<String>,
-    by_rule: HashMap<u64, u16>,
+    /// Sorted, each once.
+    rules: Box<[u64]>,
+    /// The place in `names` of the first list with the rule at the same place in
+    /// `rules`.
+    lists: Box<[u16]>,
 }
 
 impl RuleOrigins {
     fn new(lists: &[ListEntry]) -> Self {
         let mut names = Vec::new();
-        let mut by_rule = HashMap::new();
+        let mut found = Vec::new();
         for l in lists.iter().filter(|l| l.enabled) {
             let at = names.len() as u16;
             names.push(l.name.clone());
-            for line in rule_lines(&l.text) {
-                by_rule.entry(Self::key(line)).or_insert(at);
-            }
+            found.extend(rule_lines(&l.text).map(|line| (Self::key(line), at)));
         }
-        by_rule.shrink_to_fit();
-        Self { names, by_rule }
+        found.sort_unstable();
+        found.dedup_by_key(|(rule, _)| *rule);
+        Self {
+            names,
+            rules: found.iter().map(|(rule, _)| *rule).collect(),
+            lists: found.iter().map(|(_, list)| *list).collect(),
+        }
     }
 
     fn key(rule: &str) -> u64 {
@@ -126,8 +134,8 @@ impl RuleOrigins {
     }
 
     fn list_of(&self, rule: &str) -> Option<String> {
-        let at = self.by_rule.get(&Self::key(rule.trim()))?;
-        self.names.get(usize::from(*at)).cloned()
+        let at = self.rules.binary_search(&Self::key(rule.trim())).ok()?;
+        self.names.get(usize::from(self.lists[at])).cloned()
     }
 
     /// The `||name^` rule for the host or a domain above it, unless a
@@ -2190,6 +2198,18 @@ mod tests {
         assert!(!miss.blocked);
         assert_eq!(miss.attribution.display(), "?");
         assert!(b.core.rules().origins.list_of("||nowhere^").is_none());
+    }
+
+    #[test]
+    fn a_rule_in_two_lists_is_named_after_the_first() {
+        let (b, c) = blocker_with(&[]);
+        c.apply_rules(Some("zz"), "||both.com^\n||one.com^", RulesUpdate::Append).unwrap();
+        c.apply_rules(Some("aa"), "||two.com^\n||both.com^", RulesUpdate::Append).unwrap();
+        let rules = b.core.rules();
+        let list_of = |rule| rules.origins.list_of(rule);
+        assert_eq!(list_of("||both.com^").as_deref(), Some("zz"));
+        assert_eq!(list_of("||one.com^").as_deref(), Some("zz"));
+        assert_eq!(list_of("||two.com^").as_deref(), Some("aa"));
     }
 
     #[test]
