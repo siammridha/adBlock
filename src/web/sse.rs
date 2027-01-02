@@ -13,12 +13,17 @@ use hyper::{Response, StatusCode};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
 
+use crate::proxy::api::ProxyRuntime;
 use crate::stats::api::{SharedState, UiMsg};
 
 use super::stats::stats_json;
 use super::AdminResponse;
 
-pub(super) fn sse_stream(state: Arc<SharedState>, web_server_listen: String) -> AdminResponse {
+pub(super) fn sse_stream(
+    state: Arc<SharedState>,
+    proxy: Arc<ProxyRuntime>,
+    web_server_listen: String,
+) -> AdminResponse {
     let (tx, rx) = mpsc::channel::<Bytes>(64);
     let mut updates = state.subscribe_ui();
 
@@ -27,7 +32,9 @@ pub(super) fn sse_stream(state: Arc<SharedState>, web_server_listen: String) -> 
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let frame = tokio::select! {
-                _ = tick.tick() => sse_frame("stats", &stats_json(&state, &web_server_listen)),
+                _ = tick.tick() => {
+                    sse_frame("stats", &stats_json(&state, &proxy, &web_server_listen).await)
+                }
                 msg = updates.recv() => match msg {
                     Ok(m) => ui_frame(&m),
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,

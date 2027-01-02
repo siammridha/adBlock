@@ -265,7 +265,6 @@ mod tests {
 
     fn state() -> Arc<SharedState> {
         Arc::new(SharedState::new(StaticInfo {
-            listen: String::new(),
             started: std::time::Instant::now(),
         }))
     }

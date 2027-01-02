@@ -72,7 +72,6 @@ async fn main() -> Result<()> {
         Arc::new(Credentials::load(&data_dir).map_err(adBlock::Error::Config)?);
 
     let info = StaticInfo {
-        listen: proxy_base.server.listen.clone(),
         started: Instant::now(),
     };
     let state =

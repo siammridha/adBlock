@@ -744,7 +744,6 @@ mod tests {
 
     fn real_state() -> Arc<SharedState> {
         Arc::new(SharedState::new(StaticInfo {
-            listen: String::new(),
             started: Instant::now(),
         }))
     }

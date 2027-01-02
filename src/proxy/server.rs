@@ -1130,7 +1130,6 @@ mod tests {
         resolver: Arc<dyn Resolver>,
     ) -> (Proxy, Arc<SharedState>) {
         let state = Arc::new(SharedState::new(StaticInfo {
-            listen: String::new(),
             started: std::time::Instant::now(),
         }));
         let ca = Arc::new(CertAuthority::generate().unwrap());

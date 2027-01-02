@@ -252,7 +252,6 @@ mod tests {
         let (adblock, _curation) =
             crate::adblock::api::with_store(&cfg, Arc::new(MemoryListStore::new())).unwrap();
         let state = Arc::new(SharedState::new(StaticInfo {
-            listen: String::new(),
             started: std::time::Instant::now(),
         }));
         let dns_cfg = DnsConfig::default();

@@ -210,7 +210,6 @@ mod tests {
         };
         let (adblock, _) = with_store(&adblock_cfg, Arc::new(MemoryListStore::new())).unwrap();
         let state = Arc::new(SharedState::new(StaticInfo {
-            listen: String::new(),
             started: Instant::now(),
         }));
         let cfg = DnsConfig {

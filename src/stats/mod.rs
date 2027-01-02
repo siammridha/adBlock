@@ -147,7 +147,6 @@ impl StatsOverrides {
 }
 
 pub struct StaticInfo {
-    pub listen: String,
     pub started: Instant,
 }
 
@@ -639,7 +638,6 @@ mod tests {
 
     fn state() -> Arc<SharedState> {
         let info = StaticInfo {
-            listen: String::new(),
             started: Instant::now(),
         };
         Arc::new(SharedState::new(info))
@@ -816,7 +814,6 @@ mod tests {
 
     fn state_with_log(path: &std::path::Path) -> Arc<SharedState> {
         let info = StaticInfo {
-            listen: String::new(),
             started: Instant::now(),
         };
         Arc::new(SharedState::new(info).with_error_log(path.to_path_buf()))
@@ -873,7 +870,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let info = StaticInfo {
-            listen: String::new(),
             started: Instant::now(),
         };
         let s = Arc::new(SharedState::new(info).with_data_dir(&dir));
@@ -924,7 +920,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let info = || StaticInfo {
-            listen: String::new(),
             started: Instant::now(),
         };
 
@@ -952,7 +947,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let info = StaticInfo {
-            listen: String::new(),
             started: Instant::now(),
         };
         let s = Arc::new(SharedState::new(info).with_data_dir(&dir));
@@ -1020,7 +1014,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let info = StaticInfo {
-            listen: String::new(),
             started: Instant::now(),
         };
         let s = SharedState::new(info).with_data_dir(&dir);
@@ -1057,7 +1050,6 @@ mod tests {
         assert_eq!(s.stats_settings().log_rotate_hours, Some(168));
 
         let info = StaticInfo {
-            listen: String::new(),
             started: Instant::now(),
         };
         let s2 = SharedState::new(info).with_data_dir(&dir);
@@ -1071,7 +1063,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("settings")).unwrap();
         std::fs::write(dir.join("settings/stats-settings.json"), r#"{"retention_hours":48"#).unwrap();
-        let info = StaticInfo { listen: String::new(), started: Instant::now() };
+        let info = StaticInfo { started: Instant::now() };
         let got = SharedState::new(info)
             .with_data_dir(&dir)
             .stats_settings();
@@ -1088,7 +1080,7 @@ mod tests {
         for name in ["request-log.old.jsonl", "request-detail.jsonl", "request-detail.old.jsonl"] {
             std::fs::write(logs.join(name), "{}\n").unwrap();
         }
-        let info = StaticInfo { listen: String::new(), started: Instant::now() };
+        let info = StaticInfo { started: Instant::now() };
         let _state = SharedState::new(info).with_data_dir(&dir);
         assert!(logs.join("request-log.old.jsonl").exists());
         assert!(!logs.join("request-detail.jsonl").exists());
@@ -1099,7 +1091,7 @@ mod tests {
     fn records_from_many_threads_are_logged_in_seq_order() {
         let dir = std::env::temp_dir().join("proxy-stats-order-test");
         let _ = std::fs::remove_dir_all(&dir);
-        let info = StaticInfo { listen: String::new(), started: Instant::now() };
+        let info = StaticInfo { started: Instant::now() };
         let s = Arc::new(
             SharedState::new(info).with_data_dir(&dir),
         );
@@ -1120,7 +1112,6 @@ mod tests {
     #[test]
     fn an_inert_exchange_reports_nothing() {
         let info = StaticInfo {
-            listen: String::new(),
             started: Instant::now(),
         };
         let s = Arc::new(SharedState::new(info));
