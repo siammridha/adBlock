@@ -25,15 +25,12 @@ static BLUR_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
 pub(crate) const MAX_EDIT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Take away the site's own policy, which an inline script of ours cannot run
-/// under, except for two parts that do not stop one: who may put this page in a
-/// frame, and the sandbox. A sandbox without `allow-scripts` does stop ours, but
-/// it stops the page's scripts too, and a site uses one for files it does not
-/// trust.
+/// under, except for who may put this page in a frame, which never stops one.
 pub(crate) fn loosen_csp(headers: &mut hyper::HeaderMap) {
     use hyper::header::{HeaderValue, CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY_REPORT_ONLY};
     let keeps = |directive: &&str| {
         let name = directive.split_ascii_whitespace().next().unwrap_or("");
-        name.eq_ignore_ascii_case("frame-ancestors") || name.eq_ignore_ascii_case("sandbox")
+        name.eq_ignore_ascii_case("frame-ancestors")
     };
     let kept: Vec<HeaderValue> = headers
         .get_all(CONTENT_SECURITY_POLICY)
@@ -1014,11 +1011,11 @@ mod tests {
     }
 
     #[test]
-    fn framing_rules_and_the_sandbox_outlive_the_rest_of_the_policy() {
+    fn only_framing_rules_outlive_the_rest_of_the_policy() {
         let mut h = headers(&[("content-security-policy-report-only", "frame-ancestors 'none'")]);
         for policy in [
             "default-src 'self'; Frame-Ancestors 'self' https://a.example; script-src 'none'",
-            "sandbox allow-scripts; img-src *, frame-ancestors 'none'",
+            "sandbox; img-src *, frame-ancestors 'none'",
             "script-src 'self'",
         ] {
             h.append("content-security-policy", policy.parse().unwrap());
@@ -1027,7 +1024,7 @@ mod tests {
         let left: Vec<_> = h.get_all("content-security-policy").iter().collect();
         assert_eq!(
             left,
-            ["Frame-Ancestors 'self' https://a.example", "sandbox allow-scripts", "frame-ancestors 'none'"]
+            ["Frame-Ancestors 'self' https://a.example", "frame-ancestors 'none'"]
         );
         assert!(!h.contains_key("content-security-policy-report-only"));
     }

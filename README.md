@@ -680,9 +680,8 @@ How injection works:
 - **CSP is stripped** on every HTML response an inline script goes into, because
   a strict `Content-Security-Policy` would otherwise refuse it. This is a real,
   site-wide security downgrade — the tradeoff for the feature being on by
-  default. Two parts of the policy are kept: `frame-ancestors`, which says who may
-  put the page in a frame, and `sandbox`. On a page whose sandbox forbids scripts,
-  ours do not run either. Note it is keyed on *any* injected script, so the live-DOM cosmetic
+  default. Only `frame-ancestors` is kept, which says who may put the page in a
+  frame. Note it is keyed on *any* injected script, so the live-DOM cosmetic
   runtime triggers it too; turning **Scriptlet injection** off no longer
   guarantees the CSP survives.
 - The **Scriptlets** dashboard tab and the `scriptlets injected` log lines show
