@@ -850,10 +850,13 @@ impl AdBlocker {
         if parts.status == hyper::StatusCode::NOT_MODIFIED
             && decision.renders_a_page
             && on.enabled
-            && on.keep_csp
             && on.injects()
         {
-            csp::open_headers(&mut parts.headers, &self.ours(url, &on));
+            if on.keep_csp {
+                csp::open_headers(&mut parts.headers, &self.ours(url, &on));
+            } else if !self.page_script(&on, self.rules_to_inject(url, &on).as_ref()).js.is_empty() {
+                csp::loosen_headers(&mut parts.headers);
+            }
         }
         // The blur runtime has to read a picture's pixels to judge it, which a
         // cross-origin response forbids by default. This is the response side
@@ -896,19 +899,13 @@ impl AdBlocker {
         }
     }
 
-    /// Splice this page's cosmetic CSS, scriptlets and runtime into it.
-    /// `None` when there was nothing to put in.
-    fn edit_page(
-        &self,
-        url: &str,
-        parts: &mut hyper::http::response::Parts,
-        body: &[u8],
-    ) -> Option<ResponseEdit> {
-        let on = self.decisions.settings();
-        let rules = (on.cosmetic || on.scriptlets).then(|| self.page_rules(url)).flatten();
-        let cosmetic = rules.as_ref().filter(|_| on.cosmetic);
+    fn rules_to_inject(&self, url: &str, on: &settings::DecisionSettings) -> Option<PageRules> {
+        (on.cosmetic || on.scriptlets).then(|| self.page_rules(url)).flatten()
+    }
+
+    /// Everything of ours that runs in a page with these rules.
+    fn page_script(&self, on: &settings::DecisionSettings, rules: Option<&PageRules>) -> PageScript {
         let scriptlets = rules
-            .as_ref()
             .filter(|_| on.scriptlets)
             .and_then(|page| page.scriptlets(&self.core.scriptlets));
         // The scan below sees the page only as it was served, so on a page that
@@ -923,14 +920,14 @@ impl AdBlocker {
         // Procedural rules — `:has-text`, `:upward`, `:remove()` — are cosmetic
         // filtering that a stylesheet cannot carry, so they ride the cosmetic
         // switch and go out with the page rather than being asked for later.
-        let procedural = cosmetic.and_then(PageRules::procedural).unwrap_or_default();
+        let procedural = rules.filter(|_| on.cosmetic).and_then(PageRules::procedural).unwrap_or_default();
         // Not a filter rule but the same kind of edit: a script Adblock puts
         // into the page, on Adblock's own switch. The caller never asks for it.
         let blur = match on.blurring() {
-            true => rewrite::blur_runtime(&on),
+            true => rewrite::blur_runtime(on),
             false => String::new(),
         };
-        let script = [
+        let js = [
             scriptlets.as_ref().map_or("", |i| i.js.as_str()),
             procedural.as_str(),
             runtime,
@@ -940,6 +937,21 @@ impl AdBlocker {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
+        PageScript { js, scriptlets: scriptlets.map(|i| i.names).unwrap_or_default() }
+    }
+
+    /// Splice this page's cosmetic CSS, scriptlets and runtime into it.
+    /// `None` when there was nothing to put in.
+    fn edit_page(
+        &self,
+        url: &str,
+        parts: &mut hyper::http::response::Parts,
+        body: &[u8],
+    ) -> Option<ResponseEdit> {
+        let on = self.decisions.settings();
+        let rules = self.rules_to_inject(url, &on);
+        let cosmetic = rules.as_ref().filter(|_| on.cosmetic);
+        let script = self.page_script(&on, rules.as_ref());
         // Only the class/id scan needs text, and it can be sloppy about bad
         // bytes: the names it finds are used to look up rules and never written
         // back into the page, so a mangled character just means one rule misses.
@@ -959,23 +971,24 @@ impl AdBlocker {
         };
         css.push_str(&blur_css);
         let ours = self.ours(url, &on);
-        let body = match on.keep_csp {
-            true => csp::open_page(body, &ours),
-            false => body.into(),
-        };
-        let out = rewrite::inject_into_html(&body, &css, &script, &ours.nonce)?;
         // Any inline script of ours needs the page's CSP out of the way,
         // scriptlet or runtime alike.
+        let body = match on.keep_csp {
+            true => csp::open_page(body, &ours),
+            false if !script.js.is_empty() => csp::loosen_page(body),
+            false => body.into(),
+        };
+        let out = rewrite::inject_into_html(&body, &css, &script.js, &ours.nonce)?;
         if on.keep_csp {
             csp::open_headers(&mut parts.headers, &ours);
-        } else if !script.is_empty() {
+        } else if !script.js.is_empty() {
             csp::loosen_headers(&mut parts.headers);
         }
         parts.headers.remove(hyper::header::CONTENT_LENGTH);
         Some(ResponseEdit {
             body: Some(out),
-            scriptlets: scriptlets.map(|i| i.names).unwrap_or_default(),
-            injected: [("blur script", !blur.is_empty()), ("blur-on-load css", !blur_css.is_empty())]
+            scriptlets: script.scriptlets,
+            injected: [("blur script", on.blurring()), ("blur-on-load css", !blur_css.is_empty())]
                 .into_iter()
                 .filter_map(|(name, went_in)| went_in.then(|| name.to_string()))
                 .collect(),
@@ -1134,6 +1147,12 @@ impl AdBlocker {
     pub fn scriptlets_enabled(&self) -> bool {
         self.core.scriptlets.enabled()
     }
+}
+
+/// The script that goes into one page, and which scriptlets are in it.
+struct PageScript {
+    js: String,
+    scriptlets: Vec<String>,
 }
 
 /// Everything the rules say about one page, asked for once.
@@ -2643,9 +2662,9 @@ mod tests {
         );
     }
 
-    /// With the switch on, the site's policy stays and names what we put in, in the
-    /// headers and in the page. A "not changed" answer names the same nonce, because
-    /// the browser shows its saved copy under that answer's headers.
+    /// The site's policy, in the headers and in the page, is removed, or with the
+    /// switch on stays and names what we put in. A "not changed" answer gets the same,
+    /// because the browser shows its saved copy under that answer's headers.
     #[test]
     fn a_kept_policy_names_what_goes_into_the_page() {
         let (b, _) = blocker_with(&["news.test##.ad", "||news.test^$csp=font-src 'none'"]);
@@ -2673,7 +2692,14 @@ mod tests {
         let (policies, html) = answer(200, Some(page));
         assert_eq!(policies, ["font-src 'none'"], "off, the site's own policy is removed");
         let nonce = nonce_in(&html);
+        assert!(html.contains("content=\"\""), "{html}");
+        assert_eq!(answer(304, None).0, policies);
+        b.set_decisions(br#"{"runtime":false}"#).unwrap();
+        let (policies, html) = answer(200, Some(page));
+        assert_eq!(policies[0], "default-src 'self'", "styles alone never cost a site its policy");
         assert!(html.contains("content=\"script-src 'self'\""), "{html}");
+        assert_eq!(answer(304, None).0, policies);
+        b.set_decisions(br#"{"runtime":true}"#).unwrap();
 
         b.set_decisions(br#"{"keep_csp":true}"#).unwrap();
         let (policies, html) = answer(200, Some(page));

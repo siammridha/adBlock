@@ -25,8 +25,7 @@ const WAIT_MS = 20000;
 const MODEL = path.join(__dirname, "..", "data", "blur-model");
 const PERSON = fs.readFileSync(path.join(MODEL, "test-person.jpg"));
 
-// `strict`: the policy forbids the inline script nobody allowed. `keptOnly`: a policy
-// that only the switch deals with, so the page is skipped with the switch off.
+// `strict`: the policy forbids the inline script nobody allowed.
 const PAGES = {
   self: { strict: true, headers: { "content-security-policy": "default-src 'self'; object-src 'none'" } },
   none: { strict: true, headers: { "content-security-policy": "default-src 'none'; img-src 'self'; base-uri 'none'" } },
@@ -39,7 +38,7 @@ const PAGES = {
     },
   },
   inline: { strict: false, headers: { "content-security-policy": "default-src 'self' 'unsafe-inline'" } },
-  meta: { strict: true, keptOnly: true, meta: "default-src &#39;self&#39;" },
+  meta: { strict: true, meta: "default-src &#39;self&#39;" },
   sandbox: { strict: true, headers: { "content-security-policy": "sandbox allow-forms; default-src 'self'" } },
   isolated: {
     strict: true,
@@ -52,7 +51,6 @@ const PAGES = {
   // Answers "not changed" the second time, with its policy in the answer.
   saved: {
     strict: true,
-    keptOnly: true,
     etag: '"1"',
     headers: { "content-security-policy": "default-src 'self'" },
   },
@@ -152,7 +150,7 @@ async function look(url, want) {
         blur_women: true, blur_men: true, blur_images: true, blur_regions: true, blur_marks: false,
       });
       for (const [name, page] of Object.entries(PAGES)) {
-        if ((ONLY.length && !ONLY.includes(name)) || (page.keptOnly && !keep_csp)) continue;
+        if (ONLY.length && !ONLY.includes(name)) continue;
         const stranger = !(keep_csp && page.strict);
         const want = "styles live blur" + (stranger ? " stranger" : "");
         const url = `${origin}/${name}?${keep_csp}`;

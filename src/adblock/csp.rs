@@ -77,8 +77,21 @@ pub(super) fn open_headers(headers: &mut HeaderMap, ours: &Ours) {
     }
 }
 
-/// The same edit for policies written in the page itself.
+/// `loosen_headers` for policies written in the page itself. A browser ignores
+/// framing rules there, so nothing is kept.
+pub(super) fn loosen_page(html: &[u8]) -> Cow<'_, [u8]> {
+    replace_in_page(html, |_| String::new())
+}
+
+/// `open_headers` for policies written in the page itself.
 pub(super) fn open_page<'a>(html: &'a [u8], ours: &Ours) -> Cow<'a, [u8]> {
+    replace_in_page(html, |text| {
+        let policies = text.split(',').map(|policy| open_policy(policy, ours));
+        policies.filter(|policy| !policy.is_empty()).collect::<Vec<_>>().join(", ")
+    })
+}
+
+fn replace_in_page(html: &[u8], edit: impl Fn(&str) -> String) -> Cow<'_, [u8]> {
     const NAME: &[u8] = b"content-security-policy";
     if find_ascii(html, NAME, 0).is_none() {
         return Cow::Borrowed(html);
@@ -97,10 +110,7 @@ pub(super) fn open_page<'a>(html: &'a [u8], ours: &Ours) -> Cow<'a, [u8]> {
             continue;
         }
         let policy = plain_text(unquoted(&html[content.clone()]))
-            .map(|text| {
-                let policies = text.split(',').map(|policy| open_policy(policy, ours));
-                policies.filter(|policy| !policy.is_empty()).collect::<Vec<_>>().join(", ")
-            })
+            .map(|text| edit(&text))
             .unwrap_or_default();
         out.extend_from_slice(&html[copied..content.start]);
         out.extend_from_slice(
@@ -415,6 +425,12 @@ mod tests {
         ] {
             assert_eq!(open(same), same);
         }
+    }
+
+    #[test]
+    fn a_policy_in_the_page_can_be_emptied() {
+        let page = br#"<meta http-equiv="content-security-policy" content="script-src 'self'"><p>x"#;
+        assert_eq!(*loosen_page(page), *br#"<meta http-equiv="content-security-policy" content=""><p>x"#);
     }
 
     #[test]
