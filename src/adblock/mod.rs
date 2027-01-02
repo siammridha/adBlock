@@ -24,6 +24,7 @@ pub mod config;
 mod csp;
 mod curation;
 mod disk;
+mod encoding;
 pub mod error;
 pub mod fetch;
 mod hangup;
@@ -326,8 +327,7 @@ pub struct BlockDecision {
     /// blocked page has no response to add a header to.
     csp: Option<String>,
     /// Adblock will want to read this response's body. The caller uses it to
-    /// ask upstream for an unencoded body and to buffer the response instead of
-    /// streaming it; it never decides for itself what happens to the bytes.
+    /// buffer the response instead of streaming it; it never decides for itself what happens to the bytes.
     pub wants_body: bool,
     /// The `$type` this request was matched as. Adblock names it; the caller
     /// only reports it.
@@ -820,10 +820,7 @@ impl AdBlocker {
         parts: &mut hyper::http::request::Parts,
     ) {
         if decision.wants_body {
-            parts.headers.insert(
-                hyper::header::ACCEPT_ENCODING,
-                hyper::header::HeaderValue::from_static("identity"),
-            );
+            encoding::narrow_accepted(&mut parts.headers);
         }
         // The browser is never told, so the parameter stays in its address bar;
         // only the request the site receives is stripped.
@@ -981,6 +978,9 @@ impl AdBlocker {
         parts: &mut hyper::http::response::Parts,
         body: &[u8],
     ) -> Option<ResponseEdit> {
+        let body = &*encoding::unpacked(&parts.headers, body, rewrite::MAX_EDIT_BYTES)
+            .inspect_err(|e| tracing::warn!(%url, error = %e, "page not filtered"))
+            .ok()?;
         let on = self.decisions.settings();
         let rules = self.rules_to_inject(url, &on);
         let cosmetic = rules.as_ref().filter(|_| on.cosmetic);
@@ -1019,6 +1019,7 @@ impl AdBlocker {
             csp::loosen_headers(&mut parts.headers);
         }
         parts.headers.remove(hyper::header::CONTENT_LENGTH);
+        parts.headers.remove(hyper::header::CONTENT_ENCODING);
         Some(ResponseEdit {
             body: Some(out),
             scriptlets: script.scriptlets,
@@ -1056,7 +1057,8 @@ impl AdBlocker {
             return None;
         }
         let threshold = blur_detect::score_threshold(on.blur_strictness);
-        let seen = picture::open(body)
+        let seen = encoding::unpacked(&parts.headers, body, rewrite::MAX_IMAGE_BYTES)
+            .and_then(|body| picture::open(&body))
             .and_then(|img| Ok((model.detect(&img, threshold, hangup)?, img)));
         // The caller left, so nothing below would be read.
         if hangup.gone() {
@@ -1092,6 +1094,7 @@ impl AdBlocker {
             }
         };
         parts.headers.remove(hyper::header::CONTENT_LENGTH);
+        parts.headers.remove(hyper::header::CONTENT_ENCODING);
         parts.headers.insert(
             hyper::header::CONTENT_TYPE,
             hyper::header::HeaderValue::from_static("image/jpeg"),
@@ -2648,6 +2651,44 @@ mod tests {
         }
     }
 
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    /// A page is unpacked to be edited and goes on unpacked. One that can't be
+    /// edited goes on as it came, still marked as compressed.
+    #[test]
+    fn a_compressed_page_is_edited() {
+        let (b, _) = blocker_with(&["news.test##.ad"]);
+        let d = b.check("https://news.test/", "", "document");
+        let answer = |body: &[u8]| {
+            let mut parts = hyper::Response::builder()
+                .header("content-type", "text/html")
+                .header("content-encoding", "gzip")
+                .header("content-length", body.len())
+                .body(())
+                .unwrap()
+                .into_parts()
+                .0;
+            assert!(b.reads_body(&d, 200, &parts.headers).is_some());
+            let edit = b.filter_response("https://news.test/", &d, &mut parts, Some(body), &Hangup::default());
+            (edit.body, parts.headers)
+        };
+
+        let (body, headers) = answer(&gzip(b"<head></head><p>hi</p>"));
+        let body = String::from_utf8(body.unwrap()).unwrap();
+        assert!(body.contains(".ad{display:none") && body.contains("<p>hi</p>"), "{body}");
+        assert!(!headers.contains_key("content-encoding") && !headers.contains_key("content-length"));
+
+        for body in [b"not gzip".to_vec(), gzip(&vec![b' '; rewrite::MAX_EDIT_BYTES + 1])] {
+            let (edited, headers) = answer(&body);
+            assert!(edited.is_none());
+            assert_eq!(headers["content-encoding"], "gzip");
+        }
+    }
+
     /// The server-side blur tags every picture it actually runs detection on
     /// with its outcome and head count, so a blurred picture, a clear one and
     /// a failed one all read differently in the log. Skips like the
@@ -2701,6 +2742,13 @@ mod tests {
         let edit = b.filter_response("https://news.test/p.jpg", &d, &mut p, Some(&person), &Hangup::default());
         assert_eq!(edit.injected[0], "processed", "person picture: {:?}", edit.injected);
         assert!(edit.body.is_some(), "a processed picture comes back blurred");
+
+        let mut p = parts();
+        p.headers.insert(hyper::header::CONTENT_ENCODING, "gzip".parse().unwrap());
+        assert!(b.reads_body(&d, 200, &p.headers).is_some(), "a compressed picture is looked at too");
+        let edit = b.filter_response("https://news.test/p.jpg", &d, &mut p, Some(&gzip(&person)), &Hangup::default());
+        assert_eq!(edit.injected[0], "processed", "compressed person picture: {:?}", edit.injected);
+        assert!(!p.headers.contains_key(hyper::header::CONTENT_ENCODING), "the blurred copy is not compressed");
 
         let empty = fixture("test-empty.jpg");
         let d = b.check("https://news.test/e.jpg", "https://news.test/", "image");
