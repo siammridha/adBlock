@@ -198,6 +198,10 @@ reach into DNS internals, and DNS never calls back into Proxy.
 **Owns internally:**
 
 - Connection handling, TLS termination, and forwarding
+- Taking out the headers a client meant for the proxy and not for the site, such as
+  `Proxy-Authorization`
+- Its own error answer (`502` with the reason) when a site can't be reached. A
+  blocked request is dropped, never answered this way
 - Refusing connections to this program's own dashboard, so a client of the proxy
   can't control it. The tester's pages on the same port are let through
 - Refusing connections to itself, so a request can't go round in a loop

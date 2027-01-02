@@ -116,14 +116,22 @@ impl ProxyRuntime {
         }))
     }
 
-    pub async fn start_initial(self: &Arc<Self>) -> Result<()> {
+    /// A port that can't be opened leaves the proxy off, so the dashboard still
+    /// starts and the port can be changed there.
+    pub async fn start_initial(self: &Arc<Self>) {
         let mut inner = self.inner.lock().await;
-        if inner.enabled {
-            if let Some(control) = inner.control.clone() {
-                inner.task = Some(control.bind_and_serve(inner.listen).await?);
+        if !inner.enabled {
+            return;
+        }
+        let Some(control) = inner.control.clone() else { return };
+        match control.bind_and_serve(inner.listen).await {
+            Ok(task) => inner.task = Some(task),
+            Err(e) => {
+                inner.enabled = false;
+                tracing::error!(error = %e, "the proxy is off");
+                self.state.log_event(EventKind::Error, format!("the proxy is off: {e}"));
             }
         }
-        Ok(())
     }
 
     pub async fn status(&self) -> ProxyServerStatus {
@@ -351,6 +359,24 @@ mod tests {
         let status = reloaded.status().await;
         assert!(status.enabled, "previous enable must survive on disk");
         assert_eq!(status.listen, good.to_string());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_taken_port_at_start_leaves_the_proxy_off_until_it_is_switched_on() {
+        let dir = temp_dir("taken");
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = occupied.local_addr().unwrap().to_string();
+        let store = dir.join("proxy-server.json");
+        let rt = ProxyRuntime::new(Box::new(state()), store, Some(Arc::new(TcpBinder)), &addr, true)
+            .unwrap();
+        rt.start_initial().await;
+        let status = rt.status().await;
+        assert!(!status.enabled && !status.running);
+        assert!(runtime_in(&dir, false).status().await.enabled, "the next start tries again");
+
+        drop(occupied);
+        assert!(rt.apply_raw(&body(r#"{"proxy_enabled": true}"#)).await.unwrap().running);
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -3,7 +3,8 @@
 //! selection is applied at startup — switching CAs takes effect on the next
 //! restart, not live, because the running proxy binds its CA once.
 
-use std::io::Cursor;
+use std::io::{Cursor, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -112,11 +113,31 @@ impl CertStore {
         if let Err(e) = std::fs::create_dir_all(&certs_dir) {
             tracing::warn!(error = %e, dir = %certs_dir.display(), "creating certs dir");
         }
-        Self {
+        let store = Self {
             certs_dir,
             active: OverrideStore::new(active_store),
             config_cert,
             config_key,
+        };
+        store.close_keys_to_others();
+        store
+    }
+
+    /// Keys written by an earlier version, or copied in, may be open to every user
+    /// of this machine.
+    fn close_keys_to_others(&self) {
+        let stored = self.stored_names().into_iter().map(|name| self.certs_dir.join(name));
+        let private = stored
+            .flat_map(|dir| [(dir.join(KEY_FILE), 0o600), (dir, 0o700)])
+            .chain([(self.config_key.clone(), 0o600)]);
+        for (path, mode) in private {
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            if meta.permissions().mode() & 0o077 == 0 {
+                continue;
+            }
+            if let Err(e) = std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)) {
+                tracing::warn!(error = %e, path = %path.display(), "other users can read this CA key");
+            }
         }
     }
 
@@ -190,6 +211,7 @@ impl CertStore {
             if !dir.join(CERT_FILE).exists() || !dir.join(KEY_FILE).exists() {
                 return Err(Error::Tls(format!("no stored CA named '{name}'")));
             }
+            CertAuthority::check_files(&dir.join(CERT_FILE), &dir.join(KEY_FILE))?;
             ActiveSelection { active: Some(name) }
         };
         self.active.save(&selection).map_err(Error::Tls)
@@ -245,21 +267,28 @@ impl CertStore {
         if dir.exists() {
             return Err(Error::Tls(format!("a CA named '{name}' already exists")));
         }
-        std::fs::create_dir_all(&dir)
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
             .map_err(|e| Error::Tls(format!("creating {}: {e}", dir.display())))?;
         let cert_path = dir.join(CERT_FILE);
         let key_path = dir.join(KEY_FILE);
         let write = || -> std::io::Result<()> {
             std::fs::write(&cert_path, cert_pem)?;
-            std::fs::write(&key_path, key_pem)?;
-            Ok(())
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&key_path)?
+                .write_all(key_pem.as_bytes())
         };
         if let Err(e) = write() {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(Error::Tls(format!("writing CA files: {e}")));
         }
         // Prove the pair actually works as a signing CA before we keep it.
-        if let Err(e) = CertAuthority::load(&cert_path, &key_path) {
+        if let Err(e) = CertAuthority::check_files(&cert_path, &key_path) {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e);
         }
@@ -395,6 +424,37 @@ mod tests {
         assert_eq!(cert, certs.join("mine").join(CERT_FILE));
         assert!(s.list().iter().find(|c| c.name == "mine").unwrap().active);
 
+        std::fs::remove_dir_all(certs.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn keys_are_for_their_owner_only_old_ones_too() {
+        let (certs, active) = scratch();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        store(&certs, &active).generate("mine", "").unwrap();
+        let dir = certs.join("mine");
+        assert_eq!((mode(&dir), mode(&dir.join(KEY_FILE))), (0o700, 0o600));
+
+        let config_key = certs.join("config-key.pem");
+        std::fs::write(&config_key, "key").unwrap();
+        for (path, open) in [(&dir, 0o755), (&dir.join(KEY_FILE), 0o644), (&config_key, 0o644)] {
+            std::fs::set_permissions(path, PermissionsExt::from_mode(open)).unwrap();
+        }
+        store(&certs, &active);
+        assert_eq!((mode(&dir), mode(&dir.join(KEY_FILE))), (0o700, 0o600));
+        assert_eq!(mode(&config_key), 0o600);
+        std::fs::remove_dir_all(certs.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_stored_ca_with_the_wrong_key_is_not_activated() {
+        let (certs, active) = scratch();
+        let s = store(&certs, &active);
+        s.generate("mine", "").unwrap();
+        s.generate("other", "").unwrap();
+        std::fs::copy(certs.join("other").join(KEY_FILE), certs.join("mine").join(KEY_FILE)).unwrap();
+        assert!(s.activate("mine").is_err());
+        assert!(s.active_paths().0.ends_with("config-cert.pem"));
         std::fs::remove_dir_all(certs.parent().unwrap()).ok();
     }
 

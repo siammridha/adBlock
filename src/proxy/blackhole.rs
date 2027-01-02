@@ -1,16 +1,20 @@
 //! Remembers hosts whose DNS resolved to 0.0.0.0 (blackholed) so later
 //! connects fail fast instead of timing out.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use lru::LruCache;
 use tokio::time::Instant;
+
+use super::target::bare_host;
 
 type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 pub(crate) const BLACKHOLE_TTL: Duration = Duration::from_secs(300);
+const CACHE_CAP: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
 fn is_dns_blackholed(addrs: &[SocketAddr]) -> bool {
     !addrs.is_empty() && addrs.iter().all(|a| a.ip().is_unspecified())
@@ -40,14 +44,14 @@ impl Resolver for EgressResolver {
 
 pub(crate) struct BlackholeProbe {
     resolver: Arc<dyn Resolver>,
-    cache: Mutex<HashMap<String, (bool, Instant)>>,
+    cache: Mutex<LruCache<String, (bool, Instant)>>,
 }
 
 impl BlackholeProbe {
     pub(crate) fn new(resolver: Arc<dyn Resolver>) -> Self {
         Self {
             resolver,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(LruCache::new(CACHE_CAP)),
         }
     }
 
@@ -58,14 +62,14 @@ impl BlackholeProbe {
                 return *v;
             }
         }
-        let blackholed = match self.resolver.resolve(host, port).await {
+        let blackholed = match self.resolver.resolve(bare_host(host), port).await {
             Ok(addrs) => is_dns_blackholed(&addrs),
             Err(_) => false,
         };
         self.cache
             .lock()
             .expect("blackhole lock")
-            .insert(key, (blackholed, Instant::now()));
+            .put(key, (blackholed, Instant::now()));
         blackholed
     }
 }
@@ -73,6 +77,23 @@ impl BlackholeProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Nowhere;
+
+    impl Resolver for Nowhere {
+        fn resolve(&self, _: &str, _: u16) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn remembers_only_so_many_hosts() {
+        let probe = BlackholeProbe::new(Arc::new(Nowhere));
+        for port in 0..CACHE_CAP.get() as u16 + 10 {
+            probe.is_blackholed("h.example", port).await;
+        }
+        assert_eq!(probe.cache.lock().unwrap().len(), CACHE_CAP.get());
+    }
 
     #[test]
     fn dns_blackhole_requires_all_addresses_unspecified() {
