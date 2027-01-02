@@ -232,7 +232,6 @@ pub(crate) fn transition_note(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stats::api::LoggingConfig;
     use crate::proxy::error::Error;
     use crate::stats::api::{SharedState, StaticInfo};
     use std::path::Path;
@@ -265,13 +264,10 @@ mod tests {
     }
 
     fn state() -> Arc<SharedState> {
-        Arc::new(SharedState::new(
-            StaticInfo {
-                listen: String::new(),
-                started: std::time::Instant::now(),
-            },
-            &LoggingConfig { level: "info".into(), log_actions: true, log_requests: true, ..Default::default() },
-        ))
+        Arc::new(SharedState::new(StaticInfo {
+            listen: String::new(),
+            started: std::time::Instant::now(),
+        }))
     }
 
     fn runtime_in(dir: &Path, cfg_enabled: bool) -> Arc<ProxyRuntime> {

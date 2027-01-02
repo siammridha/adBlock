@@ -54,7 +54,6 @@ pub trait DnsEventLog: Send + Sync {
     fn count(&self, metric: Metric, domain: &str);
     fn count_block(&self, metric: Metric, domain: &str);
     fn record_dns_error(&self, domain: &str, cause: &str);
-    fn log_actions(&self) -> bool;
     fn log_event(&self, kind: EventKind, message: String);
     fn record_dns(&self, record: DnsRecord);
 }
@@ -70,10 +69,6 @@ impl DnsEventLog for SharedState {
 
     fn record_dns_error(&self, domain: &str, cause: &str) {
         SharedState::record_dns_error(self, domain, cause);
-    }
-
-    fn log_actions(&self) -> bool {
-        SharedState::log_actions(self)
     }
 
     fn log_event(&self, kind: EventKind, message: String) {
@@ -485,12 +480,10 @@ impl DnsService {
             }
             plan::Verdict::Blocked { attribution } => {
                 self.state.count_block(Metric::DnsBlocked, &domain);
-                if self.state.log_actions() {
-                    self.state.log_event(
-                        EventKind::Blocked,
-                        format!("DNS {} {domain} — {attribution}", query.query_type()),
-                    );
-                }
+                self.state.log_event(
+                    EventKind::Blocked,
+                    format!("DNS {} {domain} — {attribution}", query.query_type()),
+                );
                 let resp = self.blocked_response(request, &query);
                 self.record(&log, &resp, RecordedAs::Blocked { attribution });
                 resp
@@ -677,7 +670,6 @@ mod tests {
 
     use crate::adblock::api::{with_store, MemoryListStore};
     use crate::adblock::api::AdblockConfig;
-    use crate::stats::api::LoggingConfig;
     use crate::stats::api::StaticInfo;
     use hickory_proto::op::OpCode;
     use hickory_proto::rr::rdata::svcb::{EchConfigList, SvcParamKey, SvcParamValue, SVCB};
@@ -687,13 +679,10 @@ mod tests {
     use std::str::FromStr;
 
     fn real_state() -> Arc<SharedState> {
-        Arc::new(SharedState::new(
-            StaticInfo {
-                listen: String::new(),
-                started: Instant::now(),
-            },
-            &LoggingConfig { level: "info".into(), log_actions: true, log_requests: true, ..Default::default() },
-        ))
+        Arc::new(SharedState::new(StaticInfo {
+            listen: String::new(),
+            started: Instant::now(),
+        }))
     }
 
     fn build_service(

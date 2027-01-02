@@ -163,7 +163,6 @@ impl Upstream for HttpClient {
 pub trait ProxyEventLog: Send + Sync {
     fn count(&self, metric: Metric, domain: &str);
     fn count_block(&self, metric: Metric, domain: &str);
-    fn log_actions(&self) -> bool;
     fn log_event(&self, kind: EventKind, message: String);
     fn record_forwarded(&self, facts: RequestFacts<'_>, status: u16, ech: bool) -> Box<dyn ExchangeHandle>;
     fn record_blocked(&self, facts: RequestFacts<'_>, blocked_by: &str) -> Box<dyn ExchangeHandle>;
@@ -186,10 +185,6 @@ impl ProxyEventLog for Arc<SharedState> {
 
     fn count_block(&self, metric: Metric, domain: &str) {
         SharedState::count_block(self, metric, domain);
-    }
-
-    fn log_actions(&self) -> bool {
-        SharedState::log_actions(self)
     }
 
     fn log_event(&self, kind: EventKind, message: String) {
@@ -390,9 +385,7 @@ impl Proxy {
         let state = &self.inner.state;
         state.count_block(Metric::Blocked, facts.host);
         let label = if facts.method == "CONNECT" { "CONNECT" } else { facts.req_type };
-        if state.log_actions() {
-            state.log_event(EventKind::Blocked, format!("{label}  {}  [{by}]", facts.url));
-        }
+        state.log_event(EventKind::Blocked, format!("{label}  {}  [{by}]", facts.url));
         state.record_blocked(facts, by);
     }
 
@@ -1000,7 +993,6 @@ mod tests {
     use crate::adblock::api::MemoryListStore;
     use crate::adblock::api::AdblockConfig;
     use crate::stats::api::CaptureStream;
-    use crate::stats::api::LoggingConfig;
     use crate::stats::api::StaticInfo;
     use hyper::StatusCode;
 
@@ -1137,18 +1129,10 @@ mod tests {
         client: Arc<dyn Upstream>,
         resolver: Arc<dyn Resolver>,
     ) -> (Proxy, Arc<SharedState>) {
-        let state = Arc::new(SharedState::new(
-            StaticInfo {
-                listen: String::new(),
-                started: std::time::Instant::now(),
-            },
-            &LoggingConfig {
-                level: "info".into(),
-                log_actions: true,
-                log_requests: true,
-                ..Default::default()
-            },
-        ));
+        let state = Arc::new(SharedState::new(StaticInfo {
+            listen: String::new(),
+            started: std::time::Instant::now(),
+        }));
         let ca = Arc::new(CertAuthority::generate().unwrap());
         let exclusions = Arc::new(ExclusionStore::load(
             std::path::PathBuf::from("/nonexistent-for-tests/excluded-domains.conf"),

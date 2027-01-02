@@ -230,7 +230,6 @@ mod tests {
     use crate::adblock::api::MemoryListStore;
     use crate::adblock::api::AdblockConfig;
     use crate::dns::DnsConfig;
-    use crate::stats::api::LoggingConfig;
     use crate::stats::api::{SharedState, StaticInfo};
     use std::path::Path;
 
@@ -252,13 +251,10 @@ mod tests {
         };
         let (adblock, _curation) =
             crate::adblock::api::with_store(&cfg, Arc::new(MemoryListStore::new())).unwrap();
-        let state = Arc::new(SharedState::new(
-            StaticInfo {
-                listen: String::new(),
-                started: std::time::Instant::now(),
-            },
-            &LoggingConfig { level: "info".into(), log_actions: true, log_requests: true, ..Default::default() },
-        ));
+        let state = Arc::new(SharedState::new(StaticInfo {
+            listen: String::new(),
+            started: std::time::Instant::now(),
+        }));
         let dns_cfg = DnsConfig::default();
         let service = DnsService::new(&dns_cfg, dir, adblock, state.clone()).unwrap();
         DnsRuntime::new(

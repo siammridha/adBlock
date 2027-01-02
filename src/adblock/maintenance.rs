@@ -148,7 +148,6 @@ mod tests {
     use super::*;
     use crate::adblock::MemoryListStore;
     use crate::adblock::AdblockConfig;
-    use crate::stats::api::LoggingConfig;
     use crate::stats::api::StaticInfo;
 
     struct CannedDownloader(std::result::Result<&'static str, &'static str>);
@@ -175,18 +174,10 @@ mod tests {
     }
 
     fn state() -> Arc<SharedState> {
-        Arc::new(SharedState::new(
-            StaticInfo {
-                listen: String::new(),
-                started: std::time::Instant::now(),
-            },
-            &LoggingConfig {
-                level: "info".into(),
-                log_actions: true,
-                log_requests: true,
-                ..Default::default()
-            },
-        ))
+        Arc::new(SharedState::new(StaticInfo {
+            listen: String::new(),
+            started: std::time::Instant::now(),
+        }))
     }
 
     #[tokio::test]

@@ -154,8 +154,6 @@ pub struct StaticInfo {
 pub struct SharedState {
     pub metrics: Metrics,
     pub history: History,
-    log_actions: bool,
-    log_requests: bool,
     ui: broadcast::Sender<UiMsg>,
     /// The seq of the next record. Kept locked until the record is on its way to
     /// the log and the dashboard, so both get records in seq order.
@@ -171,13 +169,11 @@ pub struct SharedState {
 }
 
 impl SharedState {
-    pub fn new(info: StaticInfo, logging: &LoggingConfig) -> Self {
+    pub fn new(info: StaticInfo) -> Self {
         let (ui, _) = broadcast::channel(1024);
         Self {
             metrics: Metrics::default(),
             history: History::new(),
-            log_actions: logging.log_actions,
-            log_requests: logging.log_requests,
             ui,
             next_seq: Mutex::new(1),
             errors: ErrorLog::memory(),
@@ -334,10 +330,6 @@ impl SharedState {
         self.history.reset();
     }
 
-    pub fn log_actions(&self) -> bool {
-        self.log_actions
-    }
-
     pub fn subscribe_ui(&self) -> broadcast::Receiver<UiMsg> {
         self.ui.subscribe()
     }
@@ -389,15 +381,14 @@ impl SharedState {
         self.recorder.start(filter)
     }
 
-    /// A request arrived. A capture takes it whatever the log settings and the
-    /// stats exclusions say.
+    /// A request arrived. A capture takes it whatever the stats exclusions say.
     pub fn capture(&self, facts: &CaptureFacts<'_>) -> Recording {
         self.recorder.capture(facts)
     }
 
     pub fn record_dns(&self, mut record: DnsRecord) {
         self.recorder.dns(&record);
-        if !self.log_requests || self.stats_excluded(&record.domain) {
+        if self.stats_excluded(&record.domain) {
             return;
         }
         let mut next_seq = self.next_seq.lock().expect("seq lock");
@@ -423,8 +414,7 @@ impl SharedState {
     }
 
     // Open a request record. The exchange stays inert (broadcasts nothing) when
-    // logging is off, or when nothing would consume the record — no live
-    // dashboard and no persistence.
+    // nothing would consume the record — no live dashboard and no persistence.
     fn begin(
         self: &Arc<Self>,
         kind: RequestKind,
@@ -435,7 +425,7 @@ impl SharedState {
     ) -> Exchange {
         let live = self.ui_connected();
         let persist = self.request_log.is_some();
-        if !self.log_requests || (!live && !persist) || self.stats_excluded(facts.host) {
+        if (!live && !persist) || self.stats_excluded(facts.host) {
             return Exchange { state: self.clone(), seq: 0, live: false };
         }
         let mut next_seq = self.next_seq.lock().expect("seq lock");
@@ -634,13 +624,7 @@ mod tests {
             listen: String::new(),
             started: Instant::now(),
         };
-        let logging = LoggingConfig {
-            level: "info".into(),
-            log_actions: true,
-            log_requests: true,
-            ..Default::default()
-        };
-        Arc::new(SharedState::new(info, &logging))
+        Arc::new(SharedState::new(info))
     }
 
     #[test]
@@ -817,13 +801,7 @@ mod tests {
             listen: String::new(),
             started: Instant::now(),
         };
-        let logging = LoggingConfig {
-            level: "info".into(),
-            log_actions: true,
-            log_requests: true,
-            ..Default::default()
-        };
-        Arc::new(SharedState::new(info, &logging).with_error_log(path.to_path_buf()))
+        Arc::new(SharedState::new(info).with_error_log(path.to_path_buf()))
     }
 
     #[test]
@@ -880,9 +858,7 @@ mod tests {
             listen: String::new(),
             started: Instant::now(),
         };
-        let logging =
-            LoggingConfig { level: "info".into(), log_actions: true, log_requests: true, ..Default::default() };
-        let s = Arc::new(SharedState::new(info, &logging).with_data_dir(&dir));
+        let s = Arc::new(SharedState::new(info).with_data_dir(&dir));
 
         s.record_forwarded(doc("https://kept.example/"), 200, false);
         s.record_dns(DnsRecord {
@@ -933,15 +909,13 @@ mod tests {
             listen: String::new(),
             started: Instant::now(),
         };
-        let logging =
-            LoggingConfig { level: "info".into(), log_actions: true, log_requests: true, ..Default::default() };
 
-        let s = Arc::new(SharedState::new(info(), &logging).with_data_dir(&dir));
+        let s = Arc::new(SharedState::new(info()).with_data_dir(&dir));
         let first_seq = s.record_forwarded(doc("https://one.example/"), 200, false).seq;
         s.flush_logs();
 
         // Restart: a fresh state over the same data dir.
-        let s2 = Arc::new(SharedState::new(info(), &logging).with_data_dir(&dir));
+        let s2 = Arc::new(SharedState::new(info()).with_data_dir(&dir));
         let second = s2.record_tunnel(
             RequestFacts {
                 method: "CONNECT",
@@ -963,9 +937,7 @@ mod tests {
             listen: String::new(),
             started: Instant::now(),
         };
-        let logging =
-            LoggingConfig { level: "info".into(), log_actions: true, log_requests: true, ..Default::default() };
-        let s = Arc::new(SharedState::new(info, &logging).with_data_dir(&dir));
+        let s = Arc::new(SharedState::new(info).with_data_dir(&dir));
         s.stats_exclusions().unwrap().add("noise.example").unwrap();
 
         // Counters skip the excluded host (and its subdomains) but keep the rest.
@@ -1033,9 +1005,7 @@ mod tests {
             listen: String::new(),
             started: Instant::now(),
         };
-        let logging =
-            LoggingConfig { level: "info".into(), log_actions: true, log_requests: true, ..Default::default() };
-        let s = SharedState::new(info, &logging).with_data_dir(&dir);
+        let s = SharedState::new(info).with_data_dir(&dir);
 
         let got = s.stats_settings();
         assert_eq!(got.retention_hours, Some(DEFAULT_RETENTION_HOURS));
@@ -1072,7 +1042,7 @@ mod tests {
             listen: String::new(),
             started: Instant::now(),
         };
-        let s2 = SharedState::new(info, &logging).with_data_dir(&dir);
+        let s2 = SharedState::new(info).with_data_dir(&dir);
         assert_eq!(s2.stats_settings().retention_hours, Some(48));
         assert_eq!(s2.stats_settings().log_rotate_hours, Some(168));
     }
@@ -1084,7 +1054,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("settings")).unwrap();
         std::fs::write(dir.join("settings/stats-settings.json"), r#"{"retention_hours":48"#).unwrap();
         let info = StaticInfo { listen: String::new(), started: Instant::now() };
-        let got = SharedState::new(info, &LoggingConfig::default())
+        let got = SharedState::new(info)
             .with_data_dir(&dir)
             .stats_settings();
         assert_eq!(got.retention_hours, Some(DEFAULT_RETENTION_HOURS));
@@ -1101,7 +1071,7 @@ mod tests {
             std::fs::write(logs.join(name), "{}\n").unwrap();
         }
         let info = StaticInfo { listen: String::new(), started: Instant::now() };
-        let _state = SharedState::new(info, &LoggingConfig::default()).with_data_dir(&dir);
+        let _state = SharedState::new(info).with_data_dir(&dir);
         assert!(logs.join("request-log.old.jsonl").exists());
         assert!(!logs.join("request-detail.jsonl").exists());
         assert!(!logs.join("request-detail.old.jsonl").exists());
@@ -1113,7 +1083,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let info = StaticInfo { listen: String::new(), started: Instant::now() };
         let s = Arc::new(
-            SharedState::new(info, &LoggingConfig::default()).with_data_dir(&dir),
+            SharedState::new(info).with_data_dir(&dir),
         );
         std::thread::scope(|scope| {
             for _ in 0..4 {
@@ -1135,12 +1105,9 @@ mod tests {
             listen: String::new(),
             started: Instant::now(),
         };
-        let s = Arc::new(SharedState::new(
-            info,
-            &LoggingConfig { level: "info".into(), log_actions: true, log_requests: false, ..Default::default() },
-        ));
-        let mut obs = s.observe();
+        let s = Arc::new(SharedState::new(info));
         let ex = s.record_forwarded(doc("https://a.example/"), 200, false);
+        let mut obs = s.observe();
         ex.injected("set-constant.js".into(), String::new());
         assert!(obs.records().is_empty());
         assert!(obs.injected().is_empty());

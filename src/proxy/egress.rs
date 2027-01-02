@@ -184,7 +184,7 @@ mod tests {
     use super::*;
     use crate::adblock::api::{with_store, AdblockConfig, MemoryListStore};
     use crate::dns::api::{DnsConfig, DnsService};
-    use crate::stats::api::{LoggingConfig, SharedState, StaticInfo};
+    use crate::stats::api::{SharedState, StaticInfo};
 
     #[test]
     fn proxy_config_parses_present_flags_only() {
@@ -209,18 +209,10 @@ mod tests {
             scriptlet_resources: PathBuf::new(),
         };
         let (adblock, _) = with_store(&adblock_cfg, Arc::new(MemoryListStore::new())).unwrap();
-        let state = Arc::new(SharedState::new(
-            StaticInfo {
-                listen: String::new(),
-                started: Instant::now(),
-            },
-            &LoggingConfig {
-                level: "info".into(),
-                log_actions: true,
-                log_requests: true,
-                ..Default::default()
-            },
-        ));
+        let state = Arc::new(SharedState::new(StaticInfo {
+            listen: String::new(),
+            started: Instant::now(),
+        }));
         let cfg = DnsConfig {
             upstreams: vec!["udp://127.0.0.1:1".into()],
             upstream_timeout_ms: 200,

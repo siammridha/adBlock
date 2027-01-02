@@ -76,7 +76,7 @@ async fn main() -> Result<()> {
         started: Instant::now(),
     };
     let state =
-        Arc::new(SharedState::new(info, &logging_cfg).with_data_dir(&logging_cfg.data_dir));
+        Arc::new(SharedState::new(info).with_data_dir(&logging_cfg.data_dir));
     adblock.set_stats(state.clone());
 
     tracing::info!(

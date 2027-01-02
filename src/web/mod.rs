@@ -440,7 +440,6 @@ mod tests {
     use crate::adblock::api::MemoryListStore;
     use crate::adblock::api::AdblockConfig;
     use crate::dns::api::DnsConfig;
-    use crate::stats::api::LoggingConfig;
     use crate::adblock::api::{BlocklistFetcher, Downloader};
     use crate::stats::api::StaticInfo;
 
@@ -473,13 +472,10 @@ mod tests {
         };
         let (adblock, curation) =
             crate::adblock::api::with_store(&cfg, Arc::new(MemoryListStore::new())).unwrap();
-        let state = Arc::new(SharedState::new(
-            StaticInfo {
-                listen: String::new(),
-                started: std::time::Instant::now(),
-            },
-            &LoggingConfig { level: "info".into(), log_actions: true, log_requests: true, ..Default::default() },
-        ));
+        let state = Arc::new(SharedState::new(StaticInfo {
+            listen: String::new(),
+            started: std::time::Instant::now(),
+        }));
         let exclusions = Arc::new(ExclusionStore::load(std::path::PathBuf::from(
             "/nonexistent-for-tests/excluded-domains.conf",
         )));
