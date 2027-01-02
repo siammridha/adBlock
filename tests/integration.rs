@@ -27,8 +27,7 @@ fn parts(rules: &[&str]) -> (Arc<AdBlocker>, Arc<ListCuration>) {
 #[test]
 fn unparseable_listen_addrs_fail_validation() {
     // Proxy owns its listen address and validates it.
-    let mut cfg = ServerConfig::default();
-    cfg.listen = "not-an-addr".into();
+    let cfg = ServerConfig { listen: "not-an-addr".into(), ..Default::default() };
     assert!(cfg.validate().is_err());
 
     let cfg = ServerConfig::default();

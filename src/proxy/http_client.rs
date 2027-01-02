@@ -1,118 +1,26 @@
-//! The proxy's upstream HTTP client: per-host connection pooling, HTTP/1.1 or
-//! HTTP/2 (whichever ALPN picks), a Chrome-like TLS handshake, optional ECH,
-//! and egress-policy-aware dialing.
+//! The proxy's upstream HTTP client: finds or opens a connection to a site, by
+//! the egress policy, and sends the request on it.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use hyper::body::Incoming;
 use hyper::{Request, Response};
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
 use super::body::Upload;
 use super::egress::EgressPolicy;
+use super::handshake::{handshake, negotiated, BoxError, Dialed, H2Conn};
+use super::pool::{Pool, PoolKey, Waiting, FRESH, IDLE_TIMEOUT};
 use super::target::bare_host;
-
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
-type Sender = hyper::client::conn::http1::SendRequest<Upload>;
-type H2Sender = hyper::client::conn::http2::SendRequest<Upload>;
-/// A connection, and whether ECH was used to open it.
-type H2Conn = (H2Sender, bool);
-type PoolKey = (String, u16, bool);
-
-enum Dialed {
-    H1(Sender),
-    H2(H2Sender),
-}
-
-/// A connection that can wait in the pool between requests.
-trait Idle {
-    fn is_live(&self) -> bool;
-}
-
-/// A sender, and whether its handshake used ECH.
-impl Idle for (Sender, bool) {
-    fn is_live(&self) -> bool {
-        !self.0.is_closed()
-    }
-}
-
-impl Idle for H2Conn {
-    fn is_live(&self) -> bool {
-        !self.0.is_closed()
-    }
-}
-
-struct Waiting<C> {
-    conn: C,
-    since: Instant,
-}
-
-impl<C: Idle> Waiting<C> {
-    fn new(conn: C) -> Self {
-        Self { conn, since: Instant::now() }
-    }
-
-    fn usable(&self) -> bool {
-        self.conn.is_live() && self.since.elapsed() < IDLE_TIMEOUT
-    }
-}
-
-struct Pool<C = (Sender, bool)> {
-    idle: Mutex<HashMap<PoolKey, Vec<Waiting<C>>>>,
-}
-
-const MAX_IDLE_PER_HOST: usize = 8;
-const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-/// The longest wait after which a connection is still used for a request that can't
-/// be sent twice. Servers close connections left idle for longer than this.
-const FRESH: Duration = Duration::from_secs(2);
-
-impl<C: Idle> Pool<C> {
-    fn new() -> Self {
-        Self { idle: Mutex::new(HashMap::new()) }
-    }
-
-    /// The newest connection that still works, unless it waited `max_idle` or longer.
-    fn checkout(&self, key: &PoolKey, max_idle: Duration) -> Option<C> {
-        let mut idle = self.idle.lock().expect("pool lock");
-        let v = idle.get_mut(key)?;
-        if v.last()?.since.elapsed() >= max_idle {
-            return None;
-        }
-        std::iter::from_fn(|| v.pop()).find(Waiting::usable).map(|w| w.conn)
-    }
-
-    fn park(&self, key: PoolKey, conn: C) {
-        let mut idle = self.idle.lock().expect("pool lock");
-        idle.retain(|_, v| {
-            v.retain(Waiting::usable);
-            !v.is_empty()
-        });
-        let v = idle.entry(key).or_default();
-        if v.len() < MAX_IDLE_PER_HOST {
-            v.push(Waiting::new(conn));
-        }
-    }
-}
-
-impl Pool {
-    fn park_when_ready(self: &Arc<Self>, key: PoolKey, mut sender: Sender, ech: bool) {
-        let pool = Arc::clone(self);
-        tokio::spawn(async move {
-            if sender.ready().await.is_ok() && !sender.is_closed() {
-                pool.park(key, (sender, ech));
-            }
-        });
-    }
-}
+use super::upstream_tls::{
+    alpn, client_config_with_extra_roots, default_client_config, ech_client_config,
+};
 
 fn replay_or_surface(
     mut e: hyper::client::conn::TrySendError<Request<Upload>>,
@@ -400,90 +308,6 @@ fn is_this_machine(tcp: &TcpStream) -> std::io::Result<bool> {
     Ok(ip.is_loopback() || ip == tcp.local_addr()?.ip().to_canonical())
 }
 
-struct IgnoreTlsCloseNotify<S>(S);
-
-impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for IgnoreTlsCloseNotify<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        match Pin::new(&mut self.0).poll_read(cx, buf) {
-            Poll::Ready(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                Poll::Ready(Ok(()))
-            }
-            other => other,
-        }
-    }
-}
-
-impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for IgnoreTlsCloseNotify<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[std::io::IoSlice<'_>],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.0.is_write_vectored()
-    }
-}
-
-/// Speak whichever protocol ALPN settled on.
-async fn negotiated(
-    stream: tokio_rustls::client::TlsStream<TcpStream>,
-) -> std::result::Result<Dialed, BoxError> {
-    let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
-    let io = TokioIo::new(IgnoreTlsCloseNotify(stream));
-    Ok(if h2 { Dialed::H2(handshake_h2(io).await?) } else { Dialed::H1(handshake(io).await?) })
-}
-
-async fn handshake_h2<S>(io: TokioIo<S>) -> std::result::Result<H2Sender, BoxError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    // Chrome's SETTINGS: 64 KiB header table, 6 MiB stream window, 256 KiB
-    // header list, no max frame size, and a 15 MiB connection window.
-    let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
-        .header_table_size(65_536)
-        .max_frame_size(None)
-        .initial_stream_window_size(6_291_456)
-        .initial_connection_window_size(15_728_640)
-        .max_header_list_size(262_144)
-        // Every request to a site shares this connection. Without the pings one
-        // that died silently would hang them all.
-        .timer(TokioTimer::new())
-        .keep_alive_interval(Duration::from_secs(30))
-        .keep_alive_timeout(Duration::from_secs(10))
-        .keep_alive_while_idle(true)
-        .handshake(io)
-        .await?;
-    tokio::spawn(async move {
-        if let Err(e) = conn.await {
-            tracing::debug!(error = %e, "upstream h2 conn error");
-        }
-    });
-    Ok(sender)
-}
-
 /// HTTP/2 carries the target in `:scheme` and `:authority`, not in a `Host`
 /// header, so the origin-form request becomes absolute-form and loses `Host`.
 fn h2_request(req: Request<Upload>, host: &str, port: u16) -> Request<Upload> {
@@ -499,19 +323,6 @@ fn h2_request(req: Request<Upload>, host: &str, port: u16) -> Request<Upload> {
     }
     parts.version = hyper::Version::HTTP_2;
     Request::from_parts(parts, body)
-}
-
-async fn handshake<S>(io: TokioIo<S>) -> std::result::Result<Sender, BoxError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let (sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-    tokio::spawn(async move {
-        if let Err(e) = conn.with_upgrades().await {
-            tracing::debug!(error = %e, "upstream conn error");
-        }
-    });
-    Ok(sender)
 }
 
 /// A copy to send if the connection closes before an answer. `None` when it must
@@ -540,133 +351,10 @@ fn to_origin_form<B>(req: Request<B>) -> Request<B> {
     Request::from_parts(parts, body)
 }
 
-pub fn default_client_config() -> Arc<rustls::ClientConfig> {
-    use std::sync::OnceLock;
-    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| build_client_config(root_store()))
-        .clone()
-}
-
-/// File under the proxy's certs dir holding extra upstream root CAs to trust,
-/// beyond the OS and webpki bundles. It is a PEM bundle (one or more certs); we
-/// ship Apple's roots there because Apple runs its own trust program and its
-/// private server-auth CAs (which sign hosts like init.ess.apple.com and
-/// gdmf.apple.com) are not in the public bundles. Without them those upstreams
-/// fail with UnknownIssuer.
-const EXTRA_ROOTS_FILE: &str = "upstream-roots.pem";
-
-/// Client config whose upstream trust store is the defaults plus any extra roots
-/// found in `certs_dir` (see [`EXTRA_ROOTS_FILE`]). A missing file is not an
-/// error — verification just falls back to the default roots.
-pub fn client_config_with_extra_roots(certs_dir: &std::path::Path) -> Arc<rustls::ClientConfig> {
-    let mut roots = (*root_store()).clone();
-
-    let path = certs_dir.join(EXTRA_ROOTS_FILE);
-    match std::fs::read(&path) {
-        Ok(pem) => {
-            let mut added = 0usize;
-            for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
-                match cert.map_err(|e| e.to_string()).and_then(|c| {
-                    roots.add(c).map_err(|e| e.to_string())
-                }) {
-                    Ok(()) => added += 1,
-                    Err(e) => tracing::warn!(path = %path.display(), error = %e, "adding extra upstream root"),
-                }
-            }
-            tracing::info!(path = %path.display(), extra_added = added, "loaded extra upstream roots");
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            tracing::info!(path = %path.display(), "no extra upstream roots file; using defaults");
-        }
-        Err(e) => tracing::warn!(path = %path.display(), error = %e, "reading extra upstream roots"),
-    }
-
-    build_client_config(Arc::new(roots))
-}
-
-fn build_client_config(roots: Arc<rustls::RootCertStore>) -> Arc<rustls::ClientConfig> {
-    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(roots, chrome_provider())
-        .build()
-        .expect("root store is non-empty (webpki bundle is compiled in)");
-    let mut config = rustls::ClientConfig::builder_with_provider(chrome_provider())
-        .with_safe_default_protocol_versions()
-        .expect("the provider supports the default protocol versions")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(IssuerLoggingVerifier { inner: verifier }))
-        .with_no_client_auth();
-    config.alpn_protocols = alpn(false);
-    Arc::new(config)
-}
-
-fn alpn(h1_only: bool) -> Vec<Vec<u8>> {
-    let all: &[&[u8]] = if h1_only { &[b"http/1.1"] } else { &[b"h2", b"http/1.1"] };
-    all.iter().map(|p| p.to_vec()).collect()
-}
-
 fn is_websocket_upgrade<B>(req: &Request<B>) -> bool {
     req.headers()
         .get(hyper::header::UPGRADE)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
-}
-
-/// The crypto provider with its suites and key-exchange groups in Chrome's
-/// order, so the ClientHello reads like a browser's. rustls has no CBC or
-/// RSA-key-exchange suites, GREASE or ALPS, so it is close but not identical.
-fn chrome_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    use rustls::crypto::aws_lc_rs::{cipher_suite as cs, kx_group as kx};
-    use std::sync::OnceLock;
-
-    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
-    PROVIDER
-        .get_or_init(|| {
-            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-            provider.cipher_suites = vec![
-                cs::TLS13_AES_128_GCM_SHA256,
-                cs::TLS13_AES_256_GCM_SHA384,
-                cs::TLS13_CHACHA20_POLY1305_SHA256,
-                cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-                cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-                cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-                cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-                cs::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-                cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-            ];
-            provider.kx_groups = vec![kx::X25519MLKEM768, kx::X25519, kx::SECP256R1, kx::SECP384R1];
-            Arc::new(provider)
-        })
-        .clone()
-}
-
-fn root_store() -> Arc<rustls::RootCertStore> {
-    use std::sync::OnceLock;
-    static ROOTS: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
-    ROOTS
-        .get_or_init(|| {
-            let mut roots = rustls::RootCertStore::empty();
-            let native = rustls_native_certs::load_native_certs();
-            for e in &native.errors {
-                tracing::warn!(error = %e, "reading a native root cert");
-            }
-            let (mut added, mut skipped) = (0usize, 0usize);
-            for cert in native.certs {
-                match roots.add(cert) {
-                    Ok(()) => added += 1,
-                    Err(_) => skipped += 1,
-                }
-            }
-            let before = roots.len();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            tracing::info!(
-                native_added = added,
-                native_skipped = skipped,
-                webpki_added = roots.len() - before,
-                total = roots.len(),
-                "upstream TLS root store built",
-            );
-            Arc::new(roots)
-        })
-        .clone()
 }
 
 async fn ech_connect(
@@ -687,153 +375,16 @@ async fn ech_connect(
     Ok((negotiated(stream).await?, accepted))
 }
 
-fn ech_client_config(
-    list: &[u8],
-    h1_only: bool,
-) -> std::result::Result<Arc<rustls::ClientConfig>, BoxError> {
-    use rustls::client::{EchConfig, EchMode};
-
-    let ech = EchConfig::new(
-        rustls::pki_types::EchConfigListBytes::from(list.to_vec()),
-        rustls::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES,
-    )
-    .map_err(|e| format!("no usable ECH config: {e}"))?;
-
-    let mut config = rustls::ClientConfig::builder_with_provider(chrome_provider())
-        .with_ech(EchMode::Enable(ech))
-        .map_err(|e| format!("enabling ECH: {e}"))?
-        .with_root_certificates(root_store())
-        .with_no_client_auth();
-    config.alpn_protocols = alpn(h1_only);
-    Ok(Arc::new(config))
-}
-
-#[derive(Debug)]
-struct IssuerLoggingVerifier {
-    inner: Arc<rustls::client::WebPkiServerVerifier>,
-}
-
-impl rustls::client::danger::ServerCertVerifier for IssuerLoggingVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &rustls::pki_types::CertificateDer<'_>,
-        intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        server_name: &rustls::pki_types::ServerName<'_>,
-        ocsp_response: &[u8],
-        now: rustls::pki_types::UnixTime,
-    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        self.inner
-            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
-            .map_err(|e| {
-                let (subject, issuer) = match x509_parser::parse_x509_certificate(end_entity) {
-                    Ok((_, cert)) => (cert.subject().to_string(), cert.issuer().to_string()),
-                    Err(_) => ("<unparseable>".into(), "<unparseable>".into()),
-                };
-                tracing::warn!(
-                    server = %server_name.to_str(),
-                    %subject,
-                    %issuer,
-                    intermediates = intermediates.len(),
-                    error = %e,
-                    "upstream certificate rejected",
-                );
-                if issuer.contains("proxy Root CA") {
-                    rustls::Error::General(format!(
-                        "proxy loop: connection to {} came back to proxy itself \
-                         (cert issued by {issuer}); a system/Docker proxy is routing \
-                         our egress back through us",
-                        server_name.to_str(),
-                    ))
-                } else {
-                    e
-                }
-            })
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls12_signature(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls13_signature(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        use rustls::SignatureScheme as S;
-        let supported = self.inner.supported_verify_schemes();
-        [
-            S::ECDSA_NISTP256_SHA256,
-            S::RSA_PSS_SHA256,
-            S::RSA_PKCS1_SHA256,
-            S::ECDSA_NISTP384_SHA384,
-            S::RSA_PSS_SHA384,
-            S::RSA_PKCS1_SHA384,
-            S::RSA_PSS_SHA512,
-            S::RSA_PKCS1_SHA512,
-        ]
-        .into_iter()
-        .filter(|s| supported.contains(s))
-        .collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::handshake::handshake_h2;
+    use crate::proxy::upstream_tls::chrome_provider;
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use hyper::Method;
+    use hyper_util::rt::TokioExecutor;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    struct FakeConn {
-        id: u32,
-        live: bool,
-    }
-
-    impl Idle for FakeConn {
-        fn is_live(&self) -> bool {
-            self.live
-        }
-    }
-
-    fn key() -> PoolKey {
-        ("h.example".into(), 443, true)
-    }
-
-    #[test]
-    fn checkout_is_newest_first_and_skips_closed_connections() {
-        let pool: Pool<FakeConn> = Pool::new();
-        for (id, live) in [(1, true), (2, true), (3, false)] {
-            pool.park(key(), FakeConn { id, live });
-        }
-        assert_eq!(pool.checkout(&key(), IDLE_TIMEOUT).unwrap().id, 2);
-        assert_eq!(pool.checkout(&key(), IDLE_TIMEOUT).unwrap().id, 1);
-        assert!(pool.checkout(&key(), IDLE_TIMEOUT).is_none());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn idle_connections_expire_and_take_their_site_with_them() {
-        let pool: Pool<FakeConn> = Pool::new();
-        pool.park(key(), FakeConn { id: 1, live: true });
-        tokio::time::advance(FRESH).await;
-        assert!(pool.checkout(&key(), FRESH).is_none(), "too old for a POST");
-        assert_eq!(pool.checkout(&key(), IDLE_TIMEOUT).unwrap().id, 1);
-
-        pool.park(key(), FakeConn { id: 2, live: true });
-        tokio::time::advance(IDLE_TIMEOUT).await;
-        pool.park(("other.example".into(), 443, true), FakeConn { id: 3, live: true });
-        assert_eq!(pool.idle.lock().unwrap().len(), 1);
-    }
 
     #[tokio::test(start_paused = true)]
     async fn a_silent_h2_connection_is_given_up() {
@@ -890,19 +441,6 @@ mod tests {
         assert!(!server.await.unwrap(), "no second connection");
     }
 
-    #[test]
-    fn park_caps_idle_connections_per_host() {
-        let pool: Pool<FakeConn> = Pool::new();
-        for i in 0..2 * MAX_IDLE_PER_HOST as u32 {
-            pool.park(key(), FakeConn { id: i, live: true });
-        }
-        let mut count = 0;
-        while pool.checkout(&key(), IDLE_TIMEOUT).is_some() {
-            count += 1;
-        }
-        assert_eq!(count, MAX_IDLE_PER_HOST);
-    }
-
     #[tokio::test]
     async fn pooled_send_replays_when_the_server_closed_the_idle_connection() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -946,20 +484,6 @@ mod tests {
         let (resp, _) = client.send(req(), "127.0.0.1", addr.port(), false).await.unwrap();
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], b"ok", "the request must be replayed on a fresh connection");
-    }
-
-    #[test]
-    fn the_handshake_offers_chrome_ordered_suites_groups_and_alpn() {
-        let provider = chrome_provider();
-        assert_eq!(
-            provider.cipher_suites[0].suite(),
-            rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
-        );
-        assert_eq!(
-            provider.kx_groups[0].name(),
-            rustls::NamedGroup::X25519MLKEM768,
-        );
-        assert_eq!(default_client_config().alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
     }
 
     #[tokio::test]
