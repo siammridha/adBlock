@@ -24,11 +24,35 @@ static BLUR_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
 /// of the page, and a page carrying ads is never this big.
 pub(crate) const MAX_EDIT_BYTES: usize = 4 * 1024 * 1024;
 
-/// The response headers an inline script of ours cannot run under.
-pub(crate) const CSP_HEADERS: [&str; 2] = [
-    "content-security-policy",
-    "content-security-policy-report-only",
-];
+/// Take away the site's own policy, which an inline script of ours cannot run
+/// under, except for two parts that do not stop one: who may put this page in a
+/// frame, and the sandbox. A sandbox without `allow-scripts` does stop ours, but
+/// it stops the page's scripts too, and a site uses one for files it does not
+/// trust.
+pub(crate) fn loosen_csp(headers: &mut hyper::HeaderMap) {
+    use hyper::header::{HeaderValue, CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY_REPORT_ONLY};
+    let keeps = |directive: &&str| {
+        let name = directive.split_ascii_whitespace().next().unwrap_or("");
+        name.eq_ignore_ascii_case("frame-ancestors") || name.eq_ignore_ascii_case("sandbox")
+    };
+    let kept: Vec<HeaderValue> = headers
+        .get_all(CONTENT_SECURITY_POLICY)
+        .iter()
+        .flat_map(|v| {
+            String::from_utf8_lossy(v.as_bytes())
+                .split(',')
+                .map(|policy| policy.split(';').map(str::trim).filter(keeps).collect::<Vec<_>>().join("; "))
+                .collect::<Vec<_>>()
+        })
+        .filter(|policy| !policy.is_empty())
+        .filter_map(|policy| HeaderValue::from_str(&policy).ok())
+        .collect();
+    headers.remove(CONTENT_SECURITY_POLICY);
+    headers.remove(CONTENT_SECURITY_POLICY_REPORT_ONLY);
+    for policy in kept {
+        headers.append(CONTENT_SECURITY_POLICY, policy);
+    }
+}
 
 /// The live-DOM cosmetic script. Nothing in it varies from page to page — it
 /// asks the page's own origin — so it is built once.
@@ -117,11 +141,13 @@ pub(crate) fn blur_preload_css(on: &super::settings::DecisionSettings) -> String
 /// be read lifts that. Only ever done while the blur is on, only for pictures,
 /// and never over a permission the server already granted — its own header is
 /// left exactly as it sent it, so a site relying on a narrower one keeps
-/// working. The read this allows is credential-free, so it exposes nothing a
-/// page could not have fetched for itself.
-pub(crate) fn allow_pixel_read(headers: &mut hyper::HeaderMap) {
+/// working. Any page may then read the picture, without the visitor's cookies.
+/// For a picture on the internet that is nothing new, as the page's own server
+/// could fetch it. It could not fetch one from the visitor's own network, so those
+/// are left as they are.
+pub(crate) fn allow_pixel_read(url: &str, headers: &mut hyper::HeaderMap) {
     const ALLOW_ORIGIN: &str = "access-control-allow-origin";
-    if headers.contains_key(ALLOW_ORIGIN) {
+    if on_private_network(url) || headers.contains_key(ALLOW_ORIGIN) {
         return;
     }
     let is_picture = headers
@@ -138,6 +164,41 @@ pub(crate) fn allow_pixel_read(headers: &mut hyper::HeaderMap) {
     );
 }
 
+/// Whether an address is in the visitor's own network, as far as its host shows. A
+/// public name can still lead to a private address; only the caller's DNS lookup
+/// would tell.
+fn on_private_network(url: &str) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+    let private_v4 = |ip: Ipv4Addr| {
+        // 100.64.0.0/10 is for devices behind a provider's or a VPN's own network.
+        let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
+        ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || shared
+    };
+    let Ok(uri) = url.parse::<hyper::Uri>() else { return true };
+    let host = uri.host().unwrap_or("").trim_end_matches('.').to_ascii_lowercase();
+    match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => private_v4(ip),
+        Ok(IpAddr::V6(ip)) => match ip.to_ipv4_mapped() {
+            Some(ip) => private_v4(ip),
+            None => {
+                ip.is_loopback() || ip.is_unspecified() || ip.is_unique_local() || ip.is_unicast_link_local()
+            }
+        },
+        Err(_) => {
+            !host.contains('.')
+                || [".localhost", ".local", ".localdomain", ".lan", ".home", ".internal", ".home.arpa"]
+                    .iter()
+                    .any(|end| host.ends_with(end))
+        }
+    }
+}
+
+/// A successful answer with all of the body. 206 is a part of it, and changing its
+/// length would put it in the wrong place.
+fn is_whole(status: u16) -> bool {
+    (200..300).contains(&status) && status != 206
+}
+
 /// Whether a response is one we can rewrite at all: a successful, uncompressed
 /// HTML page. Anything else is forwarded as it arrived.
 pub(crate) fn response_is_editable(status: u16, headers: &hyper::HeaderMap) -> bool {
@@ -150,7 +211,7 @@ pub(crate) fn response_is_editable(status: u16, headers: &hyper::HeaderMap) -> b
         .unwrap_or("")
         .trim()
         .eq_ignore_ascii_case("text/html");
-    (200..300).contains(&status) && is_html && !headers.contains_key(hyper::header::CONTENT_ENCODING)
+    is_whole(status) && is_html && !headers.contains_key(hyper::header::CONTENT_ENCODING)
 }
 
 /// Above this, an image is forwarded unlooked-at rather than buffered: the
@@ -186,7 +247,7 @@ pub(crate) fn response_is_image(headers: &hyper::HeaderMap) -> bool {
 /// else is forwarded as it arrived.
 pub(crate) fn response_is_blurrable_image(status: u16, headers: &hyper::HeaderMap) -> bool {
     if !response_is_image(headers)
-        || !(200..300).contains(&status)
+        || !is_whole(status)
         || headers.contains_key(hyper::header::CONTENT_ENCODING)
     {
         return false;
@@ -226,41 +287,78 @@ pub(crate) fn inject_into_html(html: &[u8], css: &str, script: &str) -> Option<V
         format!("<script>try{{\n{script}\n}}catch(e){{}}document.currentScript.remove()</script>")
     });
 
+    // A page may leave its <head> tag out. Nothing goes before the doctype, or the
+    // browser would show the page by its rules for very old ones.
+    let start = ["head", "html", "!doctype"]
+        .iter()
+        .find_map(|name| find_tag(html, name, 0))
+        .map_or(0, |tag| tag.end);
+    let style_at = ["/head", "/body"]
+        .iter()
+        .find_map(|name| find_tag(html, name, start))
+        .map_or(start, |tag| tag.start);
+
     let mut out: Vec<u8> = Vec::with_capacity(html.len() + 256);
-    let mut cursor = 0usize;
-
-    if let Some(tag) = script_tag {
-        let after_head =
-            find_ascii(html, b"<head", 0).and_then(|h| find_ascii(html, b">", h).map(|g| g + 1));
-        match after_head {
-            Some(p) => {
-                out.extend_from_slice(&html[..p]);
-                out.extend_from_slice(tag.as_bytes());
-                cursor = p;
-            }
-            None => out.extend_from_slice(tag.as_bytes()),
-        }
-    }
-
-    if let Some(style) = style {
-        let pos = find_ascii(html, b"</head>", cursor)
-            .or_else(|| find_ascii(html, b"</body>", cursor));
-        match pos {
-            Some(p) => {
-                out.extend_from_slice(&html[cursor..p]);
-                out.extend_from_slice(style.as_bytes());
-                cursor = p;
-            }
-            None => out.extend_from_slice(style.as_bytes()),
-        }
-    }
-
-    out.extend_from_slice(&html[cursor..]);
+    out.extend_from_slice(&html[..start]);
+    out.extend_from_slice(script_tag.unwrap_or_default().as_bytes());
+    out.extend_from_slice(&html[start..style_at]);
+    out.extend_from_slice(style.unwrap_or_default().as_bytes());
+    out.extend_from_slice(&html[style_at..]);
     Some(out)
 }
 
-/// Case-insensitive search for an ASCII needle in raw page bytes, starting at
-/// `from`.
+/// The next tag of this name, `/head` being the one that closes `head`. Text that
+/// only looks like a tag, in a comment, a script or the like, is skipped.
+fn find_tag(html: &[u8], name: &str, from: usize) -> Option<std::ops::Range<usize>> {
+    let mut at = from;
+    loop {
+        at += html.get(at..)?.iter().position(|b| *b == b'<')?;
+        if html[at..].starts_with(b"<!--") {
+            at = find_ascii(html, b"-->", at + 2)? + 3;
+            continue;
+        }
+        let rest = &html[at + 1..];
+        let len = rest
+            .iter()
+            .enumerate()
+            .position(|(i, b)| b.is_ascii_whitespace() || *b == b'>' || (*b == b'/' && i > 0))?;
+        if !rest[..len].iter().any(u8::is_ascii_alphabetic) {
+            at += 1;
+            continue;
+        }
+        let end = tag_end(html, at + 1 + len)?;
+        let found = &rest[..len];
+        if found.eq_ignore_ascii_case(name.as_bytes()) {
+            return Some(at..end);
+        }
+        let text_only = ["script", "style", "title", "textarea"]
+            .iter()
+            .find(|name| found.eq_ignore_ascii_case(name.as_bytes()));
+        at = match text_only {
+            Some(name) => find_ascii(html, format!("</{name}").as_bytes(), end)?,
+            None => end,
+        };
+    }
+}
+
+/// Just past the `>` that ends a tag. One inside a quoted value does not.
+fn tag_end(html: &[u8], from: usize) -> Option<usize> {
+    let (mut quote, mut before) = (None, b' ');
+    for (i, &b) in html.get(from..)?.iter().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'>' => return Some(from + i + 1),
+            None if before == b'=' && (b == b'"' || b == b'\'') => quote = Some(b),
+            None => {}
+        }
+        if !b.is_ascii_whitespace() {
+            before = b;
+        }
+    }
+    None
+}
+
 /// The script, with what would end its tag or hide the end of it written another
 /// way. Both mean the same as before inside a string, which is where a filter
 /// list's text goes.
@@ -277,6 +375,8 @@ fn script_text(script: &str) -> String {
     out
 }
 
+/// Case-insensitive search for an ASCII needle in raw page bytes, starting at
+/// `from`.
 fn find_ascii(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     haystack
         .get(from..)?
@@ -879,7 +979,7 @@ mod tests {
     fn pixels_are_only_opened_up_for_pictures_the_server_did_not_speak_for() {
         let allow = |pairs: &[(&str, &str)]| {
             let mut h = headers(pairs);
-            allow_pixel_read(&mut h);
+            allow_pixel_read("https://cdn.example/a", &mut h);
             h.get("access-control-allow-origin").map(|v| v.to_str().unwrap().to_string())
         };
         assert_eq!(allow(&[("content-type", "image/jpeg")]).as_deref(), Some("*"));
@@ -892,6 +992,64 @@ mod tests {
             Some("https://a.example"),
             "the server's own permission is never widened"
         );
+    }
+
+    #[test]
+    fn pictures_in_the_visitors_own_network_stay_closed() {
+        let opened = |host: &str| {
+            let mut h = headers(&[("content-type", "image/jpeg")]);
+            allow_pixel_read(&format!("http://{host}/a.jpg"), &mut h);
+            h.contains_key("access-control-allow-origin")
+        };
+        for host in [
+            "192.168.1.1", "10.0.0.5:8080", "172.16.0.1", "127.0.0.1", "169.254.1.1", "100.64.0.1",
+            "[::1]", "[fd00::1]:81", "[fe80::1]", "[::ffff:192.168.1.1]",
+            "localhost", "router", "camera.local", "nas.LAN", "printer.home.arpa.",
+        ] {
+            assert!(!opened(host), "{host}");
+        }
+        for host in ["8.8.8.8", "100.128.0.1", "[2606:4700::1111]", "cdn.example", "local.example"] {
+            assert!(opened(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn framing_rules_and_the_sandbox_outlive_the_rest_of_the_policy() {
+        let mut h = headers(&[("content-security-policy-report-only", "frame-ancestors 'none'")]);
+        for policy in [
+            "default-src 'self'; Frame-Ancestors 'self' https://a.example; script-src 'none'",
+            "sandbox allow-scripts; img-src *, frame-ancestors 'none'",
+            "script-src 'self'",
+        ] {
+            h.append("content-security-policy", policy.parse().unwrap());
+        }
+        loosen_csp(&mut h);
+        let left: Vec<_> = h.get_all("content-security-policy").iter().collect();
+        assert_eq!(
+            left,
+            ["Frame-Ancestors 'self' https://a.example", "sandbox allow-scripts", "frame-ancestors 'none'"]
+        );
+        assert!(!h.contains_key("content-security-policy-report-only"));
+    }
+
+    #[test]
+    fn only_real_tags_decide_where_things_go() {
+        let put = |page: &str| {
+            let out = inject_into_html(page.as_bytes(), "c", "j()").unwrap();
+            let s = String::from_utf8(out).unwrap();
+            let (js, css) = (s.find("<script>try").unwrap(), s.find("<style type").unwrap());
+            let style_len = s[css..].find("</style>").unwrap() + 8;
+            let script_len = s[js..].find("</script>").unwrap() + 9;
+            (s[..js].to_string(), s[js + script_len..css].to_string(), s[css + style_len..].to_string())
+        };
+        let is = |a: &str, b: &str, c: &str| {
+            assert_eq!(put(&[a, b, c].concat()), (a.to_string(), b.to_string(), c.to_string()));
+        };
+        is("<html>", "<body><header>x</header>", "</body></html>");
+        is("<!-- <head> --><head data-x='a>b'>", "<script>'</head>'</script>", "</head><body></body>");
+        is("<HEAD\n>", "<title></head></title><!-- </head> -->", "</HEAD>");
+        is("<!doctype html>", "<p>a < b</p>", "</body>");
+        is("<html>", "", "<script>never closed </head>");
     }
 
     #[test]
@@ -920,6 +1078,8 @@ mod tests {
             &headers(&[("content-type", "text/html"), ("content-encoding", "gzip")])
         ));
         assert!(!response_is_editable(200, &headers(&[("content-type", "application/json")])));
+        let part = headers(&[("content-type", "text/html")]);
+        assert!(!response_is_editable(206, &part), "a part of a page");
         assert!(!response_is_editable(404, &headers(&[("content-type", "text/html")])));
     }
 

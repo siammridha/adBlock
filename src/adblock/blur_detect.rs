@@ -13,7 +13,6 @@ use ort::value::Tensor;
 use std::sync::{Arc, Mutex};
 
 use super::hangup::Hangup;
-use super::picture;
 
 const MODEL_SIZE: u32 = 640;
 const CLASSES: [&str; 4] = ["woman", "man", "girl", "person"];
@@ -116,13 +115,12 @@ impl BlurModel {
     /// it ends the run early; either way the answer is an error.
     pub(crate) fn detect(
         &self,
-        image_bytes: &[u8],
+        img: &DynamicImage,
         score_threshold: f32,
         hangup: &Hangup,
     ) -> Result<Vec<Detection>, String> {
-        let img = picture::open(image_bytes)?;
         let (w, h) = img.dimensions();
-        let (input, scale) = letterbox(&img);
+        let (input, scale) = letterbox(img);
         let tensor = Tensor::from_array(([1usize, MODEL_SIZE as usize, MODEL_SIZE as usize, 3usize], input))
             .map_err(|e| e.to_string())?;
         let mut session = self.session.lock().map_err(|_| "model session mutex poisoned".to_string())?;
@@ -273,13 +271,12 @@ fn encode_jpeg(img: &image::RgbImage) -> Result<Vec<u8>, String> {
 
 /// Blur mode "whole blur": the entire picture, softened.
 pub(crate) fn blur_whole(
-    image_bytes: &[u8],
+    img: &DynamicImage,
     radius: u32,
     gray: bool,
     hangup: &Hangup,
 ) -> Result<Vec<u8>, String> {
-    let img = picture::open(image_bytes)?;
-    let soft = soften(&img, radius, gray);
+    let soft = soften(img, radius, gray);
     check_line(hangup)?;
     encode_jpeg(&soft)
 }
@@ -298,15 +295,14 @@ fn check_line(hangup: &Hangup) -> Result<(), String> {
 /// would otherwise sample past it into nothing. Same approach as
 /// blur_runtime.js's `dataUrl`.
 pub(crate) fn blur_regions(
-    image_bytes: &[u8],
+    img: &DynamicImage,
     radius: u32,
     gray: bool,
     boxes: &[(f32, f32, f32, f32)],
     hangup: &Hangup,
 ) -> Result<Vec<u8>, String> {
-    let img = picture::open(image_bytes)?;
     let (w, h) = img.dimensions();
-    let soft = soften(&img, radius, gray);
+    let soft = soften(img, radius, gray);
     check_line(hangup)?;
     let mut out = img.to_rgb8();
     for &(top, left, bottom, right) in boxes {
@@ -380,7 +376,7 @@ mod tests {
         let model = BlurModel::load(&model_path).expect("model loads");
         eprintln!("blur model provider: {}", model.provider());
 
-        let person = std::fs::read(dir.join("test-person.jpg")).expect("test-person.jpg fixture");
+        let person = image::open(dir.join("test-person.jpg")).expect("test-person.jpg fixture");
         let found = model.detect(&person, 0.05, &Hangup::default()).expect("detects on a real photo");
         assert!(
             !wanted_boxes(&found, true, true).is_empty(),
@@ -388,7 +384,7 @@ mod tests {
             found.iter().map(|d| d.class).collect::<Vec<_>>()
         );
 
-        let empty = std::fs::read(dir.join("test-empty.jpg")).expect("test-empty.jpg fixture");
+        let empty = image::open(dir.join("test-empty.jpg")).expect("test-empty.jpg fixture");
         let found = model.detect(&empty, 0.05, &Hangup::default()).expect("detects on a blank picture");
         assert!(
             wanted_boxes(&found, true, true).is_empty(),

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
-use adblock::cosmetic_filter_cache::ProceduralOrActionFilter;
+use adblock::cosmetic_filter_cache::{ProceduralOrActionFilter, UrlSpecificResources};
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
 use adblock::resources::{PermissionMask, Resource};
@@ -198,6 +198,8 @@ pub struct AdBlocker {
     /// because there is no CDN for this model — it is HaramBlur's, unpacked
     /// from the extension.
     blur_model_dir: std::path::PathBuf,
+    /// The files out of it that pages have asked for, so each is read once.
+    blur_model_files: Mutex<HashMap<String, Arc<[u8]>>>,
     /// The server-side blur prototype's model, loaded on first use rather
     /// than at startup — most installs never turn `blur_server` on. `None`
     /// once loading has been tried and failed, so a broken or absent model
@@ -462,6 +464,7 @@ pub fn with_store(
             core: core.clone(),
             decisions: settings::DecisionPolicy::load(cfg.settings_path()),
             blur_model_dir: cfg.blur_model_dir(),
+            blur_model_files: Mutex::new(HashMap::new()),
             blur_model: std::sync::OnceLock::new(),
             blur_skip: blur_skip::BlurSkipList::load(cfg.blur_skip_path()),
             stats: std::sync::OnceLock::new(),
@@ -756,7 +759,17 @@ impl AdBlocker {
         if name.contains(['/', '\\']) || name.starts_with('.') {
             return None;
         }
-        std::fs::read(self.blur_model_dir.join(name)).ok().map(|b| (b, mime))
+        let known = self.blur_model_files.lock().expect("model files lock").get(name).cloned();
+        let file = match known {
+            Some(file) => file,
+            None => {
+                let file: Arc<[u8]> = std::fs::read(self.blur_model_dir.join(name)).ok()?.into();
+                let mut files = self.blur_model_files.lock().expect("model files lock");
+                files.insert(name.to_string(), file.clone());
+                file
+            }
+        };
+        Some((file.to_vec(), mime))
     }
 
     /// Apply the request-side rules to the request the caller is about to send:
@@ -832,7 +845,7 @@ impl AdBlocker {
         // runtime to read anything and no reason to loosen the response.
         let on = self.decisions.settings();
         if on.enabled && on.blurring() {
-            rewrite::allow_pixel_read(&mut parts.headers);
+            rewrite::allow_pixel_read(url, &mut parts.headers);
         }
         // Appended rather than set, because two CSP headers are enforced
         // together and the site's own policy has to keep applying. This happens
@@ -860,7 +873,12 @@ impl AdBlocker {
         body: &[u8],
     ) -> Option<ResponseEdit> {
         let on = self.decisions.settings();
-        let scriptlets = on.scriptlets.then(|| self.scriptlet_injection(url)).flatten();
+        let rules = (on.cosmetic || on.scriptlets).then(|| self.page_rules(url)).flatten();
+        let cosmetic = rules.as_ref().filter(|_| on.cosmetic);
+        let scriptlets = rules
+            .as_ref()
+            .filter(|_| on.scriptlets)
+            .and_then(|page| page.scriptlets(&self.core.scriptlets));
         // The scan below sees the page only as it was served, so on a page that
         // builds itself in JavaScript the runtime is the only thing that can ask
         // about the class and id names appearing later. Its own switch: it costs
@@ -873,11 +891,7 @@ impl AdBlocker {
         // Procedural rules — `:has-text`, `:upward`, `:remove()` — are cosmetic
         // filtering that a stylesheet cannot carry, so they ride the cosmetic
         // switch and go out with the page rather than being asked for later.
-        let procedural = on
-            .cosmetic
-            .then(|| self.procedural_injection(url))
-            .flatten()
-            .unwrap_or_default();
+        let procedural = cosmetic.and_then(PageRules::procedural).unwrap_or_default();
         // Not a filter rule but the same kind of edit: a script Adblock puts
         // into the page, on Adblock's own switch. The caller never asks for it.
         let blur = match on.blurring() {
@@ -897,12 +911,12 @@ impl AdBlocker {
         // Only the class/id scan needs text, and it can be sloppy about bad
         // bytes: the names it finds are used to look up rules and never written
         // back into the page, so a mangled character just means one rule misses.
-        let mut css = match on.cosmetic {
-            true => {
+        let mut css = match cosmetic {
+            Some(page) => {
                 let (classes, ids) = rewrite::html_classes_and_ids(&String::from_utf8_lossy(body));
-                self.cosmetic_css(url, &classes, &ids)
+                page.css(&classes, &ids)
             }
-            false => String::new(),
+            None => String::new(),
         };
         // Blur media before the runtime has reached it, so nothing flashes
         // unblurred while the model loads. Only when blur-on-load asks for it;
@@ -916,9 +930,7 @@ impl AdBlocker {
         // Any inline script of ours needs the page's CSP out of the way,
         // scriptlet or runtime alike.
         if !script.is_empty() {
-            for h in rewrite::CSP_HEADERS {
-                parts.headers.remove(h);
-            }
+            rewrite::loosen_csp(&mut parts.headers);
         }
         parts.headers.remove(hyper::header::CONTENT_LENGTH);
         Some(ResponseEdit {
@@ -953,8 +965,13 @@ impl AdBlocker {
             return None;
         }
         let model = self.blur_model()?;
+        let _turn = picture::wait_turn();
+        if hangup.gone() {
+            return None;
+        }
         let threshold = blur_detect::score_threshold(on.blur_strictness);
-        let found = model.detect(body, threshold, hangup);
+        let seen = picture::open(body)
+            .and_then(|img| Ok((model.detect(&img, threshold, hangup)?, img)));
         // The caller left, so nothing below would be read.
         if hangup.gone() {
             return None;
@@ -962,8 +979,8 @@ impl AdBlocker {
         if let Some(stats) = self.stats.get() {
             stats.count(crate::stats::api::Metric::ImagesProcessed, "");
         }
-        let found = match found {
-            Ok(f) => f,
+        let (found, img) = match seen {
+            Ok(seen) => seen,
             Err(e) => {
                 tracing::warn!(error = %e, "server blur: detection failed, forwarding original");
                 return Some(tagged(None, "failed", &[]));
@@ -976,9 +993,9 @@ impl AdBlocker {
             return Some(tagged(None, "clear", &counts));
         }
         let result = if on.blur_regions {
-            blur_detect::blur_regions(body, on.blur_amount as u32, on.blur_gray, &boxes, hangup)
+            blur_detect::blur_regions(&img, on.blur_amount as u32, on.blur_gray, &boxes, hangup)
         } else {
-            blur_detect::blur_whole(body, on.blur_amount as u32, on.blur_gray, hangup)
+            blur_detect::blur_whole(&img, on.blur_amount as u32, on.blur_gray, hangup)
         };
         let blurred = match result {
             Ok(b) => b,
@@ -1042,48 +1059,13 @@ impl AdBlocker {
         self.check(&url, &url, "other")
     }
 
-    fn cosmetic_css(&self, url: &str, classes: &[String], ids: &[String]) -> String {
-        if !self.enabled() {
-            return String::new();
-        }
-        let rules = self.core.rules();
-        let engine = &rules.engine;
-        let resources = engine.url_cosmetic_resources(url);
-        let mut selectors: std::collections::BTreeSet<String> =
-            resources.hide_selectors.into_iter().collect();
-        if !resources.generichide {
-            selectors.extend(engine.hidden_class_id_selectors(
-                classes,
-                ids,
-                &resources.exceptions,
-            ));
-            selectors.extend(
-                rules
-                    .custom_generic
-                    .iter()
-                    .filter(|s| !resources.exceptions.contains(*s))
-                    .cloned(),
-            );
-        }
-        let mut css = hide_rules(selectors);
-        // Rules the engine could not reduce to a plain hide come back separately.
-        // Keep the ones that are still pure CSS — `:style()`, mostly unbreak
-        // rules like `body:style(overflow: auto !important)` — and drop the rest,
-        // which need a live DOM. They go last on purpose: both halves are
-        // `!important`, so on a shared element the later rule wins, and the
-        // unbreak rule is the one that has to win.
-        let mut actions: Vec<String> = resources
-            .procedural_actions
-            .iter()
-            .filter_map(|json| serde_json::from_str::<ProceduralOrActionFilter>(json).ok())
-            .filter_map(|filter| filter.as_css())
-            .map(|(selector, style)| format!("{selector}{{{style}}}\n"))
-            .collect();
-        actions.sort();
-        for rule in actions {
-            css.push_str(&rule);
-        }
-        css
+    /// `None` while Adblock is off.
+    fn page_rules(&self, url: &str) -> Option<PageRules> {
+        self.enabled().then(|| {
+            let rules = self.core.rules();
+            let found = rules.engine.url_cosmetic_resources(url);
+            PageRules { rules, found }
+        })
     }
 
     /// Cosmetic rules for class and id names a page grew after it was served.
@@ -1110,43 +1092,90 @@ impl AdBlocker {
         )
     }
 
+    pub fn scriptlets_enabled(&self) -> bool {
+        self.core.scriptlets.enabled()
+    }
+}
+
+/// Everything the rules say about one page, asked for once.
+struct PageRules {
+    rules: Arc<Rules>,
+    found: UrlSpecificResources,
+}
+
+impl PageRules {
+    fn css(&self, classes: &[String], ids: &[String]) -> String {
+        let PageRules { rules, found } = self;
+        let mut selectors: std::collections::BTreeSet<String> =
+            found.hide_selectors.iter().cloned().collect();
+        if !found.generichide {
+            selectors.extend(rules.engine.hidden_class_id_selectors(
+                classes,
+                ids,
+                &found.exceptions,
+            ));
+            selectors.extend(
+                rules
+                    .custom_generic
+                    .iter()
+                    .filter(|s| !found.exceptions.contains(*s))
+                    .cloned(),
+            );
+        }
+        let mut css = hide_rules(selectors);
+        // Rules the engine could not reduce to a plain hide come back separately.
+        // Keep the ones that are still pure CSS — `:style()`, mostly unbreak
+        // rules like `body:style(overflow: auto !important)` — and drop the rest,
+        // which need a live DOM. They go last on purpose: both halves are
+        // `!important`, so on a shared element the later rule wins, and the
+        // unbreak rule is the one that has to win.
+        let mut actions: Vec<String> = found
+            .procedural_actions
+            .iter()
+            .filter_map(|json| serde_json::from_str::<ProceduralOrActionFilter>(json).ok())
+            .filter_map(|filter| filter.as_css())
+            .map(|(selector, style)| format!("{selector}{{{style}}}\n"))
+            .collect();
+        actions.sort();
+        for rule in actions {
+            css.push_str(&rule);
+        }
+        css
+    }
+
     /// The finished evaluator for the cosmetic rules a stylesheet cannot
     /// express: pick by the text inside an element, by an ancestor, by computed
     /// style, by XPath, and delete a node, an attribute or a class rather than
     /// only hiding it.
     ///
     /// Ready-to-inject JavaScript carrying this page's own rules, like
-    /// `cosmetic_css` and `scriptlet_injection`. `None` when the page has no
+    /// `css` and `scriptlets`. `None` when the page has no
     /// such rules, which is the common case.
     ///
     /// The rules go in as a JSON literal, so `<` is escaped: a rule matching on
     /// `</script>` text would otherwise end the tag it is sitting in. Inside
     /// JSON the character can only appear in a string, where `<` means the
     /// same thing.
-    fn procedural_injection(&self, url: &str) -> Option<String> {
-        let rules = self.procedural_actions(url);
+    fn procedural(&self) -> Option<String> {
+        let rules = self.procedural_actions();
         (!rules.is_empty()).then(|| {
             PROCEDURAL_RUNTIME.replace("__PROCEDURAL_FILTERS__", &rules.replace('<', "\\u003c"))
         })
     }
 
     /// This page's procedural rules as the engine's own JSON array. The rules
-    /// that do reduce to CSS went out with `cosmetic_css` instead, so nothing
+    /// that do reduce to CSS went out with `css` instead, so nothing
     /// is applied twice.
-    fn procedural_actions(&self, url: &str) -> String {
-        if !self.enabled() {
-            return String::new();
-        }
-        let rules = self.core.rules();
-        let engine = &rules.engine;
-        let mut rules: Vec<String> = engine
-            .url_cosmetic_resources(url)
+    fn procedural_actions(&self) -> String {
+        let mut rules: Vec<String> = self
+            .found
             .procedural_actions
-            .into_iter()
+            .iter()
             .filter(|json| {
                 serde_json::from_str::<ProceduralOrActionFilter>(json)
                     .is_ok_and(|f| f.as_css().is_none())
             })
+            .cloned()
             .collect();
         if rules.is_empty() {
             return String::new();
@@ -1155,25 +1184,16 @@ impl AdBlocker {
         format!("[{}]", rules.join(","))
     }
 
-    pub fn scriptlets_enabled(&self) -> bool {
-        self.core.scriptlets.enabled()
-    }
-
-    fn scriptlet_injection(&self, url: &str) -> Option<ScriptletInjection> {
-        if !self.enabled() || !self.scriptlets_enabled() {
+    fn scriptlets(&self, library: &Scriptlets) -> Option<ScriptletInjection> {
+        let js = &self.found.injected_script;
+        if !library.enabled() || js.is_empty() {
             return None;
         }
-        let rules = self.core.rules();
-        let engine = &rules.engine;
-        let js = engine.url_cosmetic_resources(url).injected_script;
-        if js.is_empty() {
-            return None;
-        }
-        let names = self.core.scriptlets.names_in(&js);
-        let js = format!("const scriptletGlobals = {{}};\n{js}");
-        Some(ScriptletInjection { js, names })
+        Some(ScriptletInjection {
+            js: format!("const scriptletGlobals = {{}};\n{js}"),
+            names: library.names_in(js),
+        })
     }
-
 }
 
 fn custom_generic_selectors(lists: &[ListEntry]) -> Vec<String> {
@@ -1464,6 +1484,24 @@ fn usable_rules(list: &ListEntry) -> String {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    impl AdBlocker {
+        fn cosmetic_css(&self, url: &str, classes: &[String], ids: &[String]) -> String {
+            self.page_rules(url).map(|page| page.css(classes, ids)).unwrap_or_default()
+        }
+
+        fn procedural_injection(&self, url: &str) -> Option<String> {
+            self.page_rules(url)?.procedural()
+        }
+
+        fn procedural_actions(&self, url: &str) -> String {
+            self.page_rules(url).map(|page| page.procedural_actions()).unwrap_or_default()
+        }
+
+        fn scriptlet_injection(&self, url: &str) -> Option<ScriptletInjection> {
+            self.page_rules(url)?.scriptlets(&self.core.scriptlets)
+        }
+    }
 
     fn cfg(rules: &[&str]) -> AdblockConfig {
         AdblockConfig {
@@ -2369,6 +2407,7 @@ mod tests {
             assert!(b.blur_model_file(bad).is_none(), "{bad} must not be readable");
         }
         let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(b.blur_model_file("w.bin").unwrap().0, b"weights", "read only once");
     }
 
     /// The blur is one feature made of two edits — a script into the page and a
