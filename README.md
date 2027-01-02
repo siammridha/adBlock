@@ -25,7 +25,8 @@ An intercepting HTTP/HTTPS proxy in Rust that blocks ads and trackers:
   browser's own policy engine block what a URL pattern cannot name.
 - **Scriptlet injection** — resolves uBlock Origin `##+js(…)` rules against the
   full uBO scriptlet library and injects the resulting JS into HTML pages.
-  Strips CSP so the injected script runs (a deliberate security tradeoff).
+  Strips most of the CSP so the injected script runs (a deliberate security
+  tradeoff).
   Toggleable at runtime. See [Scriptlet injection](#scriptlet-injection).
 - **CONNECT-stage host blocking** so whole-host rules apply even to
   certificate-pinned domains the proxy can't MITM. A CONNECT names a host and
@@ -228,7 +229,10 @@ already in progress, and the blur all end, and a cancelled picture is not
 counted as processed.
 
 Pictures over 16 MiB, or with more than 67 million pixels (8192×8192), are passed
-on without a blur.
+on without a blur. At most two pictures are open at once; the rest wait their turn.
+
+The files in `data/blur-model` are read once and then kept in memory. Restart after
+changing them.
 
 Pictures that never show people, such as map tiles, can skip the server-side blur.
 Add their address under **Server blur skip list** in the dashboard's blur tab. An
@@ -303,7 +307,12 @@ With `web_server_listen` set (default `127.0.0.1:8081`), open
   per-upstream health.
 - **Errors / Activity** — colour-coded event streams.
 - **Custom filters** — the hand-maintained rule list.
-- **Blocklists** — view/add/edit/delete lists, and refresh them from source.
+- **Blocklists** — view/add/edit/delete lists, and refresh them from source. A list
+  is refused, and the old copy kept, if a line is longer than 128 KiB or has more
+  than 100 brackets inside each other. So is a download that has the name of a list
+  from another address. A download may take up to five minutes, and a redirect from
+  `https` to `http` is not followed. If `custom.txt` is damaged, a copy is kept next
+  to it as `custom.unreadable-<time>`.
 - **Excluded** — domains tunneled blind, no MITM.
 - **Settings** (proxy) — resolver-only egress and IPv6 off.
 - **Settings** (adblocker) — which rules adblock may act on: whether a block
@@ -618,7 +627,8 @@ adblock's; the proxy only forwards the page that comes back.
 Adblock loads the library from `data/scriptlets/scriptlets.json` — a JSON array
 of `adblock::resources::Resource` objects (the adblock-rust format). A
 pre-generated copy ships in the repo and in the Docker image, so scriptlets work
-out of the box.
+out of the box. If the file is missing or damaged, the proxy starts without
+scriptlets and logs a warning.
 
 The same file holds the `$redirect` stand-in bodies, which apply whether or not
 scriptlet injection is on. So the file is loaded whenever it exists; the
@@ -670,7 +680,9 @@ How injection works:
 - **CSP is stripped** on every HTML response an inline script goes into, because
   a strict `Content-Security-Policy` would otherwise refuse it. This is a real,
   site-wide security downgrade — the tradeoff for the feature being on by
-  default. Note it is keyed on *any* injected script, so the live-DOM cosmetic
+  default. Two parts of the policy are kept: `frame-ancestors`, which says who may
+  put the page in a frame, and `sandbox`. On a page whose sandbox forbids scripts,
+  ours do not run either. Note it is keyed on *any* injected script, so the live-DOM cosmetic
   runtime triggers it too; turning **Scriptlet injection** off no longer
   guarantees the CSP survives.
 - The **Scriptlets** dashboard tab and the `scriptlets injected` log lines show
