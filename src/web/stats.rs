@@ -4,12 +4,17 @@ use serde_json::{json, Value};
 
 use crate::stats::api::Metric;
 use crate::dns::api::DnsService;
+use crate::proxy::api::ProxyRuntime;
 use crate::stats::api::{EventKind, SharedState};
 
 use super::respond::json_ok;
 use super::AdminResponse;
 
-pub(super) fn stats_json(state: &SharedState, web_server_listen: &str) -> Value {
+pub(super) async fn stats_json(
+    state: &SharedState,
+    proxy: &ProxyRuntime,
+    web_server_listen: &str,
+) -> Value {
     let h = state.history.snapshot();
     let mut totals = serde_json::Map::new();
     let mut series = serde_json::Map::new();
@@ -23,7 +28,7 @@ pub(super) fn stats_json(state: &SharedState, web_server_listen: &str) -> Value 
     json!({
         "info": {
             "version": env!("CARGO_PKG_VERSION"),
-            "listen": state.info.listen,
+            "listen": proxy.status().await.listen,
             "web_server_listen": web_server_listen,
         },
         "uptime_secs": state.uptime_secs(),
@@ -39,7 +44,12 @@ pub(super) fn stats_json(state: &SharedState, web_server_listen: &str) -> Value 
     })
 }
 
-pub(super) fn config(state: &SharedState, body: &[u8], web_server_listen: &str) -> AdminResponse {
+pub(super) async fn config(
+    state: &SharedState,
+    body: &[u8],
+    proxy: &ProxyRuntime,
+    web_server_listen: &str,
+) -> AdminResponse {
     let change = match crate::stats::api::StatsOverrides::parse(body) {
         Ok(c) => c,
         Err(e) => {
@@ -61,7 +71,7 @@ pub(super) fn config(state: &SharedState, body: &[u8], web_server_listen: &str) 
             s.log_rotate_hours.unwrap_or_default()
         ),
     );
-    json_ok(stats_json(state, web_server_listen))
+    json_ok(stats_json(state, proxy, web_server_listen).await)
 }
 
 pub(super) fn exclusions_json(state: &SharedState) -> Value {
@@ -100,9 +110,14 @@ pub(super) fn edit_exclusions(state: &SharedState, body: &[u8]) -> AdminResponse
     }
 }
 
-pub(super) fn reset(state: &SharedState, dns: &DnsService, web_server_listen: &str) -> AdminResponse {
+pub(super) async fn reset(
+    state: &SharedState,
+    dns: &DnsService,
+    proxy: &ProxyRuntime,
+    web_server_listen: &str,
+) -> AdminResponse {
     state.reset_stats();
     dns.reset_upstream_stats();
     state.log_event(EventKind::Info, "statistics reset");
-    json_ok(stats_json(state, web_server_listen))
+    json_ok(stats_json(state, proxy, web_server_listen).await)
 }

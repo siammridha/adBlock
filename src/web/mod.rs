@@ -239,12 +239,18 @@ impl Admin {
             ),
             (&Method::GET, "/") => html(dashboard()),
             (&Method::GET, "/api/stream") => {
-                sse_stream(self.state.clone(), self.web_server_listen.clone())
+                sse_stream(
+                    self.state.clone(),
+                    self.proxy_runtime.clone(),
+                    self.web_server_listen.clone(),
+                )
             }
             (&Method::GET, "/api/requests") => logs::requests_page(&self.state, &query).await,
             (&Method::GET, "/api/queries") => logs::queries_page(&self.state, &query).await,
             (&Method::GET, "/api/stats") => {
-                json_ok(stats_json(&self.state, &self.web_server_listen))
+                json_ok(
+                    stats_json(&self.state, &self.proxy_runtime, &self.web_server_listen).await,
+                )
             }
             (&Method::GET, "/api/errors") => meta::error_log(&self.state),
             (&Method::GET, "/api/scriptlets") => json_ok(scriptlets_json(&self.curation)),
@@ -321,9 +327,17 @@ impl Admin {
             }
             "/api/capture" => capture_stream(&self.state, body),
             "/api/stats/reset" => {
-                stats::reset(&self.state, &self.dns_runtime.service(), &self.web_server_listen)
+                stats::reset(
+                    &self.state,
+                    &self.dns_runtime.service(),
+                    &self.proxy_runtime,
+                    &self.web_server_listen,
+                )
+                .await
             }
-            "/api/stats/config" => stats::config(&self.state, body, &self.web_server_listen),
+            "/api/stats/config" => {
+                stats::config(&self.state, body, &self.proxy_runtime, &self.web_server_listen).await
+            }
             "/api/stats/exclusions" => stats::edit_exclusions(&self.state, body),
             "/api/requests/clear" => logs::clear_requests(&self.state).await,
             "/api/queries/clear" => logs::clear_queries(&self.state).await,
@@ -475,7 +489,6 @@ mod tests {
         let (adblock, curation) =
             crate::adblock::api::with_store(&cfg, Arc::new(MemoryListStore::new())).unwrap();
         let state = Arc::new(SharedState::new(StaticInfo {
-            listen: String::new(),
             started: std::time::Instant::now(),
         }));
         let exclusions = Arc::new(ExclusionStore::load(std::path::PathBuf::from(
@@ -700,6 +713,23 @@ mod tests {
         assert_eq!(v["metrics"]["requests_total"], 0);
         assert_eq!(v["info"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(v["info"]["web_server_listen"], "127.0.0.1:8081");
+    }
+
+    #[tokio::test]
+    async fn stats_report_the_address_the_proxy_was_set_to() {
+        let dir = std::env::temp_dir().join("proxy-web-stats-listen-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("proxy-server.json"),
+            r#"{"enabled": true, "listen": "127.0.0.1:18080"}"#,
+        )
+        .unwrap();
+        let admin = admin_in(&[], Arc::new(CannedDownloader("")), &dir);
+        let v = body_json(admin.route(get("/api/stats")).await).await;
+        assert_eq!(v["info"]["listen"], "127.0.0.1:18080");
+        let v = body_json(admin.route(post("/api/stats/reset", "{}")).await).await;
+        assert_eq!(v["info"]["listen"], "127.0.0.1:18080");
     }
 
     #[tokio::test]
