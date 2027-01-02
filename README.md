@@ -712,7 +712,9 @@ How injection works:
   default. Only `frame-ancestors` is kept, which says who may put the page in a
   frame. Note it is keyed on *any* injected script, so the live-DOM cosmetic
   runtime triggers it too; turning **Scriptlet injection** off no longer
-  guarantees the CSP survives. The next section is how to keep it.
+  guarantees the CSP survives. A policy in a `<meta>` tag is emptied too, and so
+  is one that comes with a "not changed" answer for a page the browser saved. The
+  next section is how to keep it.
 - The **Scriptlets** dashboard tab and the `scriptlets injected` log lines show
   which scriptlets fired into which page, for debugging.
 
