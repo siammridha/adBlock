@@ -1257,7 +1257,11 @@ function fmtTime(ms){
   const t=new Date(ms);
   return t.toLocaleTimeString([], {hour12:true, hour:"numeric", minute:"2-digit", second:"2-digit"});
 }
-function esc(s){ const d=document.createElement("span"); d.textContent=s; return d.innerHTML; }
+// innerHTML leaves quotes alone, and the result also goes into attributes.
+function esc(s){
+  const d=document.createElement("span"); d.textContent=s;
+  return d.innerHTML.replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+}
 
 // Redraw one card's 24 h sparkline (a fixed-height polyline, x = one bucket).
 function spark(id, data){
@@ -1623,7 +1627,7 @@ async function refreshCerts(){
         ? ""
         : ` <button class="ghost mini ca-del" data-name="${name}">del</button>`;
       const expires = c.not_after ? esc(c.not_after) : "—";
-      return `<tr><td>${esc(label)}</td><td class="msg">${esc(c.subject)}</td>`+
+      return `<tr><td>${label}</td><td class="msg">${esc(c.subject)}</td>`+
         `<td style="white-space:nowrap">${expires}</td>`+
         `<td>${badge}</td>`+
         `<td style="white-space:nowrap">${activateBtn} ${dl}${del}</td></tr>`;
@@ -2000,7 +2004,7 @@ async function refreshLogins(){
   try {
     const r = await fetch("/api/credentials"); const d = await r.json();
     $("logins").innerHTML = d.logins.map(x=>{
-      const n = esc(x.name).replaceAll('"', "&quot;");
+      const n = esc(x.name);
       return `<tr data-name="${n}"><td><input type="checkbox" class="lg-on"${x.enabled?" checked":""} aria-label="Use ${n}"></td>`+
         `<td>${n}</td><td>${esc(x.sites.join(", "))}</td><td class="hint" aria-label="saved, not shown">********</td>`+
         `<td><code class="lg-fake">${esc(x.placeholder)}</code>`+

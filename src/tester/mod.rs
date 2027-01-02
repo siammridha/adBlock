@@ -204,6 +204,10 @@ fn asset(method: &Method, tail: &str, query: &str) -> Res {
         Some(pair) => pair,
         None => return not_found(),
     };
+    // Both go into a page's inline script, so nothing that could end a string there.
+    if !is_plain(run) || !is_plain(name) {
+        return not_found();
+    }
     let url = if query.is_empty() {
         format!("/test/a/{tail}")
     } else {
@@ -218,14 +222,11 @@ fn asset(method: &Method, tail: &str, query: &str) -> Res {
     }
 
     // The ##^responseheader() probe. The frame reads this cookie back out of
-    // document.cookie; if the rule ran, the header never arrived. A run id that
-    // will not fit in a header value simply gets no cookie, and the row reads
-    // "enforced" wrongly rather than the server panicking on crafted input.
+    // document.cookie; if the rule ran, the header never arrived.
     if name == "respheader.html" {
         let mut res = html(FRAME.replace("{{RUN}}", run).replace("{{NAME}}", stem(name)));
-        if let Ok(v) = format!("t{run}=1; Path=/test").parse() {
-            res.headers_mut().insert(hyper::header::SET_COOKIE, v);
-        }
+        let cookie = format!("t{run}=1; Path=/test").parse().expect("a plain run id fits a header");
+        res.headers_mut().insert(hyper::header::SET_COOKIE, cookie);
         return res;
     }
 
@@ -247,6 +248,10 @@ fn asset(method: &Method, tail: &str, query: &str) -> Res {
         "ws" => text("text/plain", "not a websocket server\n".into()),
         _ => bytes("application/octet-stream", Vec::new()),
     }
+}
+
+fn is_plain(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// `csp.html` -> `csp`, the name the frame posts back to the page.
@@ -332,13 +337,20 @@ mod tests {
         assert!(other.headers().get(hyper::header::SET_COOKIE).is_none());
     }
 
-    /// A run id is whatever the browser put in the path, so it reaches a header
-    /// value. One that cannot go in a header costs the cookie, not the process.
-    #[tokio::test]
-    async fn a_run_id_that_cannot_be_a_header_value_is_dropped() {
-        let res = Tester::memory().route(&Method::GET, "/test/a/a\rb/respheader.html", "", "localhost").unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        assert!(res.headers().get(hyper::header::SET_COOKIE).is_none());
+    /// The run id and the name are whatever the browser put in the path, and both
+    /// are written into a script and a header.
+    #[test]
+    fn an_asset_path_that_could_carry_code_is_refused() {
+        for path in [
+            "/test/a/x');alert(1);('/csp.html",
+            "/test/a/run1/x';alert(1);'.html",
+            "/test/a/run1/<script>.html",
+            "/test/a/run1/a/b.html",
+            "/test/a/a\rb/respheader.html",
+        ] {
+            let res = Tester::memory().route(&Method::GET, path, "", "localhost").unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
+        }
     }
 
     /// The uBO column is a lookup keyed by row name. Most names are literals
