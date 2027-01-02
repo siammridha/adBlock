@@ -69,16 +69,22 @@ struct Pool<C = (Sender, bool)> {
 
 const MAX_IDLE_PER_HOST: usize = 8;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// The longest wait after which a connection is still used for a request that can't
+/// be sent twice. Servers close connections left idle for longer than this.
+const FRESH: Duration = Duration::from_secs(2);
 
 impl<C: Idle> Pool<C> {
     fn new() -> Self {
         Self { idle: Mutex::new(HashMap::new()) }
     }
 
-    /// The newest connection that still works.
-    fn checkout(&self, key: &PoolKey) -> Option<C> {
+    /// The newest connection that still works, unless it waited `max_idle` or longer.
+    fn checkout(&self, key: &PoolKey, max_idle: Duration) -> Option<C> {
         let mut idle = self.idle.lock().expect("pool lock");
         let v = idle.get_mut(key)?;
+        if v.last()?.since.elapsed() >= max_idle {
+            return None;
+        }
         std::iter::from_fn(|| v.pop()).find(Waiting::usable).map(|w| w.conn)
     }
 
@@ -232,7 +238,8 @@ impl HttpClient {
             }
         }
 
-        if let Some((mut sender, ech)) = reuse.then(|| self.pool.checkout(&key)).flatten() {
+        let max_idle = if req.method().is_safe() { IDLE_TIMEOUT } else { FRESH };
+        if let Some((mut sender, ech)) = reuse.then(|| self.pool.checkout(&key, max_idle)).flatten() {
             let retry = clone_request(&req);
             match sender.try_send_request(req).await {
                 Ok(resp) => {
@@ -807,17 +814,18 @@ mod tests {
         for (id, live) in [(1, true), (2, true), (3, false)] {
             pool.park(key(), FakeConn { id, live });
         }
-        assert_eq!(pool.checkout(&key()).unwrap().id, 2);
-        assert_eq!(pool.checkout(&key()).unwrap().id, 1);
-        assert!(pool.checkout(&key()).is_none());
+        assert_eq!(pool.checkout(&key(), IDLE_TIMEOUT).unwrap().id, 2);
+        assert_eq!(pool.checkout(&key(), IDLE_TIMEOUT).unwrap().id, 1);
+        assert!(pool.checkout(&key(), IDLE_TIMEOUT).is_none());
     }
 
     #[tokio::test(start_paused = true)]
     async fn idle_connections_expire_and_take_their_site_with_them() {
         let pool: Pool<FakeConn> = Pool::new();
         pool.park(key(), FakeConn { id: 1, live: true });
-        tokio::time::advance(IDLE_TIMEOUT).await;
-        assert!(pool.checkout(&key()).is_none());
+        tokio::time::advance(FRESH).await;
+        assert!(pool.checkout(&key(), FRESH).is_none(), "too old for a POST");
+        assert_eq!(pool.checkout(&key(), IDLE_TIMEOUT).unwrap().id, 1);
 
         pool.park(key(), FakeConn { id: 2, live: true });
         tokio::time::advance(IDLE_TIMEOUT).await;
@@ -887,7 +895,7 @@ mod tests {
             pool.park(key(), FakeConn { id: i, live: true });
         }
         let mut count = 0;
-        while pool.checkout(&key()).is_some() {
+        while pool.checkout(&key(), IDLE_TIMEOUT).is_some() {
             count += 1;
         }
         assert_eq!(count, MAX_IDLE_PER_HOST);

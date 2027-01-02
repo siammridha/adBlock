@@ -148,12 +148,10 @@ impl CertStore {
             let dir = self.certs_dir.join(&name);
             let cert = dir.join(CERT_FILE);
             let key = dir.join(KEY_FILE);
-            match CertAuthority::load(&cert, &key) {
-                Ok(_) => return (cert, key),
-                Err(e) => {
-                    tracing::warn!(%name, error = %e, "active CA can't be used; falling back to the config CA");
-                }
+            if cert.exists() && key.exists() {
+                return (cert, key);
             }
+            tracing::warn!(%name, "active CA missing on disk; falling back to the config CA");
         }
         (self.config_cert.clone(), self.config_key.clone())
     }
@@ -213,7 +211,7 @@ impl CertStore {
             if !dir.join(CERT_FILE).exists() || !dir.join(KEY_FILE).exists() {
                 return Err(Error::Tls(format!("no stored CA named '{name}'")));
             }
-            CertAuthority::load(&dir.join(CERT_FILE), &dir.join(KEY_FILE))?;
+            CertAuthority::check_files(&dir.join(CERT_FILE), &dir.join(KEY_FILE))?;
             ActiveSelection { active: Some(name) }
         };
         self.active.save(&selection).map_err(Error::Tls)
@@ -290,7 +288,7 @@ impl CertStore {
             return Err(Error::Tls(format!("writing CA files: {e}")));
         }
         // Prove the pair actually works as a signing CA before we keep it.
-        if let Err(e) = CertAuthority::load(&cert_path, &key_path) {
+        if let Err(e) = CertAuthority::check_files(&cert_path, &key_path) {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e);
         }
@@ -449,15 +447,14 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_ca_that_stopped_working_is_not_used() {
+    fn a_stored_ca_with_the_wrong_key_is_not_activated() {
         let (certs, active) = scratch();
         let s = store(&certs, &active);
         s.generate("mine", "").unwrap();
         s.generate("other", "").unwrap();
-        s.activate("mine").unwrap();
         std::fs::copy(certs.join("other").join(KEY_FILE), certs.join("mine").join(KEY_FILE)).unwrap();
-        assert!(s.active_paths().0.ends_with("config-cert.pem"));
         assert!(s.activate("mine").is_err());
+        assert!(s.active_paths().0.ends_with("config-cert.pem"));
         std::fs::remove_dir_all(certs.parent().unwrap()).ok();
     }
 

@@ -25,7 +25,22 @@ pub struct CertAuthority {
 }
 
 impl CertAuthority {
+    /// A pair that can't sign sites is only warned about: refusing it here would
+    /// stop the whole program, with its DNS server and dashboard.
     pub fn load(cert_path: &Path, key_path: &Path) -> Result<Self> {
+        let (ca, checked) = Self::read(cert_path, key_path)?;
+        if let Err(e) = checked {
+            tracing::error!(cert = %cert_path.display(), error = %e, "HTTPS sites will not open");
+        }
+        Ok(ca)
+    }
+
+    /// Whether these files are a CA certificate and its own key.
+    pub(super) fn check_files(cert_path: &Path, key_path: &Path) -> Result<()> {
+        Self::read(cert_path, key_path)?.1
+    }
+
+    fn read(cert_path: &Path, key_path: &Path) -> Result<(Self, Result<()>)> {
         if !cert_path.exists() || !key_path.exists() {
             return Err(Error::Tls(format!(
                 "CA cert/key not found ({} / {}) — provide a signing CA before starting",
@@ -38,10 +53,11 @@ impl CertAuthority {
         let key =
             KeyPair::from_pem(&key_pem).map_err(|e| Error::Tls(format!("ca key parse: {e}")))?;
         let ca_der = pem_cert_to_der(&cert_pem)?;
-        check_signing_pair(&ca_der, &key)?;
+        let checked = check_signing_pair(&ca_der, &key);
         let issuer = Issuer::from_ca_cert_pem(&cert_pem, key)
             .map_err(|e| Error::Tls(format!("ca cert parse: {e}")))?;
-        Ok(Self { issuer, ca_der, cache: Mutex::new(LruCache::new(LEAF_CACHE_CAP)) })
+        let cache = Mutex::new(LruCache::new(LEAF_CACHE_CAP));
+        Ok((Self { issuer, ca_der, cache }, checked))
     }
 
     pub fn server_config_for(&self, host: &str) -> Result<Arc<ServerConfig>> {
@@ -242,7 +258,8 @@ mod tests {
         let refused = |cert: &str, key: &str| {
             std::fs::write(&cert_path, cert).unwrap();
             std::fs::write(&key_path, key).unwrap();
-            CertAuthority::load(&cert_path, &key_path).err().map(|e| e.to_string())
+            assert!(CertAuthority::load(&cert_path, &key_path).is_ok(), "still starts");
+            CertAuthority::check_files(&cert_path, &key_path).err().map(|e| e.to_string())
         };
         let (cert, key) = generate_root_ca("One").unwrap();
         let (_, other_key) = generate_root_ca("Two").unwrap();
