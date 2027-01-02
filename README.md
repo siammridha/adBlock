@@ -37,7 +37,8 @@ An intercepting HTTP/HTTPS proxy in Rust that blocks ads and trackers:
   apply to proxied traffic too.
 - **Streams** everything it doesn't need to touch; only HTML is buffered (and
   only when there are cosmetic rules to apply). A buffered page is read whole,
-  edited, then sent back to the browser in 16 KiB chunks.
+  edited, then sent back to the browser in 16 KiB chunks. A page over 4 MiB is
+  passed on without edits, and an upload over 1 MiB is passed on as it arrives.
 - **Admin web dashboard** (separate port) with rolling 24 h stats (per-card
   sparklines, top queried / top blocked domains), searchable request and query
   logs kept on disk, an event log, a rule tester, runtime blocklist editing,
@@ -186,7 +187,9 @@ Things to know:
 - Keep the dashboard's port closed to containers. Whoever opens the dashboard can't
   read a real token, but can read the logs, change settings and delete logins. The
   proxy itself refuses to open the dashboard for anyone, so open it directly; only
-  the rule-type tester under `/test` works through the proxy.
+  the rule-type tester under `/test` works through the proxy. It also refuses to
+  open itself, so a request can't go round in a loop. If Docker or a router maps
+  another address to the proxy's port, the proxy can't recognise that address.
 
 ---
 
@@ -223,6 +226,9 @@ The server-side blur stops when the browser drops the request (a refresh, a
 closed tab or browser): the image download, the wait for the model, a model run
 already in progress, and the blur all end, and a cancelled picture is not
 counted as processed.
+
+Pictures over 16 MiB, or with more than 67 million pixels (8192×8192), are passed
+on without a blur.
 
 Pictures that never show people, such as map tiles, can skip the server-side blur.
 Add their address under **Server blur skip list** in the dashboard's blur tab. An
@@ -409,7 +415,8 @@ and fonts are shown if the browser can show them. HTML is only shown as text.
 Anything else is shown as hex. Every body can be downloaded. **Download HAR** saves
 the whole capture as a file.
 
-There is no size limit, and nothing is written to disk. The server sends each piece
+There is no size limit, and nothing is written to disk. A body compressed more than
+four times over is shown still packed. The server sends each piece
 to the page and forgets it. If the page is slower than the traffic, what is still to
 be sent waits in server memory; the page shows how much. Closing or reloading the
 page ends the capture and it is gone. Only one page can capture at a time.
@@ -616,6 +623,13 @@ out of the box.
 The same file holds the `$redirect` stand-in bodies, which apply whether or not
 scriptlet injection is on. So the file is loaded whenever it exists; the
 **Scriptlet injection** switch controls injection, not loading.
+
+### Trusted scriptlets
+
+Scriptlets named `trusted-*` can do more to a page, such as set cookies or change
+what it receives. Only your own rules and uBlock Origin's own lists can use them,
+the same as in uBlock Origin. In any other list, a rule that uses one does nothing.
+Copy the rule into your own rules if you want it.
 
 ### Refreshing the library
 

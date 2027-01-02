@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -163,6 +163,7 @@ impl Admin {
     pub async fn route<B>(&self, req: Request<B>) -> AdminResponse
     where
         B: hyper::body::Body<Data = Bytes> + Send,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
@@ -242,8 +243,14 @@ impl Admin {
             // owns certificate state) — same bytes and filename as before.
             (&Method::GET, "/ca-cert.pem") => certs::cert_download(&self.certs, ""),
             (&Method::POST, _) => {
-                let body = match req.into_body().collect().await {
+                let body = match Limited::new(req.into_body(), MAX_POST).collect().await {
                     Ok(b) => b.to_bytes(),
+                    Err(e) if e.is::<LengthLimitError>() => {
+                        return json_status(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            json!({"error": "that is too big to send"}),
+                        )
+                    }
                     Err(_) => {
                         return json_status(StatusCode::BAD_REQUEST, json!({"error": "read body"}))
                     }
@@ -349,6 +356,10 @@ pub fn parse_addr(s: &str) -> Result<SocketAddr> {
     s.parse()
         .map_err(|e| Error::Config(format!("invalid web_server_listen '{s}': {e}")))
 }
+
+/// The most the dashboard may send at once. Above the size of the biggest list
+/// that can be downloaded.
+const MAX_POST: usize = 32 * 1024 * 1024;
 
 /// Endings nobody can register on the internet.
 const PRIVATE_ENDINGS: [&str; 7] =
@@ -512,6 +523,14 @@ mod tests {
         assert_eq!(admin.tester.enabled(), before);
         admin.route(post("/api/tester/config", &body)).await;
         assert_eq!(admin.tester.enabled(), !before, "the dashboard still can");
+    }
+
+    #[tokio::test]
+    async fn a_post_that_is_too_big_is_refused() {
+        let admin = admin(&[], Arc::new(CannedDownloader("")));
+        let resp = admin.route(post("/api/rules", &" ".repeat(MAX_POST + 1))).await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(body_json(resp).await["error"].as_str().unwrap().contains("too big"));
     }
 
     #[tokio::test]

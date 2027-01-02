@@ -105,6 +105,10 @@ impl CaptureStream {
             if let Some(work) = self.work.take() {
                 if let Some(frame) = self.carry_on(&work) {
                     self.work = Some(work);
+                    if frame.is_empty() {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
                     return Some(frame);
                 }
                 if let Work::End { head, .. } = work {
@@ -184,7 +188,8 @@ impl CaptureStream {
         self.taking = 0;
     }
 
-    /// The next frame this work gives, `None` when it is finished.
+    /// The next frame this work gives, `None` when it is finished. An empty one
+    /// means it goes on and has nothing for the page yet.
     fn carry_on(&mut self, work: &Work) -> Option<Bytes> {
         match *work {
             Work::Body { id, part, at } => self.body_piece(id, part, Some(at)),
@@ -216,6 +221,9 @@ impl CaptureStream {
 
     fn body_piece(&mut self, id: u64, part: Part, at: Option<u64>) -> Option<Bytes> {
         let piece = self.bodies.get_mut(&(id, part))?.next()?;
+        if piece.is_empty() {
+            return Some(piece);
+        }
         let head = json!({ "t": "data", "id": id, "part": part, "at": at });
         Some(frame(&head.to_string(), &piece))
     }

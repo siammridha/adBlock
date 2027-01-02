@@ -108,7 +108,7 @@ questions it has to answer afterwards — which generic cosmetic rules a name it
 grew selects, where the picture detector's weights are — and those go to the page's
 own address, so they arrive at the caller like any other request. Adblock recognises
 its own paths, off the URL, before any rule is consulted, and answers them. The
-caller asks once, hands over the request body it has already collected, and forwards
+caller asks once, hands over the request body, or says it is too big to hold, and forwards
 what comes back without going upstream. It does not know which paths are Adblock's,
 and it never decides to intercept one.
 
@@ -136,8 +136,8 @@ Handing over the response works the same way: Adblock returns the response to se
 on. That is where cosmetic rules, scriptlets, the live-DOM runtime and `$csp` headers
 are applied — inside Adblock, on the way through. The caller does not ask for rules
 and does not apply them. It passes bytes in and forwards the bytes that come out.
-Adblock also answers whether it needs a response body at all, so the caller knows
-whether to buffer it or stream it.
+Adblock also answers whether it needs a response body at all, and up to what size, so
+the caller knows whether to buffer it or stream it.
 
 The caller also tells Adblock whether it is still waiting. It holds a `Waiting` for as
 long as it wants the answer and passes Adblock the matching `Hangup`; dropping the
@@ -200,6 +200,7 @@ reach into DNS internals, and DNS never calls back into Proxy.
 - Connection handling, TLS termination, and forwarding
 - Refusing connections to this program's own dashboard, so a client of the proxy
   can't control it. The tester's pages on the same port are let through
+- Refusing connections to itself, so a request can't go round in a loop
 - The excluded-hosts list and its persistence
 - Certificate generation, storage, and rotation — Proxy is currently the only module
   that needs TLS for HTTPS, and certificate handling stays here even if that changes

@@ -23,6 +23,7 @@ use crate::credentials::api::{Credentials, EDIT_PATH};
 use crate::proxy::error::{Error, Result};
 use crate::proxy::exclusions::ExclusionStore;
 use crate::stats::api::Metric;
+use super::body::{read_up_to, Held, Resumed, Upload};
 use super::http_client::HttpClient;
 use crate::proxy::blackhole::{BlackholeProbe, EgressResolver, Resolver};
 use crate::proxy::ca::CertAuthority;
@@ -30,6 +31,10 @@ use crate::proxy::{capture, pipeline};
 use crate::stats::api::{
     CaptureFacts, EventKind, Exchange, Outcome, Recording, RequestFacts, SharedState,
 };
+
+/// A request body up to this size is held and sent at once, and sent again when the
+/// connection turns out to be closed. A bigger one is passed on as it comes in.
+const MAX_HELD_UPLOAD: usize = 1024 * 1024;
 
 /// What the record shows for this request. The resource type is Adblock's
 /// name for it, carried on the decision — the proxy only reports it.
@@ -48,7 +53,7 @@ fn client_of<B>(req: &Request<B>) -> Option<std::net::IpAddr> {
     req.extensions().get::<ClientIp>().map(|c| c.0)
 }
 
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
+pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type BodyError = std::io::Error;
 type ResBody = BoxBody<Bytes, BodyError>;
 type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
@@ -56,7 +61,7 @@ type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 
 pub(crate) trait Upstream: Send + Sync {
     fn send(
         &self,
-        req: Request<Full<Bytes>>,
+        req: Request<Upload>,
         host: &str,
         port: u16,
         tls: bool,
@@ -70,12 +75,15 @@ pub(crate) trait Upstream: Send + Sync {
         let err = format!("raw connect to {host}:{port} unsupported by this upstream");
         Box::pin(async move { Err(err.into()) })
     }
+
+    /// The proxy now accepts connections on this port.
+    fn listening_on(&self, _port: u16) {}
 }
 
 impl Upstream for HttpClient {
     fn send(
         &self,
-        req: Request<Full<Bytes>>,
+        req: Request<Upload>,
         host: &str,
         port: u16,
         tls: bool,
@@ -94,6 +102,10 @@ impl Upstream for HttpClient {
     ) -> BoxFuture<'_, std::result::Result<TcpStream, BoxError>> {
         let host = host.to_string();
         Box::pin(async move { self.connect_tcp(&host, port, true).await })
+    }
+
+    fn listening_on(&self, port: u16) {
+        self.set_proxy_port(port);
     }
 }
 
@@ -252,6 +264,9 @@ impl Proxy {
     pub async fn accept_loop(self, listener: TcpListener) {
         let addr = listener.local_addr().ok();
         tracing::info!(?addr, "proxy listening");
+        if let Some(addr) = addr {
+            self.inner.client.listening_on(addr.port());
+        }
         loop {
             match listener.accept().await {
                 Ok((stream, peer)) => {
@@ -262,7 +277,11 @@ impl Proxy {
                         let _ = proxy.serve_conn(stream, peer).await;
                     });
                 }
-                Err(e) => tracing::debug!(error = %e, "proxy accept"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "proxy accept");
+                    // Out of file handles fails again at once. Give some time to close.
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
             }
         }
     }
@@ -472,7 +491,7 @@ impl Proxy {
         secure: bool,
     ) -> std::result::Result<Response<ResBody>, BoxError>
     where
-        B: hyper::body::Body<Data = Bytes> + Send,
+        B: hyper::body::Body<Data = Bytes> + Send + Unpin + 'static,
         B::Error: Into<BoxError>,
     {
         let state = &self.inner.state;
@@ -495,25 +514,34 @@ impl Proxy {
             body_hidden: req.uri().path() == EDIT_PATH,
         });
 
-        // Collected before anything is decided: Adblock reads the body of its own
-        // requests, and a capture shows the body of a blocked one.
-        let (mut parts, body) = req.into_parts();
+        // Read before anything is decided: Adblock reads the body of its own
+        // requests, and a capture shows the body of a blocked one. A big one is not
+        // held; it goes to the server as it comes in.
+        let (mut parts, mut body) = req.into_parts();
         let client_upgrade = parts.extensions.remove::<hyper::upgrade::OnUpgrade>();
-        let body = body.map_frame(|piece| reported(piece, |bytes| recording.request_body(bytes)));
-        let req_bytes = body.collect().await.map_err(Into::into)?.to_bytes();
+        let held = read_up_to(&mut body, MAX_HELD_UPLOAD, |bytes| recording.request_body(bytes))
+            .await
+            .map_err(Into::into)?;
         parts.headers.remove(hyper::header::TRANSFER_ENCODING);
-        parts.headers.remove(hyper::header::CONTENT_LENGTH);
+        let whole = match &held {
+            Held::Whole(bytes) => {
+                parts.headers.remove(hyper::header::CONTENT_LENGTH);
+                Some(bytes.clone())
+            }
+            Held::Start(_) => None,
+        };
 
         // Some requests are Adblock asking itself something — the scripts it put
         // into the page calling home. It answers those; the proxy only sends the
         // answer on, and never upstream.
-        if let Some(own) = self.inner.adblock.own_response(&decision, &req_bytes) {
+        if let Some(own) = self.inner.adblock.own_response(&decision, whole.as_deref()) {
             return Ok(answer(own, &recording, Outcome::Adblock, ""));
         }
 
         if decision.blocked {
             let by = decision.attribution.display();
             self.record_block(facts, &by);
+            discard_rest(&held, body, &recording).await?;
             // Dropping the connection or answering on it is the proxy's call,
             // and it only drops when the whole host is blocked and Adblock has
             // no stand-in to serve: a path-level block gets an answer so the
@@ -535,6 +563,7 @@ impl Proxy {
             // A blackholed host resolves to nowhere, so the whole host is
             // effectively blocked: drop the connection.
             self.record_block(facts, "DNS blackhole");
+            discard_rest(&held, body, &recording).await?;
             recording.finish(Outcome::Blocked, "DNS blackhole");
             return Err(Box::new(BlockedDropped));
         }
@@ -547,7 +576,7 @@ impl Proxy {
         // Copied for the capture before the real token goes in, and the token goes in
         // after Adblock, so neither sees it.
         let shown = recording.when_wanted(|| {
-            (plan.url_sent(&parts.uri), capture::headers_sent(&parts, req_bytes.len()))
+            (plan.url_sent(&parts.uri), capture::headers_sent(&parts, whole.as_ref().map(Bytes::len)))
         });
         let https = plan.scheme == "https";
         match self.inner.credentials.swap(&plan.host, https, &mut parts.headers) {
@@ -558,6 +587,7 @@ impl Proxy {
             }
             Err(why) => {
                 self.record_block(facts, &why);
+                discard_rest(&held, body, &recording).await?;
                 let refusal = Response::builder()
                     .status(hyper::StatusCode::FORBIDDEN)
                     .header("content-type", "text/plain")
@@ -568,7 +598,17 @@ impl Proxy {
 
         state.count(Metric::Requests, &plan.host);
 
-        let fwd = Request::from_parts(parts, Full::new(req_bytes));
+        let upload = match held {
+            Held::Whole(bytes) => Upload::whole(bytes),
+            Held::Start(start) => {
+                let recording = recording.clone();
+                let rest = body
+                    .map_frame(move |piece| reported(piece, |bytes| recording.request_body(bytes)))
+                    .map_err(Into::into);
+                Upload::Streamed(Resumed::new(start, rest).boxed_unsync())
+            }
+        };
+        let fwd = Request::from_parts(parts, upload);
 
         let (upstream, ech) = match self
             .inner
@@ -635,8 +675,8 @@ impl Proxy {
     }
 
     /// Run the upstream response past Adblock and forward what it hands back.
-    /// The proxy only decides whether to buffer the body or stream it — Adblock
-    /// answers that too, because only Adblock knows whether it needs to read it.
+    /// Adblock also answers whether to hold the body for it and up to what size,
+    /// because only Adblock knows whether it needs to read it.
     async fn filter_response(
         &self,
         resp: Response<ResBody>,
@@ -646,23 +686,31 @@ impl Proxy {
         recording: Recording,
     ) -> std::result::Result<Response<ResBody>, BoxError> {
         let adblock = &self.inner.adblock;
-        let buffer = adblock.reads_body(decision, resp.status().as_u16(), resp.headers());
-        let (mut parts, body) = resp.into_parts();
+        let limit = adblock.reads_body(decision, resp.status().as_u16(), resp.headers());
+        let (mut parts, mut body) = resp.into_parts();
 
-        if !buffer {
-            // Header-only work — a `$csp` rule — still belongs to Adblock.
-            adblock.filter_response(url, decision, &mut parts, None, &Hangup::default());
-            recording.client_response(parts.status, &parts.headers, None);
-            let body = capture::CaptureBody { inner: body, recording };
-            return Ok(Response::from_parts(parts, body.boxed()));
-        }
-
-        let collected = body
-            .map_frame(|piece| reported(piece, |bytes| recording.server_body(bytes)))
-            .collect()
-            .await
-            .inspect_err(|e| recording.finish(Outcome::Failed, &error_chain(e)))?
-            .to_bytes();
+        let held = match limit {
+            None => None,
+            Some(limit) => Some(
+                read_up_to(&mut body, limit, |bytes| recording.server_body(bytes))
+                    .await
+                    .inspect_err(|e| recording.finish(Outcome::Failed, &error_chain(e)))?,
+            ),
+        };
+        let collected = match held {
+            Some(Held::Whole(bytes)) => bytes,
+            not_whole => {
+                // Header-only work — a `$csp` rule — still belongs to Adblock.
+                adblock.filter_response(url, decision, &mut parts, None, &Hangup::default());
+                recording.client_response(parts.status, &parts.headers, None);
+                let rest = capture::CaptureBody { inner: body, recording };
+                let body = match not_whole {
+                    Some(Held::Start(start)) => Resumed::new(start, rest).boxed(),
+                    _ => rest.boxed(),
+                };
+                return Ok(Response::from_parts(parts, body));
+            }
+        };
         // Held until the reply is built. If the client drops this request, the
         // future is dropped with it and the hang-up stops Adblock's work.
         let waiting = Waiting::new();
@@ -703,6 +751,24 @@ fn chunked_body(bytes: Bytes) -> ResBody {
 
 fn full_body(bytes: Bytes) -> ResBody {
     Full::new(bytes).map_err(|e| match e {}).boxed()
+}
+
+/// Read what is left of a request that goes nowhere, so a capture shows it all.
+async fn discard_rest<B>(
+    held: &Held,
+    mut body: B,
+    recording: &Recording,
+) -> std::result::Result<(), BoxError>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+    B::Error: Into<BoxError>,
+{
+    if matches!(held, Held::Start(_)) {
+        while let Some(frame) = body.frame().await {
+            reported(frame.map_err(Into::into)?, |bytes| recording.request_body(bytes));
+        }
+    }
+    Ok(())
 }
 
 /// Pass a piece of a body on, after telling a capture about it.
@@ -832,7 +898,7 @@ mod tests {
     impl Upstream for CannedUpstream {
         fn send(
             &self,
-            req: Request<Full<Bytes>>,
+            req: Request<Upload>,
             _host: &str,
             _port: u16,
             _tls: bool,
@@ -853,7 +919,7 @@ mod tests {
     impl Upstream for FailingUpstream {
         fn send(
             &self,
-            _req: Request<Full<Bytes>>,
+            _req: Request<Upload>,
             _host: &str,
             _port: u16,
             _tls: bool,
@@ -1241,6 +1307,82 @@ mod tests {
         let got = captured(capture).await;
         assert!(got.text().contains("first half"));
         assert_eq!(got.head("end")["outcome"], "aborted");
+    }
+
+    /// 3 MiB in pieces, with its length, as a browser sends a file.
+    fn big_upload(url: &str) -> Request<ResBody> {
+        let pieces = (0..48).map(|i| Ok(Frame::data(Bytes::from(vec![i; 64 * 1024]))));
+        Request::post(url)
+            .header("content-length", 3 * 1024 * 1024)
+            .body(StreamBody::new(futures_util::stream::iter(pieces)).boxed())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_big_upload_is_passed_on_and_captured_whole() {
+        // A server that answers with the length it was told and the one it got.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let answer = service_fn(|req: Request<Incoming>| async move {
+                    let told = req.headers()["content-length"].to_str().unwrap().to_string();
+                    let got = req.into_body().collect().await?.to_bytes();
+                    let in_order = (0..48).all(|i| got[i * 64 * 1024] == i as u8);
+                    Ok::<_, hyper::Error>(Response::new(format!("{told} {} {in_order}", got.len())))
+                });
+                tokio::spawn(
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), answer),
+                );
+            }
+        });
+        let (proxy, state) =
+            test_proxy(&[], Arc::new(HttpClient::new()), FixedResolver::to(&["93.184.216.34:80"]));
+        let capture = capture_one(&state);
+        let url = format!("http://127.0.0.1:{port}/upload");
+        let resp = proxy.handle_forward(big_upload(&url), false).await.unwrap();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, "3145728 3145728 true");
+
+        let got = captured(capture).await;
+        assert_eq!(got.head("end")["outcome"], "forwarded");
+        assert_eq!(got.body("req").len(), 3 * 1024 * 1024, "each piece once");
+    }
+
+    #[tokio::test]
+    async fn a_capture_shows_all_of_a_big_upload_that_was_blocked() {
+        let upstream = CannedUpstream::new(StatusCode::OK, vec![], b"");
+        let (proxy, state) = test_proxy(
+            &["||ads.example.com^"],
+            upstream,
+            FixedResolver::to(&["93.184.216.34:80"]),
+        );
+        let capture = capture_one(&state);
+        let sent = proxy.handle_forward(big_upload("http://ads.example.com/up"), false).await;
+        assert!(sent.unwrap_err().is::<BlockedDropped>());
+        let got = captured(capture).await;
+        assert_eq!(got.body("req").len(), 3 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn a_page_too_big_to_edit_passes_through_whole() {
+        let page = format!("<head></head>{}", "x".repeat(5 * 1024 * 1024));
+        let page: &'static [u8] = Box::leak(page.into_boxed_str()).as_bytes();
+        let upstream = CannedUpstream::new(StatusCode::OK, vec![("content-type", "text/html")], page);
+        let (proxy, state) =
+            test_proxy(&["##.ad"], upstream, FixedResolver::to(&["93.184.216.34:80"]));
+        let capture = capture_one(&state);
+        let req = Request::get("http://example.com/")
+            .header("sec-fetch-dest", "document")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = proxy.handle_forward(req, false).await.unwrap();
+        assert!(resp.into_body().collect().await.unwrap().to_bytes() == page);
+        let got = captured(capture).await;
+        assert_eq!(got.head("end")["outcome"], "forwarded");
+        assert!(got.body("resp").as_bytes() == page, "each piece once");
     }
 
     #[tokio::test]

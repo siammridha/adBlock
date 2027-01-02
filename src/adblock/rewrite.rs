@@ -211,13 +211,18 @@ pub(crate) fn inject_into_html(html: &[u8], css: &str, script: &str) -> Option<V
 
     // Marked so the blur runtime can find this stylesheet again and take its
     // pre-sweep background rule back out once it no longer needs it.
-    let style =
-        (!css.is_empty()).then(|| format!("<style type=\"text/css\" data-ab-css>{css}</style>"));
+    let style = (!css.is_empty()).then(|| {
+        // Filter lists write this text. In CSS `<\/` is the same as `</`, but it
+        // can't close the tag.
+        let css = css.replace("</", "<\\/");
+        format!("<style type=\"text/css\" data-ab-css>{css}</style>")
+    });
     // `document.currentScript.remove()` takes our own <script> tag back out of
     // the DOM once it has run, so anti-adblock code cannot find it in
     // `document.scripts` and read the scriptlet source back. It sits after the
     // catch, so a scriptlet that throws still leaves the tag cleaned up.
     let script_tag = (!script.is_empty()).then(|| {
+        let script = script_text(script);
         format!("<script>try{{\n{script}\n}}catch(e){{}}document.currentScript.remove()</script>")
     });
 
@@ -256,6 +261,22 @@ pub(crate) fn inject_into_html(html: &[u8], css: &str, script: &str) -> Option<V
 
 /// Case-insensitive search for an ASCII needle in raw page bytes, starting at
 /// `from`.
+/// The script, with what would end its tag or hide the end of it written another
+/// way. Both mean the same as before inside a string, which is where a filter
+/// list's text goes.
+fn script_text(script: &str) -> String {
+    let script = script.replace("<!--", "\\x3c!--");
+    let mut out = String::with_capacity(script.len());
+    let mut rest = script.as_str();
+    while let Some(at) = find_ascii(rest.as_bytes(), b"</script", 0) {
+        out.push_str(&rest[..at]);
+        out.push_str("<\\/");
+        rest = &rest[at + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn find_ascii(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     haystack
         .get(from..)?
@@ -366,6 +387,18 @@ mod tests {
         assert!(ours < page, "scriptlet must precede page script");
         assert!(ours < style, "scriptlet must precede style");
         assert!(s.contains("try{\nhook()\n}catch(e){}"), "wrapped: {s}");
+    }
+
+    #[test]
+    fn text_from_a_list_cannot_leave_its_tag() {
+        let css = r#"a[href="</style><script>bad()</script>"]{}"#;
+        let js = r#"f("</script><script>bad()</SCRIPT><!--<script>")"#;
+        let out = inject_into_html(b"<head></head>", css, js).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains(r#"a[href="<\/style><script>bad()<\/script>"]{}"#), "{s}");
+        assert!(s.contains(r#"f("<\/script><script>bad()<\/SCRIPT>\x3c!--<script>")"#), "{s}");
+        assert_eq!(s.to_lowercase().matches("</script>").count(), 1, "only our own: {s}");
+        assert_eq!(s.matches("</style>").count(), 1, "only our own: {s}");
     }
 
     #[test]

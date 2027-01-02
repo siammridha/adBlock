@@ -192,7 +192,7 @@ impl Recorder {
             "body_hidden": facts.body_hidden,
         }));
         live.open(Part::Request, facts.headers);
-        Recording { live: Some(live) }
+        Recording { live: Some(Arc::new(live)) }
     }
 
     pub fn dns(&self, record: &DnsRecord) {
@@ -235,10 +235,11 @@ fn joined(headers: &HeaderMap, name: hyper::header::HeaderName) -> String {
 /// One request being captured. Does nothing when no capture wants it, so a
 /// caller reports what happens without asking first.
 ///
-/// A recording that is dropped before [`finish`](Self::finish) was cut off.
-#[derive(Default)]
+/// A clone reports about the same request. When the last one is dropped before
+/// [`finish`](Self::finish), the request was cut off.
+#[derive(Clone, Default)]
 pub struct Recording {
-    live: Option<Live>,
+    live: Option<Arc<Live>>,
 }
 
 struct Live {
@@ -275,8 +276,9 @@ impl Live {
         }
     }
 
+    /// Of an upload that goes on after the answer, the rest is left out.
     fn body(&self, part: Part, bytes: Bytes) {
-        if !bytes.is_empty() {
+        if !bytes.is_empty() && !self.ended.load(Ordering::Relaxed) {
             self.session.send(Msg::Body { id: self.id, part, at: self.at(), bytes });
         }
     }
@@ -304,7 +306,7 @@ impl Recording {
     /// `None` also once the page has left. A connection can outlast its capture
     /// by hours, and would go on copying its bytes for nobody.
     fn live(&self) -> Option<&Live> {
-        self.live.as_ref().filter(|live| !live.session.tx.is_closed())
+        self.live.as_deref().filter(|live| !live.session.tx.is_closed())
     }
 
     /// What `make` gives, which is only built when a capture wants it.

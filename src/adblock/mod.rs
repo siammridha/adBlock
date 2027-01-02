@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use adblock::cosmetic_filter_cache::ProceduralOrActionFilter;
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
-use adblock::resources::Resource;
+use adblock::resources::{PermissionMask, Resource};
 use adblock::Engine;
 
 use error::Result;
@@ -25,6 +25,7 @@ pub mod error;
 pub mod fetch;
 mod hangup;
 pub mod maintenance;
+mod picture;
 mod rewrite;
 mod routes;
 mod scriptlets;
@@ -150,7 +151,26 @@ pub struct ListEntry {
     text: String,
 }
 
+/// Where uBlock Origin publishes its own lists. Only its main branch: GitHub also
+/// serves, under the same name, what anyone proposes in a pull request.
+const UBLOCK_ORIGIN: [&str; 5] = [
+    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/",
+    "https://raw.githubusercontent.com/uBlockOrigin/uAssets/refs/heads/master/",
+    "https://ublockorigin.github.io/uAssets/",
+    "https://ublockorigin.github.io/uAssetsCDN/",
+    "https://ublockorigin.pages.dev/",
+];
+
 impl ListEntry {
+    /// Whether its rules may use the `trusted-*` scriptlets: the user's own rules
+    /// and uBlock Origin's lists.
+    fn trusted(&self) -> bool {
+        let source = self.source.as_str();
+        let leaves_folder = source.contains("..") || source.to_ascii_lowercase().contains("%2e");
+        (self.name == CUSTOM_LIST && source == CUSTOM_SOURCE)
+            || (!leaves_folder && UBLOCK_ORIGIN.iter().any(|from| source.starts_with(from)))
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -589,13 +609,22 @@ impl AdBlocker {
     /// an ordinary request. The caller asks once, with the request body it has
     /// already collected, and forwards whatever comes back without going
     /// upstream — the same shape as a block with a stand-in body, decided off
-    /// the path instead of off a rule.
+    /// the path instead of off a rule. `None` for a body the caller found too big
+    /// to hold, which none of the endpoints take.
     pub fn own_response(
         &self,
         decision: &BlockDecision,
-        body: &[u8],
+        body: Option<&[u8]>,
     ) -> Option<hyper::Response<Vec<u8>>> {
         let (handler, rest) = decision.route.as_ref()?;
+        let Some(body) = body else {
+            return Some(
+                hyper::Response::builder()
+                    .status(hyper::StatusCode::PAYLOAD_TOO_LARGE)
+                    .body(Vec::new())
+                    .expect("static too-large response is always valid"),
+            );
+        };
         // A reserved path Adblock cannot answer is still Adblock's, so it is
         // refused here rather than passed on to the site.
         let Some(served) = handler(self, rest, body) else {
@@ -661,18 +690,28 @@ impl AdBlocker {
         }
     }
 
-    /// Whether Adblock needs this response's body. The caller buffers the
-    /// response only when the answer is yes, and streams it otherwise.
-    pub fn reads_body(&self, decision: &BlockDecision, status: u16, headers: &hyper::HeaderMap) -> bool {
-        decision.wants_body
-            && (rewrite::response_is_editable(status, headers)
-                || (decision.may_blur && rewrite::response_is_blurrable_image(status, headers)))
+    /// Whether Adblock needs this response's body, and up to how many bytes of
+    /// it. The caller streams a response Adblock does not need, and one that turns
+    /// out to be longer.
+    pub fn reads_body(
+        &self,
+        decision: &BlockDecision,
+        status: u16,
+        headers: &hyper::HeaderMap,
+    ) -> Option<usize> {
+        if !decision.wants_body {
+            None
+        } else if decision.may_blur && rewrite::response_is_blurrable_image(status, headers) {
+            Some(rewrite::MAX_IMAGE_BYTES)
+        } else {
+            rewrite::response_is_editable(status, headers).then_some(rewrite::MAX_EDIT_BYTES)
+        }
     }
 
     /// Turn the response the server sent into the response to forward.
     ///
     /// `body` is the collected page when the caller was told to buffer it
-    /// (`reads_body`), and `None` otherwise — a streamed response can still
+    /// (`reads_body`) and could, and `None` otherwise — a streamed response can still
     /// pick up the header a `$csp` rule asks for.
     pub fn filter_response(
         &self,
@@ -720,17 +759,13 @@ impl AdBlocker {
     }
 
     /// Splice this page's cosmetic CSS, scriptlets and runtime into it.
-    /// `None` when there was nothing to put in, or the page is too big to be
-    /// worth copying.
+    /// `None` when there was nothing to put in.
     fn edit_page(
         &self,
         url: &str,
         parts: &mut hyper::http::response::Parts,
         body: &[u8],
     ) -> Option<ResponseEdit> {
-        if body.len() > rewrite::MAX_EDIT_BYTES {
-            return None;
-        }
         let on = self.decisions.settings();
         let scriptlets = on.scriptlets.then(|| self.scriptlet_injection(url)).flatten();
         // The scan below sees the page only as it was served, so on a page that
@@ -807,7 +842,7 @@ impl AdBlocker {
     /// somebody the settings want blurred is in it, hand back a blurred copy —
     /// the whole picture or just the boxes found, per `blur_regions`, grayscale
     /// per `blur_gray`, same as the browser runtime. `None` before detection
-    /// ever runs — settings off, too big, no model — because there is nothing
+    /// ever runs — settings off, no model — because there is nothing
     /// for the caller's log to say yet. Once detection runs, always `Some`,
     /// tagged with what it found, so a picture nobody was in can be told apart
     /// from one detection failed on.
@@ -819,9 +854,6 @@ impl AdBlocker {
     ) -> Option<ResponseEdit> {
         let on = self.decisions.settings();
         if !on.blurring_server() {
-            return None;
-        }
-        if body.len() > rewrite::MAX_IMAGE_BYTES {
             return None;
         }
         if hangup.gone() {
@@ -1118,7 +1150,7 @@ fn decode_redirect(data_url: &str) -> Option<Redirect> {
 /// not show — the parse options, the debug/optimize flags, or an upgrade of the
 /// `adblock` dependency. Every cached engine written under an older number is
 /// then ignored and rebuilt.
-const ENGINE_CACHE_FORMAT: u32 = 2;
+const ENGINE_CACHE_FORMAT: u32 = 3;
 
 /// The enabled lists in a fixed order, so the same rules always give the same
 /// engine and the same cache key however the store handed them over. The disk
@@ -1135,7 +1167,7 @@ fn enabled_in_order(lists: &[ListEntry]) -> Vec<&ListEntry> {
 
 /// Compiling the lists costs seconds; reading back the compiled form costs
 /// milliseconds. The key covers every rule that went in, so any edit to a list —
-/// its text, its name, or its enabled flag — misses the cache and the engine is
+/// its text, its name, where it came from, or its enabled flag — misses the cache and the engine is
 /// built from the rules again.
 fn engine_key(lists: &[ListEntry]) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -1144,6 +1176,7 @@ fn engine_key(lists: &[ListEntry]) -> u64 {
     for l in enabled_in_order(lists) {
         l.name.hash(&mut h);
         l.text.hash(&mut h);
+        l.trusted().hash(&mut h);
     }
     h.finish()
 }
@@ -1168,7 +1201,8 @@ fn build_engine(
 
     let mut filter_set = FilterSet::new(true);
     for l in enabled_in_order(lists) {
-        filter_set.add_filter_list(l.text.clone(), ParseOptions::default());
+        let permissions = if l.trusted() { scriptlets::TRUSTED } else { PermissionMask::default() };
+        filter_set.add_filter_list(l.text.clone(), ParseOptions { permissions, ..Default::default() });
     }
     // Not optimized: the rules are kept as written rather than combined, so a
     // matched rule can be reported as it was typed.
@@ -1929,6 +1963,66 @@ mod tests {
     }
 
     #[test]
+    fn only_trusted_lists_can_use_trusted_scriptlets() {
+        let uassets = "https://raw.githubusercontent.com/uBlockOrigin/uAssets";
+        for (source, allowed) in [
+            (format!("{uassets}/master/filters/filters.txt"), true),
+            (format!("{uassets}/refs/heads/master/filters/filters.txt"), true),
+            ("https://ublockorigin.github.io/uAssets/filters/filters.txt".into(), true),
+            (format!("{uassets}/refs/pull/1/head/filters/filters.txt"), false),
+            (format!("{uassets}/master/../refs/pull/1/head/f.txt"), false),
+            (format!("{uassets}/master/%2E./refs/pull/1/head/f.txt"), false),
+            ("http://ublockorigin.github.io/uAssets/filters/filters.txt".into(), false),
+            ("https://lists.example/l.txt".into(), false),
+            ("web ui".into(), false),
+        ] {
+            let resources = serde_json::json!([
+                { "name": "trusted-sptest.js", "aliases": ["trusted-sp.js"],
+                  "kind": { "mime": "application/javascript" },
+                  "content": "ZnVuY3Rpb24gdHJ1c3RlZFNwKCkgeyBtYXJrKCk7IH0=" },
+                { "name": "sptest.js", "aliases": [],
+                  "kind": { "mime": "application/javascript" },
+                  "content": "ZnVuY3Rpb24gc3AoKSB7IG1hcmsoKTsgfQ==" },
+            ]);
+            let (b, c) = blocker_with_resources(&["own.com##+js(trusted-sp)"], resources);
+            let rules = "one.com##+js(trusted-sp)\ntwo.com##+js(trusted-sptest)\nthree.com##+js(sptest)";
+            c.add_list("l", &source, rules.into()).unwrap();
+            let used = |url| b.scriptlet_injection(url).is_some();
+            assert!(used("https://own.com/"), "the user's own rules");
+            assert_eq!(used("https://one.com/"), allowed, "{source}");
+            assert_eq!(used("https://two.com/"), allowed, "{source}");
+            assert!(used("https://three.com/"), "an ordinary one is for every list");
+        }
+    }
+
+    #[test]
+    fn a_body_too_big_to_hold_is_refused_on_adblocks_own_paths() {
+        let (b, _) = blocker_with(&[]);
+        let req = hyper::Request::new(());
+        let own = format!("https://news.test{}cosmetic", routes::PREFIX);
+        let own = b.check_request(&own, &req, None);
+        assert_eq!(b.own_response(&own, None).unwrap().status(), 413);
+        let other = b.check_request("https://news.test/", &req, None);
+        assert!(b.own_response(&other, None).is_none());
+    }
+
+    #[test]
+    fn a_downloaded_list_cannot_take_the_place_of_the_users_rules() {
+        let (b, c) = blocker_with(&["||mine.com^"]);
+        for (url, text) in [
+            ("https://x.example/l.txt", "! Title: Custom\n||a.com^"),
+            ("https://x.example/m.txt", "! Title: custom-web\n||b.com^"),
+            ("https://x.example/custom.txt", "||c.com^"),
+        ] {
+            let entry = c.install_downloaded(url, url, text.into()).unwrap();
+            assert!(!["custom", "custom-web"].contains(&entry.name.to_lowercase().as_str()), "{}", entry.name);
+        }
+        for host in ["mine.com", "a.com", "b.com", "c.com"] {
+            assert!(b.check(&format!("https://{host}/x"), "", "image").blocked, "{host}");
+        }
+    }
+
+    #[test]
     fn scriptlet_injection_resolves_matching_rule() {
         let (b, _) = blocker_with_resources(
             &["example.com##+js(sptest)"],
@@ -2176,7 +2270,7 @@ mod tests {
         for (url, want) in [("https://khms0.maps.test/kh/1", false), ("https://photos.test/1.jpg", true)] {
             for kind in ["image", "fetch", "document"] {
                 let d = b.check(url, "https://www.maps.test/", kind);
-                assert_eq!(b.reads_body(&d, 200, &headers), want, "{url} as {kind}");
+                assert_eq!(b.reads_body(&d, 200, &headers).is_some(), want, "{url} as {kind}");
             }
         }
         std::fs::remove_dir_all(&data_dir).unwrap();
