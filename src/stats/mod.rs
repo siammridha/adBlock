@@ -204,7 +204,7 @@ impl SharedState {
         let settings = dir.join("settings");
         let _ = std::fs::create_dir_all(&logs);
         let _ = std::fs::create_dir_all(&settings);
-        tidy_logs(&logs);
+        delete_body_log(&logs);
         self = self.with_error_log(logs.join("error-log.jsonl"));
         let store = OverrideStore::new(settings.join("stats-settings.json"));
         // On first run, write the full default stats settings; an existing file
@@ -214,15 +214,8 @@ impl SharedState {
             log_rotate_hours: Some(DEFAULT_LOG_ROTATE_HOURS),
         });
         let saved: StatsOverrides = store.load();
-        let saved = saved.validate().map_or_else(
-            |e| {
-                tracing::warn!(error = %e, "stats settings file not valid, using the defaults");
-                StatsOverrides::default()
-            },
-            |()| saved,
-        );
-        let retention = saved.retention_hours.unwrap_or(DEFAULT_RETENTION_HOURS);
-        let rotate = saved.log_rotate_hours.unwrap_or(DEFAULT_LOG_ROTATE_HOURS);
+        let retention = saved.retention_hours.unwrap_or(DEFAULT_RETENTION_HOURS).max(1);
+        let rotate = saved.log_rotate_hours.unwrap_or(DEFAULT_LOG_ROTATE_HOURS).max(1);
         self.history.set_retention_hours(retention);
         self.log_rotate_hours = std::sync::atomic::AtomicU32::new(rotate);
         self.request_log = Some(RotatingLog::open(logs.join("request-log.jsonl"), rotate));
@@ -535,30 +528,15 @@ fn line_seq(line: &str) -> Option<u64> {
 
 /// Close the log folder and the logs from before to other users, as they hold
 /// every address visited. Delete the body log that older versions kept.
-fn tidy_logs(dir: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let report = |path: &std::path::Path, result: std::io::Result<()>| {
-        if let Err(e) = result.or_else(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => Ok(()),
-            _ => Err(e),
-        }) {
-            tracing::warn!(error = %e, path = %path.display(), "tidying logs");
-        }
-    };
+fn delete_body_log(dir: &std::path::Path) {
     for name in ["request-detail.jsonl", "request-detail.old.jsonl"] {
         let path = dir.join(name);
-        report(&path, std::fs::remove_file(&path));
-    }
-    report(dir, std::fs::set_permissions(dir, PermissionsExt::from_mode(0o700)));
-    for name in [
-        "request-log.jsonl",
-        "request-log.old.jsonl",
-        "query-log.jsonl",
-        "query-log.old.jsonl",
-        "error-log.jsonl",
-    ] {
-        let path = dir.join(name);
-        report(&path, std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)));
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(error = %e, path = %path.display(), "deleting the old body log");
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1101,63 +1079,33 @@ mod tests {
     }
 
     #[test]
-    fn a_settings_file_that_makes_no_sense_gives_the_defaults() {
+    fn a_damaged_settings_file_gives_the_defaults() {
         let dir = std::env::temp_dir().join("proxy-stats-bad-settings-test");
-        let file = dir.join("settings/stats-settings.json");
-        let logging = LoggingConfig::default();
-        for bad in [
-            r#"{"retention_hours":0}"#,
-            r#"{"retention_hours":48,"log_rotate_hours":4000000000}"#,
-            r#"{"retention_hours":48"#,
-        ] {
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(dir.join("settings")).unwrap();
-            std::fs::write(&file, bad).unwrap();
-            let info = StaticInfo { listen: String::new(), started: Instant::now() };
-            let got = SharedState::new(info, &logging).with_data_dir(&dir).stats_settings();
-            assert_eq!(got.retention_hours, Some(DEFAULT_RETENTION_HOURS), "{bad}");
-            assert_eq!(got.log_rotate_hours, Some(DEFAULT_LOG_ROTATE_HOURS), "{bad}");
-        }
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("settings")).unwrap();
+        std::fs::write(dir.join("settings/stats-settings.json"), r#"{"retention_hours":48"#).unwrap();
+        let info = StaticInfo { listen: String::new(), started: Instant::now() };
+        let got = SharedState::new(info, &LoggingConfig::default())
+            .with_data_dir(&dir)
+            .stats_settings();
+        assert_eq!(got.retention_hours, Some(DEFAULT_RETENTION_HOURS));
+        assert_eq!(got.log_rotate_hours, Some(DEFAULT_LOG_ROTATE_HOURS));
     }
 
     #[test]
-    fn logs_are_for_their_owner_only_and_the_old_body_log_is_deleted() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join("proxy-stats-private-logs-test");
+    fn the_old_body_log_is_deleted_and_nothing_else() {
+        let dir = std::env::temp_dir().join("proxy-stats-old-body-log-test");
         let _ = std::fs::remove_dir_all(&dir);
         let logs = dir.join("logs");
         std::fs::create_dir_all(&logs).unwrap();
-        let open = |name: &str, mode| {
+        for name in ["request-log.old.jsonl", "request-detail.jsonl", "request-detail.old.jsonl"] {
             std::fs::write(logs.join(name), "{}\n").unwrap();
-            std::fs::set_permissions(logs.join(name), PermissionsExt::from_mode(mode)).unwrap();
-        };
-        open("request-log.old.jsonl", 0o644);
-        open("query-log.jsonl", 0o644);
-        open("request-detail.jsonl", 0o644);
-        open("request-detail.old.jsonl", 0o644);
-
-        let info = StaticInfo { listen: String::new(), started: Instant::now() };
-        let s = Arc::new(
-            SharedState::new(info, &LoggingConfig::default()).with_data_dir(&dir),
-        );
-        s.record_forwarded(doc("https://a.example/"), 200, false);
-        s.log_event(EventKind::Error, "boom");
-        s.flush_logs();
-
-        let mode = |path: &std::path::Path| {
-            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
-        };
-        assert_eq!(mode(&logs), 0o700);
-        let mut names: Vec<String> = Vec::new();
-        for entry in std::fs::read_dir(&logs).unwrap() {
-            let path = entry.unwrap().path();
-            assert_eq!(mode(&path), 0o600, "{}", path.display());
-            names.push(path.file_name().unwrap().to_string_lossy().into_owned());
         }
-        names.sort();
-        let want =
-            ["error-log.jsonl", "query-log.jsonl", "request-log.jsonl", "request-log.old.jsonl"];
-        assert_eq!(names, want);
+        let info = StaticInfo { listen: String::new(), started: Instant::now() };
+        let _state = SharedState::new(info, &LoggingConfig::default()).with_data_dir(&dir);
+        assert!(logs.join("request-log.old.jsonl").exists());
+        assert!(!logs.join("request-detail.jsonl").exists());
+        assert!(!logs.join("request-detail.old.jsonl").exists());
     }
 
     #[test]

@@ -3,7 +3,6 @@
 //! copy — no shared helpers.
 
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
@@ -59,7 +58,7 @@ impl<T: Entry + Clone> PersistedSet<T> {
             self.header,
             entries.iter().map(Entry::format).collect::<Vec<_>>().join("\n")
         );
-        replace_file(&self.path, &body, 0o644)
+        replace_file(&self.path, &body)
             .map_err(|e| Error::Config(format!("writing {}: {e}", self.path.display())))
     }
 }
@@ -88,7 +87,7 @@ impl<T: Default + Serialize + DeserializeOwned> OverrideStore<T> {
                 .map_err(|e| format!("creating {}: {e}", dir.display()))?;
         }
         let body = serde_json::to_string_pretty(overrides).map_err(|e| e.to_string())?;
-        replace_file(&self.path, &body, 0o644)
+        replace_file(&self.path, &body)
             .map_err(|e| format!("writing {}: {e}", self.path.display()))
     }
 
@@ -117,8 +116,14 @@ fn read(path: &Path) -> Option<String> {
 }
 
 /// Put `body` in place of the file in one step, so a crash leaves the old file or
-/// the new one, never half of one.
-pub(super) fn replace_file(path: &Path, body: &str, mode: u32) -> std::io::Result<()> {
+/// the new one, never half of one. Where that is not possible, such as for a file
+/// mounted on its own, it is written in place.
+pub(super) fn replace_file(path: &Path, body: &str) -> std::io::Result<()> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    swap_file(&path, body).or_else(|_| std::fs::write(&path, body))
+}
+
+fn swap_file(path: &Path, body: &str) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
@@ -126,8 +131,10 @@ pub(super) fn replace_file(path: &Path, body: &str, mode: u32) -> std::io::Resul
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    let mut file =
-        std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    if let Ok(old) = std::fs::metadata(path) {
+        file.set_permissions(old.permissions())?;
+    }
     file.write_all(body.as_bytes())?;
     file.sync_all()?;
     std::fs::rename(&tmp, path)

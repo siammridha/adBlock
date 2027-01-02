@@ -152,7 +152,7 @@ impl Tester {
             return None;
         }
         Some(match rest {
-            "" | "/" => page(),
+            "" | "/" => html(PAGE.to_string()),
             "/rules.txt" => text(
                 "text/plain; charset=utf-8",
                 RULES
@@ -287,15 +287,6 @@ fn text(content_type: &str, body: String) -> Res {
 
 fn html(body: String) -> Res {
     text("text/html; charset=utf-8", body)
-}
-
-/// The test page. No other page may show it in a frame. Its own frames carry no
-/// such rule, as one of them is served from another host.
-fn page() -> Res {
-    let mut res = html(PAGE.to_string());
-    res.headers_mut()
-        .insert(hyper::header::X_FRAME_OPTIONS, hyper::header::HeaderValue::from_static("DENY"));
-    res
 }
 
 fn json_res(v: serde_json::Value) -> Res {

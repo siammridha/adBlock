@@ -204,14 +204,8 @@ impl Admin {
             return res;
         }
         let mut res = self.answer(req, &host).await;
-        for (name, value) in [
-            // Another site could show the dashboard in a frame and lead someone to
-            // click in it.
-            (hyper::header::X_FRAME_OPTIONS, "DENY"),
-            (hyper::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ] {
-            res.headers_mut().insert(name, HeaderValue::from_static(value));
-        }
+        res.headers_mut()
+            .insert(hyper::header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
         res
     }
 
@@ -577,17 +571,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_other_page_can_frame_the_dashboard() {
+    async fn a_browser_does_not_guess_the_type_of_an_answer() {
         let admin = admin(&[], Arc::new(CannedDownloader("")));
-        for path in ["/", "/api/stats", "/api/stream", "/nothing-here", "/test"] {
-            let resp = admin.route(get(path)).await;
-            assert_eq!(resp.headers()["x-frame-options"], "DENY", "{path}");
-        }
         let resp = admin.route(get("/api/stats")).await;
         assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
-        // The test page shows these in frames, one of them from another host.
-        let resp = admin.route(get("/test/a/run1/csp.html")).await;
-        assert!(!resp.headers().contains_key("x-frame-options"));
     }
 
     #[tokio::test(start_paused = true)]

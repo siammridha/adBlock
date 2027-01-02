@@ -8,13 +8,13 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-/// A file of this size is rotated even when it is not old enough yet.
-const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
+/// A file of this size is rotated even when it is not old enough yet. About five
+/// million rows, so that only a flood of requests gets there first.
+const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// How much a page reads from disk at a time.
 const BLOCK: u64 = 64 * 1024;
@@ -234,7 +234,7 @@ impl Shared {
             g.bytes = 0;
         }
         if g.file.is_none() {
-            match OpenOptions::new().create(true).append(true).mode(0o600).open(&self.path) {
+            match OpenOptions::new().create(true).append(true).open(&self.path) {
                 Ok(f) => g.file = Some(f),
                 Err(e) => {
                     tracing::warn!(error = %e, path = %self.path.display(), "opening log");

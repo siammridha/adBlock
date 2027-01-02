@@ -176,30 +176,6 @@
   .searchwrap .sx:hover { color:var(--fg); }
   .empty { color:var(--muted); font-size:12px; padding:14px 8px; text-align:center; }
   a { color:var(--accent); }
-  /* request rows: click to expand request/response body */
-  tr.rq { cursor:pointer; }
-  /* only the URL cell wraps; time/method/status/type stay one line */
-  tr.rq td { white-space:nowrap; }
-  tr.rq td.msg { white-space:normal; }
-  /* block attribution under the URL: rule chip + source-list pill */
-  tr.rq .bb { margin-top:3px; display:flex; align-items:center; gap:6px;
-    font-size:11px; color:var(--muted); flex-wrap:wrap; }
-  tr.rq .bb .bb-rule { font:11px/1.6 ui-monospace,Menlo,Consolas,monospace;
-    color:var(--blocked); background:rgba(249,115,22,.12); border:1px solid rgba(249,115,22,.25);
-    border-radius:5px; padding:0 6px; word-break:break-all; }
-  tr.rq .bb .bb-list { color:var(--muted); border:1px solid var(--border);
-    background:var(--panel2); border-radius:20px; padding:0 8px; font-weight:600;
-    white-space:nowrap; }
-  tr.rq .sj { margin-top:3px; display:flex; align-items:center; gap:6px;
-    font-size:11px; color:var(--muted); flex-wrap:wrap; }
-  tr.rq .sj .sj-name { font:11px/1.6 ui-monospace,Menlo,Consolas,monospace;
-    color:var(--accent); background:rgba(99,102,241,.12); border:1px solid rgba(99,102,241,.28);
-    border-radius:5px; padding:0 6px; white-space:nowrap; }
-  /* SNI hidden via Encrypted Client Hello (ECH config learned from DNS). */
-  tr.rq .ech-tag { display:inline-block; margin-left:7px; font:10px/1.5 ui-monospace,Menlo,Consolas,monospace;
-    color:var(--ok); background:rgba(34,197,94,.12); border:1px solid rgba(34,197,94,.3);
-    border-radius:5px; padding:0 5px; font-weight:700; letter-spacing:.03em; vertical-align:middle;
-    white-space:nowrap; }
   /* row background tinted by status class (2xx/3xx/4xx/5xx/blocked) */
   tr.st-ok td   { background:rgba(34,197,94,.06); }
   tr.st-info td { background:rgba(56,189,248,.06); }
@@ -210,7 +186,6 @@
   #errors tr.err { cursor:pointer; }
   #errors tr.err:hover td { background:var(--panel2); }
   #errors tr.rq-detail td { background:var(--panel2); }
-  tr.rq:hover td { background:var(--panel2); }
   tr.rq-detail td { background:var(--panel2); font-size:12px; padding:10px 12px; }
   .rq-detail .lbl { color:var(--muted); font-size:11px; text-transform:uppercase;
     letter-spacing:.06em; margin:8px 0 3px; }
@@ -427,7 +402,8 @@
       </span>
       <span class="chips">
         <span class="chips" id="rq-live-tools">
-          <span class="chip" id="rq-new" style="display:none"></span>
+          <span class="hint" id="rq-far"></span>
+          <span class="chip new" id="rq-new" style="display:none"></span>
           <span class="searchwrap">
             <input type="text" id="rq-search" placeholder="search loaded url / method / status / rule…">
             <span class="sx" id="rq-sx">✕</span>
@@ -487,7 +463,8 @@
   <section class="panel tabpane" id="pane-dns">
     <h2>DNS
       <span class="chips" style="margin-left:auto">
-        <span class="chip" id="dq-new" style="display:none"></span>
+        <span class="hint" id="dq-far"></span>
+        <span class="chip new" id="dq-new" style="display:none"></span>
         <span class="searchwrap">
           <input type="text" id="dq-search" placeholder="search loaded domain / type / outcome / rule…">
           <span class="sx" id="dq-sx">✕</span>
@@ -1248,6 +1225,24 @@ function say(el, msg){
   el.classList.toggle("bad", /^failed|required$|^DNS resolver disabled/.test(msg));
 }
 
+async function getJson(url, options){
+  const r = await fetch(url, options);
+  const d = await r.json();
+  if(!r.ok || d.error) throw new Error(d.error || r.status);
+  return d;
+}
+const postJson = (url, body)=>getJson(url, {method:"POST",
+  headers:{"content-type":"application/json"}, body: JSON.stringify(body)});
+// Post a form and say beside it how that went. Gives the answer, or null.
+async function submit(url, body, status, busy = "saving…", done = "saved ✓ (applied live, persisted)"){
+  say($(status), busy);
+  try {
+    const d = await postJson(url, body);
+    say($(status), done);
+    return d;
+  } catch(e){ say($(status), "failed: " + e.message); return null; }
+}
+
 function fmtDur(s){
   const d=Math.floor(s/86400), h=Math.floor(s%86400/3600),
         m=Math.floor(s%3600/60), sec=s%60;
@@ -1338,7 +1333,7 @@ function renderTop(id, rows, barColor, isBlocked){
     const bar = tr.querySelector(".topbar i");
     bar.style.width = (100*r.count/max).toFixed(1) + "%";
     bar.style.background = barColor;
-    tr.lastChild.appendChild(ruleButton(r.domain, isBlocked));
+    tr.lastChild.innerHTML = ruleButton(r.domain, isBlocked);
     tb.appendChild(tr);
   }
 }
@@ -1396,9 +1391,7 @@ $("ov-reset").addEventListener("click", async ()=>{
   const b = $("ov-reset");
   b.disabled = true;
   try {
-    const r = await fetch("/api/stats/reset", {method:"POST", headers:{"content-type":"application/json"}});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
+    const d = await postJson("/api/stats/reset", {});
     renderStats(d); // the response is a fresh stats document — repaint now
     refreshDns();   // the DNS-upstream health table reset too
   } catch(e){ b.textContent = "failed: " + e.message; }
@@ -1410,7 +1403,7 @@ $("ov-reset").addEventListener("click", async ()=>{
 // POST /api/server/config and repaint from /api/server (the source of truth).
 async function refreshServer(){
   try {
-    const r = await fetch("/api/server"); const d = await r.json();
+    const d = await getJson("/api/server");
     // Proxy (Dashboard). Hidden entirely when the proxy can't be controlled.
     if(d.proxy_controllable === false){
       $("proxy-ctl").style.display = "none";
@@ -1430,16 +1423,7 @@ async function refreshServer(){
 }
 
 async function postServer(body, statusId, busyMsg){
-  const el = $(statusId);
-  say(el, busyMsg);
-  try {
-    const r = await fetch("/api/server/config", {method:"POST",
-      headers:{"content-type":"application/json"}, body:JSON.stringify(body)});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
-    say(el, "saved ✓ (applied live, persisted)");
-    refreshServer();
-  } catch(e){ say(el, "failed: " + e.message); }
+  if(await submit("/api/server/config", body, statusId, busyMsg)) refreshServer();
 }
 $("px-enabled").addEventListener("change", ()=>{ $("px-listen").disabled = !$("px-enabled").checked; });
 $("px-save").addEventListener("click", ()=>{
@@ -1456,25 +1440,17 @@ $("px-save").addEventListener("click", ()=>{
 // ---- proxy egress policy: resolver-only DNS, disable-IPv6 ------------------
 async function refreshProxyCfg(){
   try {
-    const r = await fetch("/api/proxy"); const d = await r.json();
+    const d = await getJson("/api/proxy");
     $("eg-resolver-only").checked = !!d.resolver_only;
     $("eg-disable-ipv6").checked = !!d.disable_ipv6;
   } catch(e){}
 }
 $("eg-save").addEventListener("click", async ()=>{
-  const el = $("eg-status"); say(el, "saving…");
   const body = {
     resolver_only: $("eg-resolver-only").checked,
     disable_ipv6: $("eg-disable-ipv6").checked,
   };
-  try {
-    const r = await fetch("/api/proxy/config", {method:"POST",
-      headers:{"content-type":"application/json"}, body: JSON.stringify(body)});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
-    say(el, "saved ✓ (applied live, persisted)");
-    refreshProxyCfg();
-  } catch(e){ say(el, "failed: " + e.message); }
+  if(await submit("/api/proxy/config", body, "eg-status")) refreshProxyCfg();
 });
 
 // ---- adblock master switch, shown with the proxy settings -----------------
@@ -1482,21 +1458,14 @@ $("eg-save").addEventListener("click", async ()=>{
 // the rest, and posting only this key leaves the others alone.
 async function refreshAdblockEnabled(){
   try {
-    const r = await fetch("/api/adblock"); const d = await r.json();
+    const d = await getJson("/api/adblock");
     $("ab-enabled").checked = !!d.enabled;
   } catch(e){}
 }
 $("abe-save").addEventListener("click", async ()=>{
-  const el = $("abe-status"); say(el, "saving…");
-  try {
-    const r = await fetch("/api/adblock/config", {method:"POST",
-      headers:{"content-type":"application/json"},
-      body: JSON.stringify({enabled: $("ab-enabled").checked})});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
-    say(el, "saved ✓ (applied live, persisted)");
+  if(await submit("/api/adblock/config", {enabled: $("ab-enabled").checked}, "abe-status")){
     refreshAdblockEnabled();
-  } catch(e){ say(el, "failed: " + e.message); }
+  }
 });
 
 // ---- adblock settings: which rules adblock may act on ---------------------
@@ -1504,7 +1473,7 @@ $("abe-save").addEventListener("click", async ()=>{
 // response and forwards what comes back, so it has nothing to switch off.
 async function refreshAdblockCfg(){
   try {
-    const r = await fetch("/api/adblock"); const d = await r.json();
+    const d = await getJson("/api/adblock");
     $("ab-redirect").checked = !!d.redirect;
     $("ab-removeparam").checked = !!d.removeparam;
     $("ab-csp").checked = !!d.csp;
@@ -1555,24 +1524,16 @@ $("blur-amount").addEventListener("input", blurSlides);
 $("blur-strictness").addEventListener("input", blurSlides);
 // Both panels post to the same endpoint, each sending only its own switches.
 // Adblock leaves anything absent alone, so neither can undo the other.
-async function saveAdblockCfg(el, body){
-  say(el, "saving…");
-  try {
-    const r = await fetch("/api/adblock/config", {method:"POST",
-      headers:{"content-type":"application/json"}, body: JSON.stringify(body)});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
-    say(el, "saved ✓ (applied live, persisted)");
-    refreshAdblockCfg();
-  } catch(e){ say(el, "failed: " + e.message); }
+async function saveAdblockCfg(status, body){
+  if(await submit("/api/adblock/config", body, status)) refreshAdblockCfg();
 }
 $("ab-save").addEventListener("click", ()=>
-  saveAdblockCfg($("ab-status"),
+  saveAdblockCfg("ab-status",
     {redirect: $("ab-redirect").checked, removeparam: $("ab-removeparam").checked,
      csp: $("ab-csp").checked, cosmetic: $("inj-cosmetic").checked,
      scriptlets: $("inj-scriptlets").checked, runtime: $("inj-runtime").checked}));
 $("blur-save").addEventListener("click", ()=>
-  saveAdblockCfg($("blur-status"),
+  saveAdblockCfg("blur-status",
     {blur: $("blur-on").checked, blur_server: $("blur-server").checked, blur_men: $("blur-men").checked,
      blur_women: $("blur-women").checked, blur_images: $("blur-images").checked,
      blur_videos: $("blur-videos").checked, blur_gray: $("blur-gray").checked,
@@ -1588,29 +1549,19 @@ $("blur-save").addEventListener("click", ()=>
 // ---- rule-type tester: whether /test is served at all ---------------------
 async function refreshTester(){
   try {
-    const r = await fetch("/api/tester"); const d = await r.json();
+    const d = await getJson("/api/tester");
     $("ts-enabled").checked = !!d.enabled;
   } catch(e){}
 }
 $("ts-save").addEventListener("click", async ()=>{
-  const el = $("ts-status"); say(el, "saving…");
-  try {
-    const r = await fetch("/api/tester/config", {method:"POST",
-      headers:{"content-type":"application/json"},
-      body: JSON.stringify({enabled: $("ts-enabled").checked})});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
-    say(el, "saved ✓ (applied live, persisted)");
-    refreshTester();
-  } catch(e){ say(el, "failed: " + e.message); }
+  if(await submit("/api/tester/config", {enabled: $("ts-enabled").checked}, "ts-status")) refreshTester();
 });
 
 // ---- certificates tab -----------------------------------------------------
 async function refreshCerts(){
   const status = $("certs-status");
   try {
-    const r = await fetch("/api/certs"); const d = await r.json();
-    if(d.error) throw new Error(d.error);
+    const d = await getJson("/api/certs");
     const rows = d.certs || [];
     $("certs-empty").style.display = rows.length ? "none" : "";
     $("certs-rows").innerHTML = rows.map(c=>{
@@ -1634,36 +1585,27 @@ async function refreshCerts(){
     }).join("");
     for(const b of document.querySelectorAll(".ca-act"))
       b.addEventListener("click", ()=>certAction({action:"activate", name:b.dataset.name},
-        "activating "+b.dataset.name+"…", status, true));
+        "activating "+b.dataset.name+"…", "certs-status", "done ✓ — restart the proxy to apply"));
     for(const b of document.querySelectorAll(".ca-del"))
       b.addEventListener("click", ()=>{
         if(!confirm("Delete stored CA \""+b.dataset.name+"\"?")) return;
-        certAction({action:"delete", name:b.dataset.name}, "deleting…", status, false);
+        certAction({action:"delete", name:b.dataset.name}, "deleting…", "certs-status");
       });
     say(status, "");
   } catch(e){ say(status, "failed: " + e.message); }
 }
 
-async function certAction(body, busyMsg, statusEl, restartHint){
-  say(statusEl, busyMsg);
-  try {
-    const r = await fetch("/api/certs", {method:"POST",
-      headers:{"content-type":"application/json"}, body: JSON.stringify(body)});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
-    say(statusEl, restartHint ? "done ✓ — restart the proxy to apply" : "done ✓");
-    refreshCerts();
-    return d;
-  } catch(e){ say(statusEl, "failed: " + e.message); throw e; }
+async function certAction(body, busy, status, done = "done ✓"){
+  const d = await submit("/api/certs", body, status, busy, done);
+  if(d) refreshCerts();
+  return d;
 }
 
 $("ca-add-btn").addEventListener("click", async ()=>{
-  const status = $("ca-add-status");
-  try {
-    await certAction({action:"add", name:$("ca-add-name").value,
-      cert:$("ca-add-cert").value, key:$("ca-add-key").value}, "validating + saving…", status, false);
-    $("ca-add-name").value = ""; $("ca-add-cert").value = ""; $("ca-add-key").value = "";
-  } catch(e){}
+  const fields = [$("ca-add-name"), $("ca-add-cert"), $("ca-add-key")];
+  const [name, cert, key] = fields.map(f=>f.value);
+  if(await certAction({action:"add", name, cert, key}, "validating + saving…", "ca-add-status"))
+    for(const f of fields) f.value = "";
 });
 
 function saveBlob(blob, name){
@@ -1789,7 +1731,7 @@ function handleEvent(e){
 // request/DNS streams): seed the panel from it before live SSE takes over.
 async function loadErrors(){
   try {
-    const r = await fetch("/api/errors"); const d = await r.json();
+    const d = await getJson("/api/errors");
     for(const e of d.errors){ errorTotal++; pushRow($("errors"), e); }
     updateErrorBadges();
   } catch {}
@@ -1850,8 +1792,8 @@ function showTab(pane){
   // redraw once it is shown. Deferred so the very first showTab() call — which
   // runs before the lists are constructed — still resolves them.
   requestAnimationFrame(()=>{
-    if(pane === "pane-requests"){ rqVL.redraw(); capVL.redraw(); }
-    else if(pane === "pane-dns") dqVL.redraw();
+    if(pane === "pane-requests"){ rqLog.redraw(); capVL.redraw(); }
+    else if(pane === "pane-dns") dqLog.redraw();
   });
   localStorage.setItem("tab", pane);
   localStorage.setItem("tab:" + sec, pane);
@@ -1871,7 +1813,7 @@ for(const it of document.querySelectorAll("#sidebar .side-item"))
 
 async function refreshBlocklists(){
   try {
-    const r = await fetch("/api/blocklists"); const d = await r.json();
+    const d = await getJson("/api/blocklists");
     // `custom` has its own tab; this table is URL/file lists only.
     const lists = d.lists.filter(l=>l.name!=="custom");
     $("blocklists").innerHTML = lists.map(l=>{
@@ -1908,26 +1850,16 @@ async function refreshBlocklists(){
 async function loadCustom(){
   say($("cf-status"), "loading…");
   try {
-    const r = await fetch("/api/blocklist?name=custom");
-    const d = await r.json();
-    if(d.error) throw new Error(d.error);
+    const d = await getJson("/api/blocklist?name=custom");
     $("cf-text").value = d.text;
     say($("cf-status"), "");
   } catch(e){ say($("cf-status"), "failed: " + e.message); }
 }
 $("cf-reload").addEventListener("click", loadCustom);
 $("cf-save").addEventListener("click", async ()=>{
-  say($("cf-status"), "saving + rebuilding engine…");
   $("cf-save").disabled = true;
-  try {
-    const r = await fetch("/api/blocklists",{method:"POST",
-      headers:{"content-type":"application/json"},
-      body:JSON.stringify({name:"custom", rules:$("cf-text").value, replace:true})});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
-    say($("cf-status"), "saved ✓ (engine rebuilt)");
-    refreshBlocklists();
-  } catch(e){ say($("cf-status"), "failed: " + e.message); }
+  if(await submit("/api/blocklists", {name:"custom", rules:$("cf-text").value, replace:true},
+      "cf-status", "saving + rebuilding engine…", "saved ✓ (engine rebuilt)")) refreshBlocklists();
   $("cf-save").disabled = false;
 });
 
@@ -1937,17 +1869,11 @@ async function deleteList(name){
 }
 
 async function postBlocklist(body, busyMsg){
-  say($("bl-status"), busyMsg);
   $("bl-add").disabled = true;
-  try {
-    const r = await fetch("/api/blocklists",{method:"POST",
-      headers:{"content-type":"application/json"}, body:JSON.stringify(body)});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
-    say($("bl-status"), "done ✓ (engine rebuilt)");
+  if(await submit("/api/blocklists", body, "bl-status", busyMsg, "done ✓ (engine rebuilt)")){
     $("bl-url").value = "";
     refreshBlocklists();
-  } catch(e){ say($("bl-status"), "failed: " + e.message); }
+  }
   $("bl-add").disabled = false;
 }
 $("bl-add").addEventListener("click", ()=>{
@@ -1958,7 +1884,7 @@ $("bl-add").addEventListener("click", ()=>{
 // ---- excluded domains tab: blind-tunnel bypass list -----------------------
 async function refreshExclusions(){
   try {
-    const r = await fetch("/api/exclusions"); const d = await r.json();
+    const d = await getJson("/api/exclusions");
     const domains = d.domains || [];
     $("exclusions").innerHTML = domains.map(x=>{
       const n = esc(x.domain);
@@ -1978,17 +1904,11 @@ async function refreshExclusions(){
 }
 
 async function postExclusion(body, busyMsg){
-  say($("ex-status"), busyMsg);
   $("ex-add").disabled = true;
-  try {
-    const r = await fetch("/api/exclusions",{method:"POST",
-      headers:{"content-type":"application/json"}, body:JSON.stringify(body)});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
-    say($("ex-status"), "done ✓");
+  if(await submit("/api/exclusions", body, "ex-status", busyMsg, "done ✓")){
     $("ex-domain").value = "";
     refreshExclusions();
-  } catch(e){ say($("ex-status"), "failed: " + e.message); }
+  }
   $("ex-add").disabled = false;
 }
 $("ex-add").addEventListener("click", ()=>{
@@ -2002,7 +1922,7 @@ let loginEdit = null;  // the row being edited; kept across refreshes with what 
 
 async function refreshLogins(){
   try {
-    const r = await fetch("/api/credentials"); const d = await r.json();
+    const d = await getJson("/api/credentials");
     $("logins").innerHTML = d.logins.map(x=>{
       const n = esc(x.name);
       return `<tr data-name="${n}"><td><input type="checkbox" class="lg-on"${x.enabled?" checked":""} aria-label="Use ${n}"></td>`+
@@ -2061,17 +1981,9 @@ function wireLoginRow(row, save){
 }
 
 async function postLogin(body){
-  let ok = false;
-  try {
-    const r = await fetch("/api/credentials",{method:"POST",
-      headers:{"content-type":"application/json"}, body:JSON.stringify(body)});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
-    say($("lg-status"), "saved ✓");
-    ok = true;
-  } catch(e){ say($("lg-status"), "failed: " + e.message); }
+  const d = await submit("/api/credentials", body, "lg-status", "saving…", "saved ✓");
   refreshLogins();
-  return ok;
+  return d;
 }
 wireLoginRow($("lg-add"), async ()=>{
   if(await postLogin(loginFields($("lg-add"))))
@@ -2081,7 +1993,7 @@ wireLoginRow($("lg-add"), async ()=>{
 // ---- pictures the server side blur skips ----------------------------------
 async function refreshBlurSkips(){
   try {
-    const r = await fetch("/api/adblock/blur-skip"); const d = await r.json();
+    const d = await getJson("/api/adblock/blur-skip");
     $("blur-skips").innerHTML = d.urls.map(x=>{
       const n = esc(x.url);
       return `<tr><td><input type="checkbox" class="bs-on" data-url="${n}" aria-label="Skip ${n}"${x.enabled?" checked":""}></td>`+
@@ -2098,14 +2010,8 @@ async function refreshBlurSkips(){
 
 async function postBlurSkip(body){
   $("bs-add").disabled = true;
-  try {
-    const r = await fetch("/api/adblock/blur-skip",{method:"POST",
-      headers:{"content-type":"application/json"}, body:JSON.stringify(body)});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
-    say($("bs-status"), "saved ✓");
-    if(!("delete" in body || "enabled" in body)) $("bs-url").value = "";
-  } catch(e){ say($("bs-status"), "failed: " + e.message); }
+  const saved = await submit("/api/adblock/blur-skip", body, "bs-status", "saving…", "saved ✓");
+  if(saved && !("delete" in body || "enabled" in body)) $("bs-url").value = "";
   refreshBlurSkips();
   $("bs-add").disabled = false;
 }
@@ -2118,7 +2024,7 @@ $("bs-url").addEventListener("keydown", e=>{ if(e.key==="Enter") $("bs-add").cli
 // ---- excluded from statistics --------------------------------------------
 async function refreshStatsExclusions(){
   try {
-    const r = await fetch("/api/stats/exclusions"); const d = await r.json();
+    const d = await getJson("/api/stats/exclusions");
     const domains = d.domains || [];
     $("stats-exclusions").innerHTML = domains.map(dom=>{
       const n = esc(dom);
@@ -2133,17 +2039,11 @@ async function refreshStatsExclusions(){
 }
 
 async function postStatsExclusion(body, busyMsg){
-  say($("sx-status"), busyMsg);
   $("sx-add").disabled = true;
-  try {
-    const r = await fetch("/api/stats/exclusions",{method:"POST",
-      headers:{"content-type":"application/json"}, body:JSON.stringify(body)});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
-    say($("sx-status"), "done ✓");
+  if(await submit("/api/stats/exclusions", body, "sx-status", busyMsg, "done ✓")){
     $("sx-domain").value = "";
     refreshStatsExclusions();
-  } catch(e){ say($("sx-status"), "failed: " + e.message); }
+  }
   $("sx-add").disabled = false;
 }
 $("sx-add").addEventListener("click", ()=>{
@@ -2157,11 +2057,7 @@ async function runRuleTest(){
   if(!url){ return; }
   $("rt-result").innerHTML = `<p class="hint">testing…</p>`;
   try {
-    const r = await fetch("/api/check",{method:"POST",
-      headers:{"content-type":"application/json"},
-      body:JSON.stringify({url, type: $("rt-type").value})});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
+    const d = await postJson("/api/check", {url, type: $("rt-type").value});
     const blocked = d.outcome==="blocked";
     let html = `<div class="row" style="border:none"><span class="k ${blocked?'blocked':'info'}"`
       + (blocked?``:` style="background:rgba(34,197,94,.15);color:var(--ok)"`)
@@ -2195,34 +2091,30 @@ function statusTint(s){
 // Drop the query string for display: "…/ads.js?id=1&x" → "…/ads.js"
 function stripQuery(u){ const i = u.indexOf("?"); return i<0 ? u : u.slice(0,i); }
 const PAGE = 100;   // records fetched per page
-// Fixed row heights, one per list. Each must match the matching CSS row height.
-// Both logs use compact single-line rows (.vrow height); the request log's URL
-// column truncates with an ellipsis rather than wrapping.
-const RQ_ROW_H = 30;   // request log (must match .vrow height in CSS)
-const DQ_ROW_H = 30;   // dns query log (must match .vrow height in CSS)
+const SEARCH_PAGE = 500;
+const MAX_ROWS = 2000;       // rows kept while new ones come in at the top
+const MAX_SEARCHED = 50000;  // rows a search reads back through
+const MAX_EXTRA = 50000;
+const MAX_WAITING = 1000;    // new rows held while the list is scrolled down
+const LOG_ROW_H = 30;        // must match the .vrow height in CSS
 
-// One-click block/unblock into the custom list. Shared by the request rows, the
-// DNS rows, and the top-domain tables (renderTop), so all filtering stays one
-// rule set.
-function ruleButton(domain, isBlocked){
-  const btn = document.createElement("button");
-  btn.className = "ghost mini";
-  btn.textContent = isBlocked ? "unblock" : "block";
-  btn.title = (isBlocked ? "@@||" : "||") + domain + "^ → custom list";
-  btn.addEventListener("click", async e=>{
-    e.stopPropagation();
-    btn.disabled = true; btn.textContent = "…";
-    try {
-      const r = await fetch("/api/blocklists", {method:"POST",
-        headers:{"content-type":"application/json"},
-        body: JSON.stringify({name:"custom", rules:(isBlocked?"@@||":"||")+domain+"^"})});
-      if(!r.ok) throw new Error((await r.json()).error || r.status);
-      btn.textContent = "✓ " + (isBlocked ? "unblocked" : "blocked");
-      loadCustom();
-    } catch(err){ btn.textContent = "failed"; btn.title = err.message; btn.disabled = false; }
-  });
-  return btn;
+// Block or unblock a domain with one click, through the custom list. Returned as
+// text because the log rows are redrawn all the time; one listener serves them all.
+function ruleButton(domain, blocked){
+  return `<button class="ghost mini rule-btn" data-domain="${esc(domain)}" data-blocked="${blocked?1:0}" `+
+    `title="${blocked?"@@||":"||"}${esc(domain)}^ → custom list">${blocked?"unblock":"block"}</button>`;
 }
+document.addEventListener("click", async e=>{
+  const btn = e.target.closest(".rule-btn");
+  if(!btn) return;
+  const blocked = btn.dataset.blocked === "1";
+  btn.disabled = true; btn.textContent = "…";
+  try {
+    await postJson("/api/blocklists", {name:"custom", rules:(blocked?"@@||":"||")+btn.dataset.domain+"^"});
+    btn.textContent = "✓ " + (blocked ? "unblocked" : "blocked");
+    loadCustom();
+  } catch(err){ btn.textContent = "failed"; btn.title = err.message; btn.disabled = false; }
+});
 
 // A windowed renderer over a fixed-height row list. `render(item, el)` fills a
 // recycled row element; `onNearBottom()` fires when the tail scrolls into view
@@ -2275,50 +2167,127 @@ function makeVirtualList(scroller, render, onNearBottom, rowH, onTop){
   };
 }
 
-// ==== request log ==========================================================
-let rqAll = [];             // loaded records, newest-first
-const rqBySeq = new Map();  // seq → record (dedup + live updates)
-let rqOldest = null;        // smallest seq pulled from history (paging cursor)
-let rqDone = false, rqLoading = false;
-let rqQuery = "";
-let rqPending = [];         // live rows buffered while scrolled away from top
+// ==== the request and DNS logs =============================================
+// `id` is the prefix of the element ids, `url` serves the stored records, `text`
+// gives what a search looks through.
+function makeLog({id, url, text, render}){
+  let all = [];               // loaded records, newest first
+  const bySeq = new Map();
+  const extra = new Map();    // seq → what the stored log does not have, see update()
+  let waiting = [];           // new rows, while the list is scrolled down
+  let missed = false;         // too many waited; going to the top reads them from the server
+  let oldest = null;          // where the next older page starts
+  let done = false, loading = false;
+  let turn = 0;               // goes up when a page still on its way is no longer wanted
+  let query = "", frame = 0;
+  const matches = rec => !query || (rec._text ??= text(rec).toLowerCase()).includes(query);
+  const list = makeVirtualList($(id + "-log"), render, load, LOG_ROW_H, flush);
 
-function rqHay(rec){
+  function draw(){
+    frame = 0;
+    list.setItems(query ? all.filter(matches) : all);
+    $(id + "-empty").style.display = all.length ? "none" : "";
+    const n = missed ? MAX_WAITING : waiting.filter(matches).length;
+    $(id + "-new").style.display = n ? "" : "none";
+    $(id + "-new").textContent = n + (missed ? "+" : "") + " new ↑";
+    $(id + "-far").textContent = query && !done && all.length >= MAX_SEARCHED
+      ? `searched the newest ${all.length.toLocaleString()} rows` : "";
+  }
+  const schedule = ()=>{ frame ||= requestAnimationFrame(draw); };
+
+  function add(rec, older){
+    if(bySeq.has(rec.seq)) return;
+    bySeq.set(rec.seq, Object.assign(rec, extra.get(rec.seq)));
+    if(older) all.push(rec); else all.unshift(rec);
+  }
+  // Rows dropped here are read again when the list is scrolled down to them.
+  function trim(){
+    const max = query ? MAX_SEARCHED : MAX_ROWS;
+    if(all.length <= max) return;
+    for(const rec of all.splice(max)) bySeq.delete(rec.seq);
+    oldest = all[max - 1].seq;
+    done = loading = false;
+    turn++;
+  }
+  // The next older page; the newest one when nothing was read yet. The list asks
+  // again after each draw, so a search goes on until its matches fill the screen.
+  async function load(){
+    if(loading || done || (query && all.length >= MAX_SEARCHED)) return;
+    loading = true;
+    const mine = turn;
+    try {
+      const d = await getJson(url + "?limit=" + (query ? SEARCH_PAGE : PAGE)
+        + (oldest == null ? "" : "&before=" + oldest));
+      if(mine !== turn) return;
+      for(const rec of d.records){
+        add(rec, true);
+        oldest = oldest == null ? rec.seq : Math.min(oldest, rec.seq);
+      }
+      done = d.done || !d.records.length;
+      schedule();
+    } catch(e){} finally { if(mine === turn) loading = false; }
+  }
+  function reload(){
+    all = []; bySeq.clear(); waiting = [];
+    missed = done = loading = false;
+    oldest = null;
+    turn++;
+    list.toTop();
+    schedule();
+    load();
+  }
+  function flush(){
+    if(missed){ reload(); return; }
+    if(!waiting.length) return;
+    for(const rec of waiting) add(rec, false);
+    waiting = [];
+    trim();
+    list.toTop();
+    schedule();
+  }
+  function search(){
+    query = $(id + "-search").value.trim().toLowerCase();
+    $(id + "-sx").style.display = $(id + "-search").value ? "" : "none";
+    schedule();
+  }
+  $(id + "-new").addEventListener("click", flush);
+  $(id + "-reload").addEventListener("click", reload);
+  $(id + "-search").addEventListener("input", search);
+  $(id + "-sx").addEventListener("click", ()=>{ $(id + "-search").value = ""; search(); });
+
+  return {
+    load,
+    redraw: list.redraw,
+    live(rec){
+      if(bySeq.has(rec.seq)) return;
+      if(list.atTop()){ add(rec, false); trim(); }
+      else if(!missed){
+        waiting.push(rec);
+        if(waiting.length > MAX_WAITING){ waiting = []; missed = true; }
+      }
+      schedule();
+    },
+    // What became known about a request after its row was sent.
+    update(seq, fields){
+      extra.set(seq, {...extra.get(seq), ...fields});
+      if(extra.size > MAX_EXTRA) extra.delete(extra.keys().next().value);
+      const rec = bySeq.get(seq);
+      if(rec){ Object.assign(rec, fields, {_text:null}); schedule(); }
+    },
+  };
+}
+
+// ---- request log ----------------------------------------------------------
+function rqText(rec){
   const st0 = rec.kind==="tunnel" ? (rec._closed_ms==null ? "open" : "closed")
     : rec.kind==="failed" ? "err error failed" : "blk blocked";
   return [rec.method, rec.status===0 ? st0 : rec.status,
     rec.type, rec.url, rec.blocked_by, rec.scriptlets, rec.injected,
-    rec.ech ? "ech" : ""].join(" ").toLowerCase();
-}
-function rqView(){ return rqQuery ? rqAll.filter(r => rqHay(r).includes(rqQuery)) : rqAll; }
-function rqSync(){
-  rqVL.setItems(rqView());
-  $("rq-empty").style.display = rqAll.length ? "none" : "";
-}
-function rqPaused(){ return !rqVL.atTop(); }
-// Buffered rows the current search would show. Everything stays in rqPending —
-// clearing the search brings the rest back — but the chip only offers what the
-// search matches, so it never promises rows the filtered view will hide.
-function rqPendingShown(){
-  return rqQuery ? rqPending.filter(r => rqHay(r).includes(rqQuery)).length : rqPending.length;
-}
-function rqChip(){
-  const c = $("rq-new"), n = rqPendingShown();
-  c.style.display = n ? "" : "none";
-  c.className = "chip new";
-  c.textContent = n + " new ↑";
-}
-// Add a record unless its seq is already known. `end` appends (older history);
-// otherwise it prepends (newer, live).
-function rqAdd(rec, end){
-  if(rqBySeq.has(rec.seq)) return false;
-  rqBySeq.set(rec.seq, rec);
-  if(end) rqAll.push(rec); else rqAll.unshift(rec);
-  return true;
+    rec.ech ? "ech" : ""].join(" ");
 }
 
-// Build one row's inner HTML. All dynamic text is escaped; the block button is
-// handled by delegation (rows are recycled, so no per-row listeners).
+// Build one row's inner HTML. All dynamic text is escaped; rows are
+// recycled, so they have no listeners of their own.
 function rqRowHTML(rec){
   const isTunnel = rec.kind === "tunnel", isFailed = rec.kind === "failed";
   let st, col;
@@ -2365,11 +2334,7 @@ function rqRowHTML(rec){
   }
   let host = "";
   try { host = new URL(rec.url).hostname; } catch(e){}
-  const blocked = rec.kind === "blocked";
-  const act = host
-    ? `<button class="ghost mini rq-block" data-host="${esc(host)}" data-blocked="${blocked?1:0}" `+
-      `title="${blocked?"@@||":"||"}${esc(host)}^ → custom list">${blocked?"unblock":"block"}</button>`
-    : "";
+  const act = host ? ruleButton(host, rec.kind === "blocked") : "";
 
   return `<span class="ts">${fmtTime(rec.ts_ms)}</span>`+
     `<span class="xn" style="color:var(--muted)">${esc(rec.method)}</span>`+
@@ -2384,67 +2349,7 @@ function rqRender(rec, el){
   el.innerHTML = rqRowHTML(rec);
 }
 
-const rqVL = makeVirtualList($("rq-log"), rqRender, ()=>rqLoadOlder(), RQ_ROW_H, ()=>rqFlush());
-
-async function rqLoadNewest(){
-  try {
-    const r = await fetch("/api/requests?limit=" + PAGE);
-    const d = await r.json();
-    for(const rec of d.records){
-      if(rqAdd(rec, true)) rqOldest = rqOldest==null ? rec.seq : Math.min(rqOldest, rec.seq);
-    }
-    rqDone = d.done;
-    rqSync();
-  } catch(e){}
-}
-async function rqLoadOlder(){
-  if(rqLoading || rqDone || rqOldest==null) return;
-  rqLoading = true;
-  try {
-    const r = await fetch("/api/requests?limit=" + PAGE + "&before=" + rqOldest);
-    const d = await r.json();
-    let progressed = false;
-    for(const rec of d.records){
-      if(rqAdd(rec, true)){ progressed = true; rqOldest = Math.min(rqOldest, rec.seq); }
-    }
-    rqDone = d.done || !progressed;
-    rqSync();
-  } catch(e){} finally { rqLoading = false; }
-}
-
-// ---- live frames ----------------------------------------------------------
-function onLiveRequest(rec){
-  if(rqBySeq.has(rec.seq)) return;
-  if(rqPaused()){
-    rqPending.push(rec);
-    if(rqPending.length > 1000) rqPending.splice(0, rqPending.length - 1000);
-    rqChip();
-  } else {
-    rqAdd(rec, false);
-    rqSync();
-  }
-}
-function onLiveInjected(i){
-  const rec = rqBySeq.get(i.seq);
-  if(!rec) return;
-  rec.scriptlets = i.scriptlets;
-  rec.injected = i.blur;
-  rqVL.redraw();
-}
-// A tunnel finished: flip its row from OPEN to CLOSED. Live only — a row
-// reloaded from the request log has no close time and stays OPEN.
-function onLiveClosed(c){
-  const rec = rqBySeq.get(c.seq);
-  if(!rec) return;
-  rec._closed_ms = c.ms;
-  rqVL.redraw();
-}
-function rqFlush(){
-  if(!rqPending.length) return;
-  for(const rec of rqPending) rqAdd(rec, false);
-  rqPending = [];
-  rqSync(); rqChip(); rqVL.toTop();
-}
+const rqLog = makeLog({id:"rq", url:"/api/requests", text:rqText, render:rqRender});
 
 // ---- drawer ---------------------------------------------------------------
 function closeDrawer(){
@@ -2516,38 +2421,6 @@ function hexDump(bytes, total){
   return out;
 }
 
-$("rq-log").addEventListener("click", e=>{
-  const btn = e.target.closest(".rq-block");
-  if(btn) rqBlockClick(btn);
-});
-async function rqBlockClick(btn){
-  const host = btn.dataset.host, blocked = btn.dataset.blocked === "1";
-  btn.disabled = true; btn.textContent = "…";
-  try {
-    const r = await fetch("/api/blocklists", {method:"POST",
-      headers:{"content-type":"application/json"},
-      body: JSON.stringify({name:"custom", rules:(blocked?"@@||":"||")+host+"^"})});
-    if(!r.ok) throw new Error((await r.json()).error || r.status);
-    btn.textContent = "✓";
-    loadCustom();
-  } catch(err){ btn.textContent = "failed"; btn.title = err.message; btn.disabled = false; }
-}
-
-$("rq-new").addEventListener("click", rqFlush);
-$("rq-search").addEventListener("input", e=>{
-  $("rq-sx").style.display = e.target.value ? "" : "none";
-  rqQuery = e.target.value.trim().toLowerCase();
-  rqSync(); rqChip();
-});
-$("rq-sx").addEventListener("click", ()=>{
-  $("rq-search").value = ""; $("rq-sx").style.display = "none";
-  rqQuery = ""; rqSync(); rqChip();
-});
-$("rq-reload").addEventListener("click", ()=>{
-  rqAll = []; rqBySeq.clear(); rqOldest = null; rqDone = false; rqPending = [];
-  rqChip(); rqSync(); rqVL.toTop(); rqLoadNewest();
-});
-
 // ==== capture ==============================================================
 // Requests and responses in full, while this page asks for them. The server
 // keeps nothing: what arrives on the open connection is held here, and is gone
@@ -2560,7 +2433,7 @@ let capFonts = [];        // fonts the drawer is using
 let capStoppedAt = 0;
 const CAP_SILENCE_MS = 15000;   // the server writes every second
 
-const capVL = makeVirtualList($("cap-log"), capRender, null, RQ_ROW_H, null);
+const capVL = makeVirtualList($("cap-log"), capRender, null, LOG_ROW_H, null);
 
 function capEl(tag, cls, text){
   const e = document.createElement(tag);
@@ -3227,7 +3100,7 @@ function capShow(on){
   $("rq-tab-cap").classList.toggle("new", capShown);
   for(const id of ["cap-bar", "cap-log", "cap-empty"]) $(id).hidden = !capShown;
   for(const id of ["rq-live-tools", "rq-log", "rq-empty"]) $(id).hidden = capShown;
-  if(!capShown) rqVL.redraw();
+  if(!capShown) rqLog.redraw();
   capRedraw();
 }
 $("cap-btn").addEventListener("click", ()=>{
@@ -3254,37 +3127,9 @@ $("cap-log").addEventListener("click", e=>{
 });
 
 // ==== DNS query log ========================================================
-let dqAll = [];
-const dqBySeq = new Map();
-let dqOldest = null;
-let dqDone = false, dqLoading = false;
-let dqQuery = "", dqPending = [];
-
-function dqHay(d){
+function dqText(d){
   return [d.domain, d.qtype, d.outcome, d.rcode, d.answers, d.upstream, d.blocked_by,
-          d.ech ? "ech" : "", d.proxy ? "proxy" : ""].join(" ").toLowerCase();
-}
-function dqView(){ return dqQuery ? dqAll.filter(d => dqHay(d).includes(dqQuery)) : dqAll; }
-function dqSync(){
-  dqVL.setItems(dqView());
-  $("dq-empty").style.display = dqAll.length ? "none" : "";
-}
-function dqPaused(){ return !dqVL.atTop(); }
-// See rqPendingShown: the chip counts only what the active search would show.
-function dqPendingShown(){
-  return dqQuery ? dqPending.filter(d => dqHay(d).includes(dqQuery)).length : dqPending.length;
-}
-function dqChip(){
-  const c = $("dq-new"), n = dqPendingShown();
-  c.style.display = n ? "" : "none";
-  c.className = "chip new";
-  c.textContent = n + " new ↑";
-}
-function dqAdd(d, end){
-  if(dqBySeq.has(d.seq)) return false;
-  dqBySeq.set(d.seq, d);
-  if(end) dqAll.push(d); else dqAll.unshift(d);
-  return true;
+          d.ech ? "ech" : "", d.proxy ? "proxy" : ""].join(" ");
 }
 function dqRowHTML(d){
   const pill = d.outcome==="blocked" ? "blocked" : d.outcome==="error" ? "error"
@@ -3303,10 +3148,7 @@ function dqRowHTML(d){
     dom += `<span class="bb">`+(list?`<span class="bb-list">${esc(list)}:</span>`:``)+
       `<span class="bb-rule">${esc(rule)}</span></span>`;
   }
-  const act = d.domain
-    ? `<button class="ghost mini dq-block" data-domain="${esc(d.domain)}" data-blocked="${d.outcome==="blocked"?1:0}" `+
-      `title="${d.outcome==="blocked"?"@@||":"||"}${esc(d.domain)}^ → custom list">${d.outcome==="blocked"?"unblock":"block"}</button>`
-    : "";
+  const act = d.domain ? ruleButton(d.domain, d.outcome === "blocked") : "";
   const echTag = d.ech ? `<span class="k ok ech">ECH</span>` : "";
   return `<span class="ts">${fmtTime(d.ts_ms)}</span>`+
     `<span><span class="k ${pill}">${esc(d.outcome)}</span></span>`+
@@ -3322,83 +3164,11 @@ function dqRender(d, el){
   el.className = "vrow dnscols" + (tint ? " " + tint : "");
   el.innerHTML = dqRowHTML(d);
 }
-const dqVL = makeVirtualList($("dq-log"), dqRender, ()=>dqLoadOlder(), DQ_ROW_H, ()=>dqFlush());
-
-async function dqLoadNewest(){
-  try {
-    const r = await fetch("/api/queries?limit=" + PAGE);
-    const d = await r.json();
-    for(const rec of d.records){
-      if(dqAdd(rec, true)) dqOldest = dqOldest==null ? rec.seq : Math.min(dqOldest, rec.seq);
-    }
-    dqDone = d.done;
-    dqSync();
-  } catch(e){}
-}
-async function dqLoadOlder(){
-  if(dqLoading || dqDone || dqOldest==null) return;
-  dqLoading = true;
-  try {
-    const r = await fetch("/api/queries?limit=" + PAGE + "&before=" + dqOldest);
-    const d = await r.json();
-    let progressed = false;
-    for(const rec of d.records){
-      if(dqAdd(rec, true)){ progressed = true; dqOldest = Math.min(dqOldest, rec.seq); }
-    }
-    dqDone = d.done || !progressed;
-    dqSync();
-  } catch(e){} finally { dqLoading = false; }
-}
-function onLiveDns(d){
-  if(d.seq != null && dqBySeq.has(d.seq)) return;
-  if(dqPaused()){
-    dqPending.push(d);
-    if(dqPending.length > 1000) dqPending.splice(0, dqPending.length - 1000);
-    dqChip();
-  } else {
-    dqAdd(d, false);
-    dqSync();
-  }
-}
-function dqFlush(){
-  if(!dqPending.length) return;
-  for(const d of dqPending) dqAdd(d, false);
-  dqPending = [];
-  dqSync(); dqChip(); dqVL.toTop();
-}
-
-$("dq-log").addEventListener("click", async e=>{
-  const btn = e.target.closest(".dq-block");
-  if(!btn) return;
-  const domain = btn.dataset.domain, blocked = btn.dataset.blocked === "1";
-  btn.disabled = true; btn.textContent = "…";
-  try {
-    const r = await fetch("/api/blocklists", {method:"POST",
-      headers:{"content-type":"application/json"},
-      body: JSON.stringify({name:"custom", rules:(blocked?"@@||":"||")+domain+"^"})});
-    if(!r.ok) throw new Error((await r.json()).error || r.status);
-    btn.textContent = "✓";
-    loadCustom();
-  } catch(err){ btn.textContent = "failed"; btn.title = err.message; btn.disabled = false; }
-});
-$("dq-new").addEventListener("click", dqFlush);
-$("dq-search").addEventListener("input", e=>{
-  $("dq-sx").style.display = e.target.value ? "" : "none";
-  dqQuery = e.target.value.trim().toLowerCase();
-  dqSync(); dqChip();
-});
-$("dq-sx").addEventListener("click", ()=>{
-  $("dq-search").value = ""; $("dq-sx").style.display = "none"; dqQuery = "";
-  dqSync(); dqChip();
-});
-$("dq-reload").addEventListener("click", ()=>{
-  dqAll = []; dqBySeq.clear(); dqOldest = null; dqDone = false; dqPending = [];
-  dqChip(); dqSync(); dqVL.toTop(); dqLoadNewest();
-});
+const dqLog = makeLog({id:"dq", url:"/api/queries", text:dqText, render:dqRender});
 
 async function refreshDns(){
   try {
-    const r = await fetch("/api/dns"); const d = await r.json();
+    const d = await getJson("/api/dns");
     if(!d.enabled) return;
     // Show every configured upstream from the start, even ones no query has
     // hit yet (idle ones report zero queries and no timing until traffic).
@@ -3435,9 +3205,7 @@ $("dns-flush").addEventListener("click", async ()=>{
   const b = $("dns-flush");
   b.disabled = true;
   try {
-    const r = await fetch("/api/dns/flush", {method:"POST", headers:{"content-type":"application/json"}});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
+    const d = await postJson("/api/dns/flush", {});
     b.textContent = `flushed ${d.cleared} entries`;
     refreshDns();
   } catch(e){ b.textContent = "failed: " + e.message; }
@@ -3447,8 +3215,7 @@ $("dns-flush").addEventListener("click", async ()=>{
 // ---- DNS settings tab: rewrites, upstreams, cache --------------------------
 async function refreshRewrites(){
   try {
-    const r = await fetch("/api/dns/rewrites"); const d = await r.json();
-    if(d.error) return;
+    const d = await getJson("/api/dns/rewrites");
     const rows = d.rewrites || [];
     $("rewrites").innerHTML = rows.map(()=>
       `<tr><td><input type="checkbox" class="rw-on"></td>`+
@@ -3473,17 +3240,11 @@ async function refreshRewrites(){
 }
 
 async function postRewrite(body, busyMsg){
-  say($("rw-status"), busyMsg);
   $("rw-add").disabled = true;
-  try {
-    const r = await fetch("/api/dns/rewrites",{method:"POST",
-      headers:{"content-type":"application/json"}, body:JSON.stringify(body)});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
-    say($("rw-status"), "done ✓ (takes effect on the next query)");
+  if(await submit("/api/dns/rewrites", body, "rw-status", busyMsg, "done ✓ (takes effect on the next query)")){
     $("rw-domain").value = ""; $("rw-answer").value = "";
     refreshRewrites();
-  } catch(e){ say($("rw-status"), "failed: " + e.message); }
+  }
   $("rw-add").disabled = false;
 }
 $("rw-add").addEventListener("click", ()=>{
@@ -3496,7 +3257,7 @@ $("rw-answer").addEventListener("keydown", e=>{ if(e.key==="Enter") $("rw-add").
 // — never on the periodic refresh, so it can't clobber an edit in progress.
 async function loadDnsCfg(){
   try {
-    const r = await fetch("/api/dns"); const d = await r.json();
+    const d = await getJson("/api/dns");
     if(!d.enabled){
       for(const id of ["rw-add","up-add","up-save","ca-save","ech-save","ech-probe","ipv6-save","lv6-save","dnscfg-reset"]) $(id).disabled = true;
       say($("up-status"), "DNS resolver disabled (set dns.enabled = true)");
@@ -3555,19 +3316,12 @@ function renderUpstreamRows(stats){
 }
 
 async function postUpstream(body, busyMsg){
-  const el = $("up-add-status");
-  say(el, busyMsg);
   $("up-add").disabled = true;
-  try {
-    const r = await fetch("/api/dns/upstreams",{method:"POST",
-      headers:{"content-type":"application/json"}, body:JSON.stringify(body)});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
-    say(el, "done ✓");
+  if(await submit("/api/dns/upstreams", body, "up-add-status", busyMsg, "done ✓")){
     // Only an add came from the form, so only an add empties it.
     if(body.name){ $("up-name").value = ""; $("up-host").value = ""; }
     loadDnsCfg(); refreshDns();
-  } catch(e){ say(el, "failed: " + e.message); loadDnsCfg(); }
+  } else loadDnsCfg();
   $("up-add").disabled = false;
 }
 $("up-add").addEventListener("click", ()=>{
@@ -3581,28 +3335,16 @@ $("up-host").addEventListener("keydown", e=>{ if(e.key==="Enter") $("up-add").cl
 $("ech-probe").addEventListener("click", async ()=>{
   const b = $("ech-probe");
   b.disabled = true;
-  say($("ech-status"), "probing every enabled upstream…");
-  try {
-    const r = await fetch("/api/dns/ech-probe", {method:"POST", headers:{"content-type":"application/json"}});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
+  const d = await submit("/api/dns/ech-probe", {}, "ech-status", "probing every enabled upstream…");
+  if(d){
     say($("ech-status"), `${d.answered} upstream(s) answered`);
     loadDnsCfg(); refreshDns();
-  } catch(e){ say($("ech-status"), "failed: " + e.message); }
+  }
   b.disabled = false;
 });
 
 async function postDnsConfig(body, statusEl, busyMsg){
-  const el = $(statusEl);
-  say(el, busyMsg);
-  try {
-    const r = await fetch("/api/dns/config",{method:"POST",
-      headers:{"content-type":"application/json"}, body:JSON.stringify(body)});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
-    say(el, "saved ✓ (applied live, persisted)");
-    loadDnsCfg(); refreshDns();
-  } catch(e){ say(el, "failed: " + e.message); }
+  if(await submit("/api/dns/config", body, statusEl, busyMsg)){ loadDnsCfg(); refreshDns(); }
 }
 // Only the selected mode's explanation is shown.
 function upModeHelp(){
@@ -3649,10 +3391,7 @@ async function runDnsTest(){
   if(!domain) return;
   say($("dt-result"), "checking…");
   try {
-    const r = await fetch("/api/dns/test", {method:"POST",
-      headers:{"content-type":"application/json"}, body:JSON.stringify({domain})});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
+    const d = await postJson("/api/dns/test", {domain});
     $("dt-result").innerHTML = d.blocked
       ? `<span class="k blocked">BLOCKED</span> <code></code>`
       : `<span class="k ok">ALLOWED</span>`;
@@ -3670,27 +3409,18 @@ $("dt-domain").addEventListener("keydown", e=>{ if(e.key==="Enter") runDnsTest()
 // can't clobber an edit in progress.
 async function loadStatsCfg(){
   try {
-    const r = await fetch("/api/stats"); const d = await r.json();
+    const d = await getJson("/api/stats");
     const s = d.settings || {};
     if(s.retention_hours) $("st-retention").value = String(s.retention_hours);
     if(s.log_rotate_hours) $("st-rotate").value = String(s.log_rotate_hours);
   } catch(e){}
 }
 $("st-save").addEventListener("click", async ()=>{
-  const el = $("st-status");
-  say(el, "applying…");
-  try {
-    const r = await fetch("/api/stats/config",{method:"POST",
-      headers:{"content-type":"application/json"},
-      body:JSON.stringify({
-        retention_hours: parseInt($("st-retention").value),
-        log_rotate_hours: parseInt($("st-rotate").value),
-      })});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
-    say(el, "saved ✓ (applied live, persisted)");
-    loadStatsCfg();
-  } catch(e){ say(el, "failed: " + e.message); }
+  const body = {
+    retention_hours: parseInt($("st-retention").value),
+    log_rotate_hours: parseInt($("st-rotate").value),
+  };
+  if(await submit("/api/stats/config", body, "st-status", "applying…")) loadStatsCfg();
 });
 
 let slLibrary = [];
@@ -3720,14 +3450,13 @@ $("sl-library").addEventListener("click", async e=>{
     overflow:auto;margin:4px 0;background:var(--panel2);padding:10px;border-radius:8px">loading…</pre></td>`;
   row.after(tr);
   try {
-    const r = await fetch(`/api/scriptlet?name=${encodeURIComponent(row.dataset.name)}`);
-    const d = await r.json();
-    tr.querySelector("pre").textContent = d.source || d.error || "(empty)";
+    const d = await getJson(`/api/scriptlet?name=${encodeURIComponent(row.dataset.name)}`);
+    tr.querySelector("pre").textContent = d.source || "(empty)";
   } catch(err){ tr.querySelector("pre").textContent = "failed: "+err.message; }
 });
 async function refreshScriptlets(){
   try {
-    const r = await fetch("/api/scriptlets"); const d = await r.json();
+    const d = await getJson("/api/scriptlets");
     $("sl-summary").textContent = d.enabled
       ? `— ${d.injectable.toLocaleString()} scriptlets + ${(d.loaded-d.injectable).toLocaleString()} deps loaded`
       : "— disabled (set adblock.inject_scriptlets = true)";
@@ -3747,9 +3476,7 @@ $("sl-update").addEventListener("click", async ()=>{
   const b = $("sl-update");
   b.disabled = true; b.textContent = "updating… (downloads uBO, ~30 s)";
   try {
-    const r = await fetch("/api/scriptlets/update", {method:"POST", headers:{"content-type":"application/json"}});
-    const d = await r.json();
-    if(!r.ok) throw new Error(d.error || r.status);
+    const d = await postJson("/api/scriptlets/update", {});
     b.textContent = `updated — ${d.loaded} resources`;
     refreshScriptlets();
   } catch(e){ b.textContent = "failed: "+e.message; }
@@ -3764,10 +3491,17 @@ $("sl-update").addEventListener("click", async ()=>{
 const es = new EventSource("/api/stream");
 es.addEventListener("stats", e => renderStats(JSON.parse(e.data)));
 es.addEventListener("event", e => handleEvent(JSON.parse(e.data)));
-es.addEventListener("request", e => onLiveRequest(JSON.parse(e.data)));
-es.addEventListener("injected", e => onLiveInjected(JSON.parse(e.data)));
-es.addEventListener("closed", e => onLiveClosed(JSON.parse(e.data)));
-es.addEventListener("dns", e => onLiveDns(JSON.parse(e.data)));
+es.addEventListener("request", e => rqLog.live(JSON.parse(e.data)));
+es.addEventListener("injected", e => {
+  const i = JSON.parse(e.data);
+  rqLog.update(i.seq, {scriptlets:i.scriptlets, injected:i.blur});
+});
+// A row read back from the stored log has no close time and stays OPEN.
+es.addEventListener("closed", e => {
+  const c = JSON.parse(e.data);
+  rqLog.update(c.seq, {_closed_ms:c.ms});
+});
+es.addEventListener("dns", e => dqLog.live(JSON.parse(e.data)));
 es.onerror = () => {
   $("hdr-meta").textContent = "proxy unreachable";
   $("alive").style.color = "var(--error)";
@@ -3776,7 +3510,7 @@ es.onerror = () => {
 refreshBlocklists(); refreshExclusions(); loadCustom(); refreshScriptlets(); refreshDns();
 refreshRewrites(); loadDnsCfg(); refreshServer(); loadErrors(); loadStatsCfg();
 // Seed the persisted request/DNS logs; live SSE frames prepend from here on.
-rqLoadNewest(); dqLoadNewest();
+rqLog.load(); dqLog.load();
 </script>
 </body>
 </html>

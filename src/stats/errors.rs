@@ -6,7 +6,6 @@
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Mutex;
@@ -115,10 +114,9 @@ fn writer_loop(path: &Path, rx: Receiver<Cmd>) {
             Cmd::Append(line) => OpenOptions::new()
                 .create(true)
                 .append(true)
-                .mode(0o600)
                 .open(path)
                 .and_then(|mut f| f.write_all(line.as_bytes())),
-            Cmd::Rewrite(body) => replace_file(path, &body, 0o600),
+            Cmd::Rewrite(body) => replace_file(path, &body),
             Cmd::Clear => match std::fs::remove_file(path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
                 _ => Ok(()),
