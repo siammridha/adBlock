@@ -4,9 +4,8 @@
 // our script, our styles, the live-DOM request and the blur must all work. With
 // the switch on, a script that the site did not allow must not run.
 //
-// Needs agent-browser, the system Chromium, the picture detector's files in
-// data/blur-model, and the internet, because the blur loads TensorFlow.js from a
-// CDN. Set ADMIN and PROXY for a proxy on other ports. Every setting it changes
+// Needs agent-browser, the system Chromium and the picture detector's files in
+// data/blur-model. Set ADMIN and PROXY for a proxy on other ports. Every setting it changes
 // is put back at the end. Name pages to open only those: node e2e/csp-test.js self none
 const { execFile } = require("child_process");
 const fs = require("fs");

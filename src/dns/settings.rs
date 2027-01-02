@@ -61,6 +61,8 @@ dns_tunables! {
     strip_ech: bool,
     log_ipv6: bool,
     enable_ipv6: bool,
+    block_private_answers: bool,
+    own_network_only: bool,
 }
 
 pub type SettingsStore = crate::dns::persist::OverrideStore<DnsOverrides>;

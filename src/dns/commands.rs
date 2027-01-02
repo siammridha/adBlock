@@ -144,6 +144,8 @@ impl DnsConfigCommand {
             strip_ech: v.get("strip_ech").and_then(Value::as_bool),
             log_ipv6: v.get("log_ipv6").and_then(Value::as_bool),
             enable_ipv6: v.get("enable_ipv6").and_then(Value::as_bool),
+            block_private_answers: v.get("block_private_answers").and_then(Value::as_bool),
+            own_network_only: v.get("own_network_only").and_then(Value::as_bool),
         }))
     }
 }

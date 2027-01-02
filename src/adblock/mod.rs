@@ -1111,6 +1111,27 @@ impl AdBlocker {
         self.check(&url, &url, "other")
     }
 
+    /// What the rules say about `domain` once it turned out to be another name for
+    /// `target`. A rule that allows `domain` wins, so there is a way to let one
+    /// site through without allowing the tracker everywhere.
+    pub fn check_dns_alias(&self, domain: &str, target: &str) -> BlockDecision {
+        let decision = self.check_dns(target);
+        if decision.blocked && self.allows_host(domain) {
+            return BlockDecision::pass();
+        }
+        decision
+    }
+
+    /// Whether an exception rule covers the host. The engine looks for one only
+    /// when something blocks the request, unless told to look anyway.
+    fn allows_host(&self, domain: &str) -> bool {
+        let url = format!("https://{domain}/");
+        Request::new(&url, &url, "other", UNKNOWN_METHOD).is_ok_and(|request| {
+            let rules = self.core.rules();
+            rules.engine.check_network_request_subset(&request, false, true).exception.is_some()
+        })
+    }
+
     /// `None` while Adblock is off.
     fn page_rules(&self, url: &str) -> Option<PageRules> {
         self.enabled().then(|| {
@@ -1917,6 +1938,16 @@ mod tests {
         let d = b.check_dns("ads.example.com");
         assert_eq!(d.attribution.rule.as_deref(), Some("||ads.example.com^"));
         assert_eq!(d.attribution.list.as_deref(), Some("custom"));
+    }
+
+    #[test]
+    fn a_name_that_leads_to_a_blocked_host_is_blocked_unless_a_rule_allows_it() {
+        let (b, _) = blocker_with(&["||tracker.example^", "@@||good.site.example^"]);
+        let d = b.check_dns_alias("stats.site.example", "x.tracker.example");
+        assert!(d.blocked);
+        assert_eq!(d.attribution.rule.as_deref(), Some("||tracker.example^"));
+        assert!(!b.check_dns_alias("good.site.example", "x.tracker.example").blocked);
+        assert!(!b.check_dns_alias("stats.site.example", "cdn.example").blocked);
     }
 
     #[test]

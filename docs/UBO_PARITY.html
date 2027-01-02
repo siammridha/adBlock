@@ -199,7 +199,7 @@ something happens. The last column is the one to read: it is 100% wherever
 <tr><td>Network: actions (§2.4)</td><td class="num">16</td><td class="num">5</td><td class="num">0</td><td class="num">11</td><td class="num">31%</td><td class="num">83%</td></tr>
 <tr><td>Network: control and exceptions (§2.5)</td><td class="num">8</td><td class="num">3</td><td class="num">0</td><td class="num">5</td><td class="num">38%</td><td class="num">100%</td></tr>
 <tr><td>Cosmetic operators (§3)</td><td class="num">19</td><td class="num">13</td><td class="num">0</td><td class="num">6</td><td class="num">68%</td><td class="num">100%</td></tr>
-<tr><td>Ways to stop something (§5.1)</td><td class="num">19</td><td class="num">9</td><td class="num">1</td><td class="num">9</td><td class="num">53%</td><td class="num">100%</td></tr>
+<tr><td>Ways to stop something (§5.1)</td><td class="num">19</td><td class="num">9</td><td class="num">2</td><td class="num">8</td><td class="num">58%</td><td class="num">100%</td></tr>
 <tr><td>Ways to keep sites working (§5.2)</td><td class="num">7</td><td class="num">6</td><td class="num">1</td><td class="num">0</td><td class="num">100%</td><td class="num">100%</td></tr>
 </tbody>
 </table>
@@ -456,7 +456,10 @@ per-request check reads the real type and the real referer.</p>
 <p><code>$cname</code> and <code>$ipaddress</code> are the two places where we are structurally
 <em>better</em> placed than uBO. uBO can only do <code>$cname</code> on Firefox, because only
 Firefox exposes DNS results to an extension. We own the DNS module and see the resolved answer
-before we open the connection.</p>
+before we open the connection. The DNS module already uses this: when a name turns out to be
+another name for a blocked host, it is blocked too. An <code>@@</code> rule for the first name
+lets it through. Only the <code>$cname</code> option itself is missing, which turns this off for
+chosen rules.</p>
 
 <h3>2.4 Actions — 14 options<span class="pct">5 of 16 rows covered · 31%</span></h3>
 
@@ -752,7 +755,7 @@ anything.</p>
 <p>Counting distinct machinery rather than option names: <strong>19 ways to stop something</strong>
 and <strong>7 ways to keep sites working</strong>.</p>
 
-<h3>5.1 Stopping things<span class="pct">10 of 19 covered · 53%</span></h3>
+<h3>5.1 Stopping things<span class="pct">11 of 19 covered · 58%</span></h3>
 
 <div class="tablewrap">
 <table>
@@ -768,7 +771,7 @@ and <strong>7 ways to keep sites working</strong>.</p>
 <tr><td>8</td><td>Inject a CSP</td><td>Let the browser's policy engine block what a filter cannot name</td><td><span class="tag px">proxy</span></td><td><span class="tag full">yes</span></td><td><span class="tag full">full</span></td></tr>
 <tr><td>9</td><td>Inject a Permissions-Policy</td><td>Turn off camera, geolocation, and so on</td><td><span class="tag px">proxy</span></td><td><span class="tag none">no</span></td><td><span class="tag none">not supported</span></td></tr>
 <tr><td>10</td><td>Match on method or header</td><td>Only POSTs, or only responses carrying a header</td><td><span class="tag px">proxy</span></td><td><span class="tag none">no</span></td><td><span class="tag none">not supported</span></td></tr>
-<tr><td>11</td><td>Uncloak CNAMEs</td><td>Resolve first, match against the real host</td><td><span class="tag na">DNS</span></td><td><span class="tag none">no</span></td><td><span class="tag none">not supported</span></td></tr>
+<tr><td>11</td><td>Uncloak CNAMEs</td><td>Resolve first, match against the real host</td><td><span class="tag na">DNS</span></td><td><span class="tag none">no</span></td><td><span class="tag part">whole-host rules only</span></td></tr>
 <tr><td>12</td><td>Match on IP</td><td>Catch a tracker that keeps renaming itself</td><td><span class="tag na">DNS</span></td><td><span class="tag none">no</span></td><td><span class="tag none">not supported</span></td></tr>
 <tr><td>13</td><td>Block popups</td><td>Only fires when a window opens</td><td><span class="tag na">browser</span></td><td><span class="tag none">no</span></td><td><span class="tag none">not supported</span></td></tr>
 <tr><td>14</td><td>Hide with CSS</td><td>A stylesheet injected into the page</td><td><span class="tag px">proxy</span></td><td><span class="tag full">yes</span></td><td><span class="tag full">full</span></td></tr>

@@ -27,6 +27,10 @@ pub struct DnsConfig {
     /// Resolve AAAA queries through the normal rewrite/blocklist/upstream
     /// pipeline instead of always answering them NODATA.
     pub enable_ipv6: bool,
+    /// Refuse a private address in the answer for a name on the internet.
+    pub block_private_answers: bool,
+    /// Answer only clients on this computer's own networks.
+    pub own_network_only: bool,
     pub upstream_timeout_ms: u64,
     /// Root of the DNS module's on-disk data tree; its rewrite and settings files
     /// live under `settings/`. Defaults to `data`, the shared default root.
@@ -115,6 +119,8 @@ impl Default for DnsConfig {
             ech_probe_mins: 60,
             log_ipv6: false,
             enable_ipv6: false,
+            block_private_answers: true,
+            own_network_only: true,
             upstream_timeout_ms: 5_000,
             data_dir: PathBuf::from("data"),
         }

@@ -1,4 +1,4 @@
-//! Rebuilds the scriptlet resource file from the uBlock Origin source tarball.
+//! Rebuilds the scriptlet resource file from the newest uBlock Origin release.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,8 +11,9 @@ use super::ListCuration;
 type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 pub const UBO_TARBALL_PAGE: &str = "https://github.com/gorhill/uBlock";
-const UBO_TARBALL_URL: &str =
-    "https://github.com/gorhill/uBlock/archive/refs/heads/master.tar.gz";
+/// The newest finished release, without the betas. Not the main branch, where any
+/// change would reach every page the moment somebody made it.
+const UBO_RELEASE_URL: &str = "https://api.github.com/repos/gorhill/uBlock/releases/latest";
 
 pub trait ScriptletSource: Send + Sync {
     fn fetch(&self) -> BoxFuture<'_, std::result::Result<Vec<u8>, String>>;
@@ -41,9 +42,16 @@ impl ScriptletSource for UboShellSource {
 
 impl UboShellSource {
     async fn make_in(&self, tmp: &Path) -> std::result::Result<Vec<u8>, String> {
+        let release = self
+            .client
+            .get_bytes(UBO_RELEASE_URL, 1024 * 1024)
+            .await
+            .map_err(|e| format!("look up the newest uBO release: {e}"))?;
+        let tag = release_tag(&release)?;
+        tracing::info!(%tag, "downloading uBO");
         let tarball = self
             .client
-            .get_bytes(UBO_TARBALL_URL, 128 * 1024 * 1024)
+            .get_bytes(&format!("{UBO_TARBALL_PAGE}/archive/refs/tags/{tag}.tar.gz"), 128 * 1024 * 1024)
             .await
             .map_err(|e| format!("download uBO: {e}"))?;
         let tar_path = tmp.join("ubo.tar.gz");
@@ -57,7 +65,7 @@ impl UboShellSource {
         )
         .await?;
 
-        let checkout = tmp.join("uBlock-master");
+        let checkout = tmp.join(format!("uBlock-{tag}"));
         let tmp_out = tmp.join("scriptlets.json");
         run_step(
             "convert scriptlets",
@@ -72,6 +80,20 @@ impl UboShellSource {
 
         tokio::fs::read(&tmp_out).await.map_err(|e| format!("reading converter output: {e}"))
     }
+}
+
+/// The release's name becomes part of an address and a folder, so only a plain
+/// version number is taken.
+fn release_tag(release: &[u8]) -> std::result::Result<String, String> {
+    let release: serde_json::Value =
+        serde_json::from_slice(release).map_err(|e| format!("reading the uBO release: {e}"))?;
+    let tag = release["tag_name"].as_str().unwrap_or_default();
+    let plain = tag.starts_with(|c: char| c.is_ascii_digit())
+        && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '.');
+    if !plain {
+        return Err(format!("the newest uBO release has an unexpected name: {tag:?}"));
+    }
+    Ok(tag.to_string())
 }
 
 /// A new name every time, so two updates never share a folder and nobody can put
@@ -266,6 +288,17 @@ mod tests {
             super::super::with_store(&cfg, Arc::new(MemoryListStore::new())).unwrap();
         assert!(!blocker.scriptlets_enabled());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn only_a_version_number_is_taken_as_a_release() {
+        let tag = |tag: &str| release_tag(format!(r#"{{"tag_name":"{tag}"}}"#).as_bytes());
+        assert_eq!(tag("1.78.2").unwrap(), "1.78.2");
+        for bad in ["", "../1", "1/../../x", "master", "1.0?x"] {
+            assert!(tag(bad).is_err(), "{bad}");
+        }
+        assert!(release_tag(b"{}").is_err());
+        assert!(release_tag(b"rate limited").is_err());
     }
 
     #[test]

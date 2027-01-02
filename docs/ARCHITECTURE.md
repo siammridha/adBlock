@@ -256,6 +256,9 @@ blocking events.
 
 - The rewrite list and its persistence
 - Upstream resolver configuration
+- Who may ask its server, and refusing a private address in the answer for a name on
+  the internet. When an answer is another name (CNAME), it asks Adblock about that one
+  too
 - Its own settings and their persistence
 
 ---

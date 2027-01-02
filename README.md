@@ -36,7 +36,11 @@ An intercepting HTTP/HTTPS proxy in Rust that blocks ads and trackers:
 - **Filtering DNS server** — its own resolver with a cache, UDP/TCP/DoT/DoH
   upstreams (failover or load-balance), local rewrites, and optional ECH
   stripping. The proxy resolves through it, so DNS-level blocking and rewrites
-  apply to proxied traffic too.
+  apply to proxied traffic too. A name that is only another name (CNAME) for a
+  blocked host is blocked as well; an `@@||name^` rule lets one through. It
+  answers only devices on your own network, and blocks an answer that points a
+  website's name at a private address. Both can be switched off; see
+  [Network protection](#network-protection).
 - **Streams** everything it doesn't need to touch; only HTML is buffered (and
   only when there are cosmetic rules to apply). A buffered page is read whole,
   edited, then sent back to the browser in 16 KiB chunks. A page over 4 MiB is
@@ -111,7 +115,7 @@ cargo build --release
 > | `script-nonce.key`        | adblock | the secret behind the code that lets our scripts run under a site's own policy; readable by the owner only |
 > | `blur-skip.conf`          | adblock | picture addresses the server-side blur skips, one per line (`!` prefix = switched off) |
 > | `dns-server.json`         | dns   | DNS listener: `enabled`, `listen` |
-> | `dns-settings.json`       | dns   | upstreams, mode, bootstrap, cache size, TTL bounds, ECH, AAAA resolution |
+> | `dns-settings.json`       | dns   | upstreams, mode, bootstrap, cache size, TTL bounds, ECH, AAAA resolution, network protection (`own_network_only`, `block_private_answers`) |
 > | `dns-rewrites.conf`       | dns   | local DNS records (`!` prefix = switched off) |
 > | `stats-settings.json`     | stats | `retention_hours`, `log_rotate_hours` |
 > | `stats-excluded-domains.conf` | stats | domains kept out of the logs and counters |
@@ -317,15 +321,15 @@ With `web_server_listen` set (default `127.0.0.1:8081`), open
   files on disk. Blocked requests show status `BLK`; opened tunnels show `OPEN`
   and flip to closed when the tunnel ends. The **Capture** button records
   requests in full; see [Capturing requests](#capturing-requests). A search reads
-  back through the newest 50,000 rows.
+  back through the newest 50,000 rows. **Clear** deletes the whole log from disk.
 - **Queries** — the same, for DNS: name, type, answer, upstream, cache hit,
-  block decision.
+  block decision, and the same **Clear** button.
 - **Rewrites** — local DNS records the resolver answers itself. When a record
   points at another name, that name goes through the local records and the cache
   too. It is not blocked, because your own record wins over the blocklists.
 - **Settings** (DNS) — upstream servers and mode (failover / load-balance),
-  bootstrap resolvers, cache size, TTL bounds, and the ECH switches, with live
-  per-upstream health.
+  bootstrap resolvers, cache size, TTL bounds, the ECH switches, and
+  [network protection](#network-protection), with live per-upstream health.
   The cache holds at most 100,000 answers and 64 MB. With no maximum TTL set, an
   answer is kept for at most one day. A server that answers `SERVFAIL` or
   `REFUSED` counts as failed, and the next one is asked. Failover goes back to
@@ -365,13 +369,13 @@ JSON API (all on `web_server_listen`):
 | `/api/stats/reset`       | POST     | zero all counters, the 24 h window, and DNS upstream health |
 | `/api/stats/config`      | POST     | log retention and rotation hours               |
 | `/api/stats/exclusions`  | GET/POST | domains kept out of the logs and counters      |
-| `/api/requests`          | GET      | page back through the request log (`before=`, `limit=`) |
+| `/api/requests`          | GET      | page back through the request log (`before=`, `limit=`); `/api/requests/clear` (POST) deletes it |
 | `/api/capture`           | POST     | start a capture (`{site?,third_party?,url?,type?,method?,first?}`) and stream it until the connection closes; `409` while another one runs |
-| `/api/queries`           | GET      | page back through the DNS query log (`before=`, `limit=`) |
+| `/api/queries`           | GET      | page back through the DNS query log (`before=`, `limit=`); `/api/queries/clear` (POST) deletes it |
 | `/api/errors`            | GET      | the error log; `/api/errors/clear` (POST) empties it |
 | `/api/scriptlets`        | GET      | loaded scriptlet library + recent injections   |
 | `/api/scriptlet?name=`   | GET      | one scriptlet's decoded JS source              |
-| `/api/scriptlets/update` | POST     | refresh the scriptlet library from uBO master  |
+| `/api/scriptlets/update` | POST     | refresh the scriptlet library from the newest uBO release |
 | `/api/blocklists`        | GET/POST | list / add-append-replace-delete / enable-disable |
 | `/api/blocklist?name=`   | GET      | one list's raw rule text (for editing)         |
 | `/api/adblock`           | GET      | adblock settings: `enabled`, `redirect`, `removeparam`, `csp`, `keep_csp`, `cosmetic`, `scriptlets`, `runtime` |
@@ -389,7 +393,7 @@ JSON API (all on `web_server_listen`):
 | `/api/dns/test`          | POST     | test a domain against the DNS filter (`{domain}`) |
 | `/api/dns/rewrites`      | GET/POST | operator-defined local records (add / delete / enable / disable) |
 | `/api/dns/upstreams`     | POST     | add / delete / enable / disable an upstream server |
-| `/api/dns/config`        | POST     | live upstream/cache/ECH settings; `{"reset": true}` returns to defaults |
+| `/api/dns/config`        | POST     | live upstream/cache/ECH/IPv6/network protection settings; `{"reset": true}` returns to defaults |
 | `/api/dns/ech-probe`     | POST     | probe now whether ECH is reachable             |
 | `/api/certs`             | GET/POST | managed CAs: list / import, generate, activate, delete |
 | `/api/cert?name=`        | GET      | download one managed CA                        |
@@ -473,6 +477,24 @@ Limits:
 - On Linux, a page whose connection is lost is noticed after about a minute. On other
   systems it can take longer.
 
+### Network protection
+
+Two switches under **DNS → Settings**, both on by default.
+
+- **Answer only my own network.** A device outside your network gets no answer. Your
+  own network means this computer, the private address ranges, Tailscale addresses
+  (`100.64.0.0/10`), and public IPv6 addresses in the same `/64` as this computer.
+  The first refused device is named in the activity log. Docker can replace a
+  client's address with its own; an outside device then looks like one at home, so
+  don't open port 53 to the internet.
+- **Block private addresses in answers.** A website can point its name at a device in
+  your home and then talk to it from your browser (DNS rebinding). An answer with a
+  private address is blocked, for the proxy too. These still work: names without a
+  dot, names ending in `.local`, `.lan`, `.home`, `.home.arpa`, `.internal`,
+  `.intranet`, `.localdomain`, `.localhost`, `.private` or `.test`, and Plex's
+  `plex.direct`. If a name of your own points at a private address, add it under
+  **Rewrites**.
+
 ## Adblock's own endpoints
 
 The scripts adblock puts into a page have questions it has to answer after the
@@ -482,6 +504,8 @@ page was served. They ask the page's own address, under a reserved path:
 | ----------------------------- | ------ | ------------------------------------------------------ |
 | `/__abx/cosmetic`             | POST   | generic cosmetic CSS for class/id names a live page grew (`{url,classes,ids}`) |
 | `/__abx/blur-model/<file>`    | GET    | one file of the picture detector's model (`model.json`, `*.bin`) |
+| `/__abx/blur-worker.js`       | GET    | the script that runs the picture detector |
+| `/__abx/tfjs-4.22.0.min.js`   | GET    | TensorFlow.js, which the detector needs; built into the program, so pages don't load it from another company's server |
 
 So on `https://example.com` the runtime fetches
 `https://example.com/__abx/cosmetic`. The request goes back through the proxy
@@ -684,13 +708,14 @@ the binary ones survive. Two ways to run it:
 - **From the CLI** (any machine with Node):
 
   ```bash
-  git clone --depth 1 https://github.com/gorhill/uBlock.git /tmp/ubo
+  git clone --depth 1 --branch 1.78.2 https://github.com/gorhill/uBlock.git /tmp/ubo
   node tools/convert-ubo-scriptlets.mjs /tmp/ubo data/scriptlets/scriptlets.json
   ```
 
 - **At runtime**, from the dashboard's **Scriptlets → "Update from uBO"** button,
   or automatically by the hourly auto-updater (when `data/scriptlets/scriptlets.json` is
-  older than `adblock.auto_update_hours`). The proxy downloads the uBO tarball
+  older than `adblock.auto_update_hours`). The proxy asks GitHub for the newest uBO
+  release (not a beta, and not the unfinished main branch), downloads its tarball
   through its own HTTP client, extracts it with `tar`, and runs the converter.
   That last step needs a JS runtime: the proxy uses **[LLRT](https://github.com/awslabs/llrt)**
   (AWS's ~14 MB QuickJS runtime, shipped in the Docker image) if it's on `PATH`,

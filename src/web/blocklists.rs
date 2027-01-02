@@ -22,7 +22,7 @@ pub(super) async fn update_scriptlets(
 ) -> AdminResponse {
     match updater.refresh(curation).await {
         Ok(count) => {
-            event_scriptlets(state, count, "updated from uBO master");
+            event_scriptlets(state, count, "updated from the newest uBO release");
             json_ok(json!({ "ok": true, "loaded": count }))
         }
         Err(e) => {

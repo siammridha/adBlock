@@ -325,6 +325,8 @@ impl Admin {
             }
             "/api/stats/config" => stats::config(&self.state, body, &self.web_server_listen),
             "/api/stats/exclusions" => stats::edit_exclusions(&self.state, body),
+            "/api/requests/clear" => logs::clear_requests(&self.state).await,
+            "/api/queries/clear" => logs::clear_queries(&self.state).await,
             "/api/errors/clear" => meta::clear_errors(&self.state),
             "/api/server/config" => {
                 edit_server_config(&self.proxy_runtime, &self.dns_runtime, body).await
@@ -1013,6 +1015,16 @@ mod tests {
         assert_eq!(body_json(resp).await["cleared"], 1);
         let v = body_json(admin.route(get("/api/errors")).await).await;
         assert_eq!(v["errors"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_logs_are_cleared_over_the_api() {
+        let admin = admin(&[], Arc::new(CannedDownloader("")));
+        for log in ["requests", "queries"] {
+            let resp = admin.route(post(&format!("/api/{log}/clear"), "{}")).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{log}");
+            assert_eq!(body_json(resp).await["ok"], true, "{log}");
+        }
     }
 
     #[tokio::test]

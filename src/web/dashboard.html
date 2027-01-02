@@ -409,6 +409,7 @@
             <span class="sx" id="rq-sx">✕</span>
           </span>
           <button class="ghost mini" id="rq-reload" title="reload from the newest logged request">reload</button>
+          <button class="ghost mini" id="rq-clear" title="delete the request log from disk">clear</button>
         </span>
         <button class="ghost mini" id="cap-btn">Capture</button>
       </span>
@@ -470,6 +471,7 @@
           <span class="sx" id="dq-sx">✕</span>
         </span>
         <button class="ghost mini" id="dq-reload" title="reload from the newest logged query">reload</button>
+        <button class="ghost mini" id="dq-clear" title="delete the query log from disk">clear</button>
       </span>
     </h2>
     <div class="vhead dnscols">
@@ -621,6 +623,25 @@
         rewrites, blocklists, or upstream — clients fall back to IPv4. Turn on to give AAAA the
         same treatment as A: local rewrites and the blocklist apply, and clean domains resolve
         upstream. Applied live and persisted.</p>
+    </div>
+
+    <div class="panel">
+      <h2>Network protection</h2>
+      <div class="actions" style="margin-top:0;flex-wrap:wrap">
+        <label style="display:flex;align-items:center;gap:7px">
+          <input type="checkbox" id="np-own"> Answer only my own network</label>
+        <label style="display:flex;align-items:center;gap:7px">
+          <input type="checkbox" id="np-private"> Block private addresses in answers</label>
+        <button id="np-save">Save</button>
+        <span class="hint" id="np-status"></span>
+      </div>
+      <p class="hint"><b>Answer only my own network:</b> a device outside your network gets no
+        answer. Turn it off if such a device should use this server.</p>
+      <p class="hint"><b>Block private addresses in answers:</b> a website can point its name at a
+        device in your home, such as your router, and then talk to that device from your browser.
+        With this on, such an answer is blocked. Names that only exist at home, such as
+        <code>nas.lan</code>, still work. If a name of your own points at a private address, add it
+        under <b>Rewrites</b>. Both are applied live and persisted.</p>
     </div>
 
     <div class="panel">
@@ -2177,7 +2198,7 @@ function makeVirtualList(scroller, render, onNearBottom, rowH, onTop){
 // ==== the request and DNS logs =============================================
 // `id` is the prefix of the element ids, `url` serves the stored records, `text`
 // gives what a search looks through.
-function makeLog({id, url, text, render}){
+function makeLog({id, url, name, text, render}){
   let all = [];               // loaded records, newest first
   const bySeq = new Map();
   const extra = new Map();    // seq → what the stored log does not have, see update()
@@ -2243,6 +2264,14 @@ function makeLog({id, url, text, render}){
     schedule();
     load();
   }
+  async function clear(){
+    if(!confirm(`Delete the whole ${name}? It can't be brought back.`)) return;
+    try {
+      await postJson(url + "/clear", {});
+      extra.clear();
+      reload();
+    } catch(e){ alert(e.message); }
+  }
   function flush(){
     if(missed){ reload(); return; }
     if(!waiting.length) return;
@@ -2259,6 +2288,7 @@ function makeLog({id, url, text, render}){
   }
   $(id + "-new").addEventListener("click", flush);
   $(id + "-reload").addEventListener("click", reload);
+  $(id + "-clear").addEventListener("click", clear);
   $(id + "-search").addEventListener("input", search);
   $(id + "-sx").addEventListener("click", ()=>{ $(id + "-search").value = ""; search(); });
 
@@ -2356,7 +2386,7 @@ function rqRender(rec, el){
   el.innerHTML = rqRowHTML(rec);
 }
 
-const rqLog = makeLog({id:"rq", url:"/api/requests", text:rqText, render:rqRender});
+const rqLog = makeLog({id:"rq", url:"/api/requests", name:"request log", text:rqText, render:rqRender});
 
 // ---- drawer ---------------------------------------------------------------
 function closeDrawer(){
@@ -3171,7 +3201,7 @@ function dqRender(d, el){
   el.className = "vrow dnscols" + (tint ? " " + tint : "");
   el.innerHTML = dqRowHTML(d);
 }
-const dqLog = makeLog({id:"dq", url:"/api/queries", text:dqText, render:dqRender});
+const dqLog = makeLog({id:"dq", url:"/api/queries", name:"DNS query log", text:dqText, render:dqRender});
 
 async function refreshDns(){
   try {
@@ -3266,7 +3296,7 @@ async function loadDnsCfg(){
   try {
     const d = await getJson("/api/dns");
     if(!d.enabled){
-      for(const id of ["rw-add","up-add","up-save","ca-save","ech-save","ech-probe","ipv6-save","lv6-save","dnscfg-reset"]) $(id).disabled = true;
+      for(const id of ["rw-add","up-add","up-save","ca-save","ech-save","ech-probe","ipv6-save","np-save","lv6-save","dnscfg-reset"]) $(id).disabled = true;
       say($("up-status"), "DNS resolver disabled (set dns.enabled = true)");
       return;
     }
@@ -3281,6 +3311,8 @@ async function loadDnsCfg(){
     $("ech-mins").value = d.ech_probe_mins;
     $("sech-strip").checked = !!d.strip_ech;
     $("dns-ipv6").checked = !!d.enable_ipv6;
+    $("np-own").checked = !!d.own_network_only;
+    $("np-private").checked = !!d.block_private_answers;
     $("lv6-log").checked = !!d.log_ipv6;
   } catch(e){}
 }
@@ -3385,11 +3417,15 @@ $("sech-save").addEventListener("click", ()=>{
 $("ipv6-save").addEventListener("click", ()=>{
   postDnsConfig({enable_ipv6: $("dns-ipv6").checked}, "ipv6-status", "applying…");
 });
+$("np-save").addEventListener("click", ()=>{
+  postDnsConfig({own_network_only: $("np-own").checked, block_private_answers: $("np-private").checked},
+    "np-status", "applying…");
+});
 $("lv6-save").addEventListener("click", ()=>{
   postDnsConfig({log_ipv6: $("lv6-log").checked}, "lv6-status", "applying…");
 });
 $("dnscfg-reset").addEventListener("click", ()=>{
-  if(!confirm("Drop every saved DNS override (upstream servers, mode, bootstrap, cache, ECH probing and stripping, IPv6 resolution, query-log IPv6) and return to base config?")) return;
+  if(!confirm("Drop every saved DNS override (upstream servers, mode, bootstrap, cache, ECH probing and stripping, IPv6 resolution, network protection, query-log IPv6) and return to base config?")) return;
   postDnsConfig({reset:true}, "ca-status", "resetting…");
 });
 

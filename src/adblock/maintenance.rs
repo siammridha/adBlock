@@ -133,7 +133,11 @@ pub fn spawn_blocklist_updater(
             }
             if updater.file_stale(&curation, max_age) {
                 match updater.refresh(&curation).await {
-                    Ok(count) => event_scriptlets(state.as_ref(), count, "auto-updated from uBO master"),
+                    Ok(count) => event_scriptlets(
+                        state.as_ref(),
+                        count,
+                        "auto-updated from the newest uBO release",
+                    ),
                     Err(e) => state
                         .log_event(EventKind::Error, format!("scriptlet library auto-update: {e}")),
                 }

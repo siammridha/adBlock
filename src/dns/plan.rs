@@ -2,7 +2,7 @@
 //! rewrite, or forward upstream.
 
 use hickory_proto::op::{Message, OpCode, Query, ResponseCode};
-use hickory_proto::rr::RecordType;
+use hickory_proto::rr::{Name, RecordType};
 
 use crate::adblock::api::AdBlocker;
 
@@ -37,11 +37,7 @@ pub(super) fn plan_query(
     let Some(query) = request.queries.first().cloned() else {
         return QueryPlan::Invalid(ResponseCode::FormErr);
     };
-    let domain = query
-        .name()
-        .to_ascii()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let domain = plain_name(query.name());
 
     let verdict = if query.query_type() == RecordType::AAAA && !ipv6_enabled {
         Verdict::Nodata
@@ -61,12 +57,16 @@ pub(super) fn plan_query(
     QueryPlan::Answer { query, domain, verdict }
 }
 
+/// A name the way the rules and the settings write it.
+pub(super) fn plain_name(name: &Name) -> String {
+    name.to_ascii().trim_end_matches('.').to_ascii_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::adblock::api::{with_store, MemoryListStore};
     use crate::adblock::api::AdblockConfig;
-    use hickory_proto::rr::Name;
     use std::path::PathBuf;
     use std::str::FromStr;
     use std::sync::Arc;
