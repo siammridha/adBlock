@@ -583,9 +583,11 @@ line in `ROUTES` and the function it names; the proxy does not change.
   the fetch it appears to be, and if nothing matched, asked about once more as a
   `ping`, so `$ping` rules apply without `$xhr` rules losing anything. The
   tradeoff: a genuine no-cors `fetch` POST can also be caught by a `$ping` rule.
-- **Cosmetic (`##`) rules** apply only to uncompressed HTML. Adblock puts
-  `Accept-Encoding: identity` on document loads so it can read the page back;
-  compressed HTML streams through unmodified. Text *encoding* is not a
+- **Cosmetic (`##`) rules** apply to HTML sent plain or as gzip, deflate or
+  br. Adblock takes everything else, such as zstd, out of `Accept-Encoding` on
+  the requests whose answer it may have to read. A page it changes is unpacked and
+  goes to the browser unpacked; anything it does not change stays compressed. A page
+  over 4 MiB unpacked, or sent as zstd anyway, is not changed. Text *encoding* is not a
   constraint — splicing happens on raw bytes, so a windows-1252 or Shift_JIS
   page, or one with a single bad byte, is filtered like any other.
 - **Cert-pinned / bypassed hosts.** Some hosts (e.g. Apple's own `*.apple.com`)

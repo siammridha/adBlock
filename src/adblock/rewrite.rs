@@ -7,6 +7,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use super::encoding;
+
 const COSMETIC_RUNTIME: &str = include_str!("injected/cosmetic_runtime.js");
 const BLUR_RUNTIME: &str = include_str!("injected/blur_runtime.js");
 const BLUR_WORKER: &str = include_str!("injected/blur_worker.js");
@@ -155,8 +157,8 @@ fn is_whole(status: u16) -> bool {
     (200..300).contains(&status) && status != 206
 }
 
-/// Whether a response is one we can rewrite at all: a successful, uncompressed
-/// HTML page. Anything else is forwarded as it arrived.
+/// Whether a response is one we can rewrite at all: a successful HTML page,
+/// not compressed or in a way we can unpack. Anything else is forwarded as it arrived.
 pub(crate) fn response_is_editable(status: u16, headers: &hyper::HeaderMap) -> bool {
     let is_html = headers
         .get(hyper::header::CONTENT_TYPE)
@@ -167,7 +169,7 @@ pub(crate) fn response_is_editable(status: u16, headers: &hyper::HeaderMap) -> b
         .unwrap_or("")
         .trim()
         .eq_ignore_ascii_case("text/html");
-    is_whole(status) && is_html && !headers.contains_key(hyper::header::CONTENT_ENCODING)
+    is_whole(status) && is_html && encoding::is_readable(headers)
 }
 
 /// Above this, an image is forwarded unlooked-at rather than buffered: the
@@ -199,12 +201,12 @@ pub(crate) fn response_is_image(headers: &hyper::HeaderMap) -> bool {
 }
 
 /// Whether a response is a picture the server-side blur prototype can look
-/// at: a successful, uncompressed image not too large to buffer. Anything
-/// else is forwarded as it arrived.
+/// at: a successful image, not too large to buffer, and not compressed or in a way
+/// we can unpack. Anything else is forwarded as it arrived.
 pub(crate) fn response_is_blurrable_image(status: u16, headers: &hyper::HeaderMap) -> bool {
     if !response_is_image(headers)
         || !is_whole(status)
-        || headers.contains_key(hyper::header::CONTENT_ENCODING)
+        || !encoding::is_readable(headers)
     {
         return false;
     }
@@ -1019,12 +1021,12 @@ mod tests {
     }
 
     #[test]
-    fn editable_only_for_successful_uncompressed_html() {
+    fn editable_only_for_successful_readable_html() {
         assert!(response_is_editable(200, &headers(&[("content-type", "text/html; charset=utf-8")])));
-        assert!(!response_is_editable(
-            200,
-            &headers(&[("content-type", "text/html"), ("content-encoding", "gzip")])
-        ));
+        for (encoding, want) in [("gzip", true), ("zstd", false)] {
+            let headers = headers(&[("content-type", "text/html"), ("content-encoding", encoding)]);
+            assert_eq!(response_is_editable(200, &headers), want, "{encoding}");
+        }
         assert!(!response_is_editable(200, &headers(&[("content-type", "application/json")])));
         let part = headers(&[("content-type", "text/html")]);
         assert!(!response_is_editable(206, &part), "a part of a page");

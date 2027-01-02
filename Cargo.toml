@@ -38,7 +38,8 @@ x509-parser = "0.18"
 # being classified as procedural.
 adblock = { version = "0.14", default-features = false, features = ["css-validation", "embedded-domain-resolver", "full-regex-handling"] }
 
-# Body decompression for a capture: bodies usually arrive gzip/br/deflate/zstd.
+# Body decompression, for a capture and for the pages and pictures Adblock
+# changes: bodies usually arrive gzip/br/deflate/zstd.
 # Pure-Rust decoders (no C toolchain): flate2 defaults to miniz_oxide, and
 # ruzstd is decode-only zstd.
 flate2 = "1"
