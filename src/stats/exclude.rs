@@ -42,7 +42,10 @@ impl StatsExclusions {
             return false;
         }
         self.domains.read(|domains| {
-            domains.iter().any(|d| host == d.as_str() || host.ends_with(&format!(".{d}")))
+            domains.iter().any(|d| {
+                host.strip_suffix(d.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+            })
         })
     }
 
@@ -54,6 +57,11 @@ impl StatsExclusions {
         let domain = normalize(domain);
         if domain.is_empty() {
             return Err(Error::Config("excluded domain is empty".into()));
+        }
+        if !is_host(&domain) {
+            return Err(Error::Config(format!(
+                "'{domain}' is not a domain. Enter only the name, like example.com"
+            )));
         }
         self.domains.mutate(|domains| {
             if !domains.iter().any(|d| d == &domain) {
@@ -79,6 +87,11 @@ fn normalize(domain: &str) -> String {
     let d = domain.trim().to_lowercase();
     let d = d.strip_prefix("*.").unwrap_or(&d);
     d.trim_matches('.').trim().to_string()
+}
+
+fn is_host(s: &str) -> bool {
+    s.parse::<std::net::IpAddr>().is_ok()
+        || s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 /// A raw admin command against the stats exclusion list. Callers (the web app)
@@ -138,9 +151,26 @@ mod tests {
         assert!(s.excludes("noise.example"));
         assert!(s.excludes("api.noise.example"));
         assert!(!s.excludes("noise.example.evil.com"));
+        assert!(!s.excludes("othernoise.example"));
         assert!(!s.excludes(""));
         assert!(s.remove("noise.example").unwrap());
         assert!(!s.excludes("api.noise.example"));
+    }
+
+    #[test]
+    fn only_a_host_name_or_an_address_is_accepted() {
+        let s = store("valid");
+        for bad in [
+            "", " . ", "https://noise.example/", "noise.example/x", "noise.example:443",
+            "noise.example # mine", "a.example\nb.example", "two words",
+        ] {
+            assert!(s.add(bad).is_err(), "{bad:?}");
+        }
+        assert!(s.list().is_empty());
+        for good in ["my_host.example", "localhost", "192.168.1.5", "fd00::1"] {
+            s.add(good).unwrap();
+        }
+        assert_eq!(s.list().len(), 4);
     }
 
     #[test]

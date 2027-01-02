@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
@@ -134,6 +134,16 @@ impl StatsOverrides {
     pub fn parse(body: &[u8]) -> Result<Self, String> {
         serde_json::from_slice(body).map_err(|e| format!("bad stats config: {e}"))
     }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.retention_hours.is_some_and(|h| !(1..=MAX_RETENTION_HOURS).contains(&h)) {
+            return Err(format!("retention_hours must be 1..={MAX_RETENTION_HOURS}"));
+        }
+        if self.log_rotate_hours.is_some_and(|h| !(1..=MAX_LOG_ROTATE_HOURS).contains(&h)) {
+            return Err(format!("log_rotate_hours must be 1..={MAX_LOG_ROTATE_HOURS}"));
+        }
+        Ok(())
+    }
 }
 
 pub struct StaticInfo {
@@ -147,7 +157,9 @@ pub struct SharedState {
     log_actions: bool,
     log_requests: bool,
     ui: broadcast::Sender<UiMsg>,
-    next_seq: AtomicU64,
+    /// The seq of the next record. Kept locked until the record is on its way to
+    /// the log and the dashboard, so both get records in seq order.
+    next_seq: Mutex<u64>,
     errors: ErrorLog,
     request_log: Option<RotatingLog>,
     query_log: Option<RotatingLog>,
@@ -167,7 +179,7 @@ impl SharedState {
             log_actions: logging.log_actions,
             log_requests: logging.log_requests,
             ui,
-            next_seq: AtomicU64::new(1),
+            next_seq: Mutex::new(1),
             errors: ErrorLog::memory(),
             request_log: None,
             query_log: None,
@@ -192,6 +204,7 @@ impl SharedState {
         let settings = dir.join("settings");
         let _ = std::fs::create_dir_all(&logs);
         let _ = std::fs::create_dir_all(&settings);
+        tidy_logs(&logs);
         self = self.with_error_log(logs.join("error-log.jsonl"));
         let store = OverrideStore::new(settings.join("stats-settings.json"));
         // On first run, write the full default stats settings; an existing file
@@ -201,6 +214,13 @@ impl SharedState {
             log_rotate_hours: Some(DEFAULT_LOG_ROTATE_HOURS),
         });
         let saved: StatsOverrides = store.load();
+        let saved = saved.validate().map_or_else(
+            |e| {
+                tracing::warn!(error = %e, "stats settings file not valid, using the defaults");
+                StatsOverrides::default()
+            },
+            |()| saved,
+        );
         let retention = saved.retention_hours.unwrap_or(DEFAULT_RETENTION_HOURS);
         let rotate = saved.log_rotate_hours.unwrap_or(DEFAULT_LOG_ROTATE_HOURS);
         self.history.set_retention_hours(retention);
@@ -217,7 +237,7 @@ impl SharedState {
             .filter_map(|log| line_seq(log.page(None, 1, line_seq).first()?))
             .max()
             .unwrap_or(0);
-        self.next_seq = AtomicU64::new(on_disk + 1);
+        self.next_seq = Mutex::new(on_disk + 1);
         self.settings_store = Some(store);
         self.stats_exclusions =
             Some(StatsExclusions::load(settings.join("stats-excluded-domains.conf")));
@@ -244,16 +264,7 @@ impl SharedState {
     }
 
     pub fn apply_stats_settings(&self, change: StatsOverrides) -> Result<(), String> {
-        if let Some(h) = change.retention_hours {
-            if h == 0 || h > MAX_RETENTION_HOURS {
-                return Err(format!("retention_hours must be 1..={MAX_RETENTION_HOURS}"));
-            }
-        }
-        if let Some(h) = change.log_rotate_hours {
-            if h == 0 || h > MAX_LOG_ROTATE_HOURS {
-                return Err(format!("log_rotate_hours must be 1..={MAX_LOG_ROTATE_HOURS}"));
-            }
-        }
+        change.validate()?;
         let current = self.stats_settings();
         let merged = StatsOverrides {
             retention_hours: change.retention_hours.or(current.retention_hours),
@@ -315,8 +326,12 @@ impl SharedState {
         self.history.record(metric, domain);
     }
 
-    pub fn count_dns_error(&self) {
+    pub fn record_dns_error(&self, domain: &str, cause: &str) {
+        if self.stats_excluded(domain) {
+            return;
+        }
         self.metrics.dns_errors_total.fetch_add(1, Ordering::Relaxed);
+        self.log_event(EventKind::Error, format!("dns {domain}: {cause}"));
     }
 
     pub fn reset_stats(&self) {
@@ -392,10 +407,12 @@ impl SharedState {
         if !self.log_requests || self.stats_excluded(&record.domain) {
             return;
         }
-        record.seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let mut next_seq = self.next_seq.lock().expect("seq lock");
+        record.seq = *next_seq;
+        *next_seq += 1;
         if let Some(log) = &self.query_log {
             if let Ok(line) = serde_json::to_string(&record) {
-                log.append(record.ts_ms, &line);
+                log.append(record.ts_ms, line);
             }
         }
         if self.ui_connected() {
@@ -428,7 +445,9 @@ impl SharedState {
         if !self.log_requests || (!live && !persist) || self.stats_excluded(facts.host) {
             return Exchange { state: self.clone(), seq: 0, live: false };
         }
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let mut next_seq = self.next_seq.lock().expect("seq lock");
+        let seq = *next_seq;
+        *next_seq += 1;
         let record = RequestRecord {
             seq,
             ts_ms: now_ms(),
@@ -442,18 +461,20 @@ impl SharedState {
         };
         if let Some(log) = &self.request_log {
             if let Ok(line) = serde_json::to_string(&record) {
-                log.append(record.ts_ms, &line);
+                log.append(record.ts_ms, line);
             }
         }
         if live {
             let _ = self.ui.send(UiMsg::Request(Arc::new(record)));
         }
+        drop(next_seq);
         Exchange { state: self.clone(), seq, live }
     }
 
     /// A page of persisted request records, newest first. `before` is the
     /// exclusive upper bound on `seq` (pass the smallest seq already shown to
-    /// walk backwards); `None` starts at the newest record.
+    /// walk backwards); `None` starts at the newest record. Reads the disk, so
+    /// not for an async thread.
     pub fn request_page(&self, before: Option<u64>, limit: usize) -> Vec<RequestRecord> {
         let Some(log) = &self.request_log else { return Vec::new() };
         log.page(before, limit, line_seq)
@@ -505,7 +526,40 @@ impl Exchange {
 /// Pull the `seq` out of a raw JSONL log line without fully deserializing it —
 /// used to page records by cursor.
 fn line_seq(line: &str) -> Option<u64> {
-    serde_json::from_str::<serde_json::Value>(line).ok()?.get("seq")?.as_u64()
+    #[derive(serde::Deserialize)]
+    struct Line {
+        seq: u64,
+    }
+    serde_json::from_str::<Line>(line).ok().map(|l| l.seq)
+}
+
+/// Close the log folder and the logs from before to other users, as they hold
+/// every address visited. Delete the body log that older versions kept.
+fn tidy_logs(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let report = |path: &std::path::Path, result: std::io::Result<()>| {
+        if let Err(e) = result.or_else(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(e),
+        }) {
+            tracing::warn!(error = %e, path = %path.display(), "tidying logs");
+        }
+    };
+    for name in ["request-detail.jsonl", "request-detail.old.jsonl"] {
+        let path = dir.join(name);
+        report(&path, std::fs::remove_file(&path));
+    }
+    report(dir, std::fs::set_permissions(dir, PermissionsExt::from_mode(0o700)));
+    for name in [
+        "request-log.jsonl",
+        "request-log.old.jsonl",
+        "query-log.jsonl",
+        "query-log.old.jsonl",
+        "error-log.jsonl",
+    ] {
+        let path = dir.join(name);
+        report(&path, std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)));
+    }
 }
 
 fn now_ms() -> u64 {
@@ -539,6 +593,7 @@ mod test_support {
             for log in [&self.request_log, &self.query_log].into_iter().flatten() {
                 log.flush();
             }
+            self.errors.flush();
         }
     }
 
@@ -807,6 +862,7 @@ mod tests {
         assert_eq!(errs.len(), 2);
         assert_eq!(errs[0].message, "boom");
         assert!(errs.iter().all(|e| e.kind == EventKind::Error));
+        s.flush_logs();
 
         let s2 = state_with_log(&path);
         let errs = s2.error_log();
@@ -815,6 +871,7 @@ mod tests {
 
         assert_eq!(s2.clear_error_log(), 2);
         assert!(s2.error_log().is_empty());
+        s2.flush_logs();
         assert!(state_with_log(&path).error_log().is_empty());
     }
 
@@ -829,6 +886,7 @@ mod tests {
         let errs = s.error_log();
         assert_eq!(errs.len(), errors::ERROR_LOG_CAP);
         assert_eq!(errs.last().unwrap().message, "e699");
+        s.flush_logs();
         let lines = std::fs::read_to_string(&path).unwrap().lines().count();
         assert!(lines < errors::ERROR_LOG_CAP * 2, "file must compact: {lines} lines");
         let errs = state_with_log(&path).error_log();
@@ -975,6 +1033,12 @@ mod tests {
                 proxy: false,
             });
         }
+        s.record_dns_error("api.noise.example", "timed out");
+        s.record_dns_error("down.example", "timed out");
+        assert_eq!(s.metrics.dns_errors_total.load(Ordering::Relaxed), 1);
+        let errors: Vec<String> = s.error_log().into_iter().map(|e| e.message).collect();
+        assert_eq!(errors, ["dns down.example: timed out"]);
+
         s.flush_logs();
         let logs = dir.join("logs");
         let requests = std::fs::read_to_string(logs.join("request-log.jsonl")).unwrap();
@@ -1034,6 +1098,88 @@ mod tests {
         let s2 = SharedState::new(info, &logging).with_data_dir(&dir);
         assert_eq!(s2.stats_settings().retention_hours, Some(48));
         assert_eq!(s2.stats_settings().log_rotate_hours, Some(168));
+    }
+
+    #[test]
+    fn a_settings_file_that_makes_no_sense_gives_the_defaults() {
+        let dir = std::env::temp_dir().join("proxy-stats-bad-settings-test");
+        let file = dir.join("settings/stats-settings.json");
+        let logging = LoggingConfig::default();
+        for bad in [
+            r#"{"retention_hours":0}"#,
+            r#"{"retention_hours":48,"log_rotate_hours":4000000000}"#,
+            r#"{"retention_hours":48"#,
+        ] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("settings")).unwrap();
+            std::fs::write(&file, bad).unwrap();
+            let info = StaticInfo { listen: String::new(), started: Instant::now() };
+            let got = SharedState::new(info, &logging).with_data_dir(&dir).stats_settings();
+            assert_eq!(got.retention_hours, Some(DEFAULT_RETENTION_HOURS), "{bad}");
+            assert_eq!(got.log_rotate_hours, Some(DEFAULT_LOG_ROTATE_HOURS), "{bad}");
+        }
+    }
+
+    #[test]
+    fn logs_are_for_their_owner_only_and_the_old_body_log_is_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join("proxy-stats-private-logs-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let open = |name: &str, mode| {
+            std::fs::write(logs.join(name), "{}\n").unwrap();
+            std::fs::set_permissions(logs.join(name), PermissionsExt::from_mode(mode)).unwrap();
+        };
+        open("request-log.old.jsonl", 0o644);
+        open("query-log.jsonl", 0o644);
+        open("request-detail.jsonl", 0o644);
+        open("request-detail.old.jsonl", 0o644);
+
+        let info = StaticInfo { listen: String::new(), started: Instant::now() };
+        let s = Arc::new(
+            SharedState::new(info, &LoggingConfig::default()).with_data_dir(&dir),
+        );
+        s.record_forwarded(doc("https://a.example/"), 200, false);
+        s.log_event(EventKind::Error, "boom");
+        s.flush_logs();
+
+        let mode = |path: &std::path::Path| {
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        };
+        assert_eq!(mode(&logs), 0o700);
+        let mut names: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(&logs).unwrap() {
+            let path = entry.unwrap().path();
+            assert_eq!(mode(&path), 0o600, "{}", path.display());
+            names.push(path.file_name().unwrap().to_string_lossy().into_owned());
+        }
+        names.sort();
+        let want =
+            ["error-log.jsonl", "query-log.jsonl", "request-log.jsonl", "request-log.old.jsonl"];
+        assert_eq!(names, want);
+    }
+
+    #[test]
+    fn records_from_many_threads_are_logged_in_seq_order() {
+        let dir = std::env::temp_dir().join("proxy-stats-order-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let info = StaticInfo { listen: String::new(), started: Instant::now() };
+        let s = Arc::new(
+            SharedState::new(info, &LoggingConfig::default()).with_data_dir(&dir),
+        );
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..500 {
+                        s.record_forwarded(doc("https://a.example/"), 200, false);
+                    }
+                });
+            }
+        });
+        s.flush_logs();
+        let seqs: Vec<u64> = s.request_page(None, 5_000).iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, (1..=2_000).rev().collect::<Vec<_>>());
     }
 
     #[test]

@@ -49,7 +49,7 @@ const REWRITE_TTL: u32 = 30;
 pub trait DnsEventLog: Send + Sync {
     fn count(&self, metric: Metric, domain: &str);
     fn count_block(&self, metric: Metric, domain: &str);
-    fn count_dns_error(&self);
+    fn record_dns_error(&self, domain: &str, cause: &str);
     fn log_actions(&self) -> bool;
     fn log_event(&self, kind: EventKind, message: String);
     fn record_dns(&self, record: DnsRecord);
@@ -64,8 +64,8 @@ impl DnsEventLog for SharedState {
         SharedState::count_block(self, metric, domain);
     }
 
-    fn count_dns_error(&self) {
-        SharedState::count_dns_error(self);
+    fn record_dns_error(&self, domain: &str, cause: &str) {
+        SharedState::record_dns_error(self, domain, cause);
     }
 
     fn log_actions(&self) -> bool {
@@ -505,9 +505,7 @@ impl DnsService {
                         resp
                     }
                     Err(e) => {
-                        self.state.count_dns_error();
-                        self.state
-                            .log_event(EventKind::Error, format!("dns {domain}: {e}"));
+                        self.state.record_dns_error(&domain, &e);
                         let resp = error_response(request, ResponseCode::ServFail);
                         self.record(&log, &resp, RecordedAs::Error { cause: e });
                         resp
