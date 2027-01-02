@@ -37,9 +37,10 @@ An intercepting HTTP/HTTPS proxy in Rust that blocks ads and trackers:
   upstreams (failover or load-balance), local rewrites, and optional ECH
   stripping. The proxy resolves through it, so DNS-level blocking and rewrites
   apply to proxied traffic too. A name that is only another name (CNAME) for a
-  blocked host is blocked as well; an `@@||name^` rule lets one through. It
-  answers only devices on your own network, and blocks an answer that points a
-  website's name at a private address. Both can be switched off; see
+  blocked host is blocked as well, if a rule names that host's domain, like
+  `||tracker.com^`. An `@@||name^` rule lets one through. It answers only
+  devices on your own network, and blocks an answer that points a website's name
+  at a private address. Both can be switched off; see
   [Network protection](#network-protection).
 - **Streams** everything it doesn't need to touch; only HTML is buffered (and
   only when there are cosmetic rules to apply). A buffered page is read whole,
